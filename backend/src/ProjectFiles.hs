@@ -21,7 +21,7 @@ module ProjectFiles (
 
 import Control.Exception (IOException, try)
 import Control.Monad (forM, forM_, unless, when)
-import Control.Monad.Except (ExceptT, liftEither, runExceptT, throwError)
+import Control.Monad.Except (ExceptT (..), liftEither, throwError)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Class (lift)
 import Data.Aeson (FromJSON (..), Object, Value (..), eitherDecode, eitherDecodeStrict', encode, withObject, (.:))
@@ -43,7 +43,7 @@ import qualified Data.Text.Lazy.Encoding as TLE
 import qualified Data.Vector as V
 import DependencyRefs (decodeStepDefinition, rewriteDependencyRefs, stepRelocations)
 import Effectful (Eff, IOE, (:>))
-import Effects (Eval)
+import Effects (Eval, evalExpr)
 import Nix.Expr.Shorthands (attrsE, mkBool, mkFloat, mkIndentedStr, mkInt, mkList, mkNull, mkStr)
 import Nix.Expr.Types (Antiquoted (..), NExpr, NExprF (..), NString (..))
 import Nix.Pretty (exprFNixDoc, getDoc, simpleExpr)
@@ -51,9 +51,9 @@ import Prettyprinter (defaultLayoutOptions, hardline, layoutPretty, pretty)
 import Prettyprinter.Render.Text (renderStrict)
 import ProjectTree (ProjectSource (..), TreeOp, TreePlan (..), TreeState (..), applyTreeOps, renderTreeOpError)
 import System.Directory (copyFile, createDirectoryIfMissing, doesDirectoryExist, listDirectory)
-import System.FilePath (takeBaseName, takeExtension, (</>))
+import System.FilePath (makeRelative, takeBaseName, takeExtension, (</>))
 import Text.Read (readMaybe)
-import UserRepo (ReadRepoContext (..), runNixEvalImpureJsonExpr, runNixEvalJsonApplyInRepo)
+import UserRepo (ReadRepoContext (..), WriteRepoContext (..), runNixEvalJsonApplyInRepo, snapshotWriteRepo)
 
 jsonToNix :: LB.ByteString -> Either String T.Text
 jsonToNix bs = valueToNix <$> eitherDecode bs
@@ -67,11 +67,33 @@ stepDefinitionNix definition = jsonToNix (encode (withoutEvaluatorId definition)
     withoutEvaluatorId (Object fields) = Object (KeyMap.delete "id" fields)
     withoutEvaluatorId value = value
 
-rewriteNixFile :: (Eval :> es, IOE :> es) => FilePath -> T.Text -> ExceptT String (Eff es) ()
-rewriteNixFile path transformation = do
-    output <- runNixEvalImpureJsonExpr $ T.unpack $ "let orig = import " <> T.pack path <> "; in " <> transformation
+rewriteNixFile :: (Eval :> es, IOE :> es) => WriteRepoContext -> FilePath -> T.Text -> ExceptT String (Eff es) ()
+rewriteNixFile ctx path transformation = do
+    snapshot <- ExceptT $ snapshotWriteRepo ctx
+    output <- ExceptT $ evalExpr $ "let orig = import " <> snapshotPathExpression snapshot ctx path <> "; in " <> T.unpack transformation
     nixResult <- liftEither $ jsonToNix (LB.fromStrict output)
     liftIO $ TIO.writeFile path (nixResult <> "\n")
+
+snapshotRootExpression :: ReadRepoContext -> String
+snapshotRootExpression snapshot =
+    "(builtins.fetchGit { url = "
+        ++ nixString ("file://" ++ readRepoPath snapshot)
+        ++ "; rev = "
+        ++ nixString (readCommitHash snapshot)
+        ++ "; allRefs = true; })"
+
+snapshotPathExpression :: ReadRepoContext -> WriteRepoContext -> FilePath -> String
+snapshotPathExpression snapshot (WriteRepoContext worktreePath) path =
+    "(" ++ snapshotRootExpression snapshot ++ " + " ++ nixString ("/" ++ makeRelative worktreePath path) ++ ")"
+
+nixString :: String -> String
+nixString value = "\"" ++ concatMap escape value ++ "\""
+  where
+    escape '"' = "\\\""
+    escape '\\' = "\\\\"
+    escape '$' = "\\$"
+    escape '\n' = "\\n"
+    escape character = [character]
 
 projectFilePath :: FilePath -> Int -> FilePath
 projectFilePath worktreePath projectId = worktreePath </> "projects" </> projectFileName projectId
@@ -157,10 +179,10 @@ instance FromJSON RawProjectFile where
     parseJSON = withObject "RawProjectFile" $ \fields ->
         RawProjectFile <$> fields .: "id" <*> fields .: "payload"
 
-loadTreeState :: (Eval :> es, IOE :> es) => FilePath -> ExceptT String (Eff es) TreeState
-loadTreeState worktreePath = do
+loadTreeState :: (Eval :> es, IOE :> es) => WriteRepoContext -> ExceptT String (Eff es) TreeState
+loadTreeState ctx@(WriteRepoContext worktreePath) = do
     projectIds <- liftIO $ projectFileIds worktreePath
-    entries <- loadRawProjectEntries worktreePath projectIds
+    entries <- loadRawProjectEntries ctx projectIds
     stepIds <- liftIO $ Set.fromList <$> stepFileIds worktreePath
     return
         TreeState
@@ -172,16 +194,18 @@ loadTreeState worktreePath = do
         Just payload -> either ProjectUnreadable ProjectReadable (eitherDecodeStrict' (TE.encodeUtf8 payload))
         Nothing -> ProjectUnreadable "the file could not be evaluated"
 
-loadRawProjectEntries :: (Eval :> es, IOE :> es) => FilePath -> [Int] -> ExceptT String (Eff es) [RawProjectFile]
-loadRawProjectEntries worktreePath projectIds = do
-    batched <- lift $ runExceptT (runNixEvalImpureJsonExpr (rawProjectsExpression (worktreePath </> "projects") projectIds))
+loadRawProjectEntries :: (Eval :> es, IOE :> es) => WriteRepoContext -> [Int] -> ExceptT String (Eff es) [RawProjectFile]
+loadRawProjectEntries ctx projectIds = do
+    snapshot <- ExceptT $ snapshotWriteRepo ctx
+    batched <- lift $ evalExpr (rawProjectsExpression snapshot ctx projectIds)
     case batched >>= decodeRawProjectFiles of
         Right entries -> pure entries
-        Left _ -> mapM (loadRawProjectEntry worktreePath) projectIds
+        Left _ -> mapM (loadRawProjectEntry ctx) projectIds
 
-loadRawProjectEntry :: (Eval :> es, IOE :> es) => FilePath -> Int -> ExceptT String (Eff es) RawProjectFile
-loadRawProjectEntry worktreePath projectId = do
-    result <- lift $ runExceptT (runNixEvalImpureJsonExpr (rawProjectExpression (worktreePath </> "projects") projectId))
+loadRawProjectEntry :: (Eval :> es, IOE :> es) => WriteRepoContext -> Int -> ExceptT String (Eff es) RawProjectFile
+loadRawProjectEntry ctx projectId = do
+    snapshot <- ExceptT $ snapshotWriteRepo ctx
+    result <- lift $ evalExpr (rawProjectExpression snapshot ctx projectId)
     pure $ case result >>= decodeRawProjectFile of
         Right entry -> entry
         Left _ -> RawProjectFile projectId Nothing
@@ -208,25 +232,26 @@ rawProjectsAtExpression =
         ++ "payload = if attempt.success then attempt.value else null; }; "
         ++ "in map load (builtins.filter isProject names)"
 
-applyTreeOpsIn :: (Eval :> es, IOE :> es) => FilePath -> [TreeOp] -> ExceptT String (Eff es) (TreeState, TreePlan)
-applyTreeOpsIn worktreePath = applyTreeOpsInWith worktreePath (\_ _ -> return ())
+applyTreeOpsIn :: (Eval :> es, IOE :> es) => WriteRepoContext -> [TreeOp] -> ExceptT String (Eff es) (TreeState, TreePlan)
+applyTreeOpsIn ctx = applyTreeOpsInWith ctx (\_ _ -> return ())
 
-applyTreeOpsInWith :: (Eval :> es, IOE :> es) => FilePath -> (TreeState -> TreePlan -> ExceptT String (Eff es) ()) -> [TreeOp] -> ExceptT String (Eff es) (TreeState, TreePlan)
-applyTreeOpsInWith worktreePath validate ops = do
-    state <- loadTreeState worktreePath
+applyTreeOpsInWith :: (Eval :> es, IOE :> es) => WriteRepoContext -> (TreeState -> TreePlan -> ExceptT String (Eff es) ()) -> [TreeOp] -> ExceptT String (Eff es) (TreeState, TreePlan)
+applyTreeOpsInWith ctx@(WriteRepoContext worktreePath) validate ops = do
+    state <- loadTreeState ctx
     plan <- either (throwError . renderTreeOpError) pure (applyTreeOps state ops)
     validate state plan
     liftIO $ writeTreePlan worktreePath plan
-    rewriteRelocatedDependencies worktreePath state plan
+    rewriteRelocatedDependencies ctx state plan
     pure (state, plan)
 
-rewriteRelocatedDependencies :: (Eval :> es, IOE :> es) => FilePath -> TreeState -> TreePlan -> ExceptT String (Eff es) ()
-rewriteRelocatedDependencies worktreePath state plan =
+rewriteRelocatedDependencies :: (Eval :> es, IOE :> es) => WriteRepoContext -> TreeState -> TreePlan -> ExceptT String (Eff es) ()
+rewriteRelocatedDependencies ctx@(WriteRepoContext worktreePath) state plan =
     unless (Map.null relocations) $ do
         dependentIds <- liftIO (stepIdsMentioning worktreePath (Map.keysSet relocations))
         forM_ dependentIds $ \stepId ->
             when (stepId `notElem` planDeletedSteps plan) $ do
-                imported <- lift $ runExceptT $ runNixEvalImpureJsonExpr ("import " ++ show (stepFilePath worktreePath stepId))
+                snapshot <- ExceptT $ snapshotWriteRepo ctx
+                imported <- lift $ evalExpr ("import " ++ snapshotPathExpression snapshot ctx (stepFilePath worktreePath stepId))
                 case imported >>= decodeStepDefinition of
                     Right (Just definition)
                         | (True, rewritten) <- rewriteDependencyRefs relocations definition ->
@@ -274,20 +299,20 @@ writeStepDefinition worktreePath stepId definition = do
     nixText <- liftEither (stepDefinitionNix definition)
     liftIO $ TIO.writeFile (stepFilePath worktreePath stepId) (nixText <> "\n")
 
-rawProjectsExpression :: FilePath -> [Int] -> String
-rawProjectsExpression projectsDir projectIds =
+rawProjectsExpression :: ReadRepoContext -> WriteRepoContext -> [Int] -> String
+rawProjectsExpression snapshot ctx projectIds =
     "let dir = "
-        ++ projectsDir
+        ++ snapshotPathExpression snapshot ctx (writeWorktreePath ctx </> "projects")
         ++ "; load = id: let attempt = builtins.tryEval (builtins.toJSON (import (dir + (\"/\" + toString id + \".nix\")))); "
         ++ "in { id = id; payload = if attempt.success then attempt.value else null; }; "
         ++ "in map load [ "
         ++ unwords (map show projectIds)
         ++ " ]"
 
-rawProjectExpression :: FilePath -> Int -> String
-rawProjectExpression projectsDir projectId =
+rawProjectExpression :: ReadRepoContext -> WriteRepoContext -> Int -> String
+rawProjectExpression snapshot ctx projectId =
     "let dir = "
-        ++ projectsDir
+        ++ snapshotPathExpression snapshot ctx (writeWorktreePath ctx </> "projects")
         ++ "; id = "
         ++ show projectId
         ++ "; attempt = builtins.tryEval (builtins.toJSON (import (dir + (\"/\" + toString id + \".nix\")))); "

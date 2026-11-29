@@ -11,7 +11,6 @@ module UserRepo (
     runNixEvalRawInRepo,
     runNixEvalJsonApplyInRepo,
     runHistoryEvalJsonApplyInRepo,
-    runNixEvalImpureJsonExpr,
     runGit,
     runGitIn,
     runGitWithSshKey,
@@ -22,6 +21,7 @@ module UserRepo (
     withReadRepoTransactionIO,
     withWriteRepoTransactionRaw,
     writeRepoHeadContext,
+    snapshotWriteRepo,
     withUserRepoExclusiveIO,
     withUserRepoSharedIO,
     commitAndPushChanges,
@@ -46,7 +46,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Effectful (Eff, IOE, (:>))
 import Effectful.Exception (bracket, finally)
-import Effects (Eval (..), Nix (..), evalHistoryJsonApply, evalJson, evalJsonApply, evalImpure, evalRaw, runNixCli)
+import Effects (Eval (..), Nix (..), evalHistoryJsonApply, evalJson, evalJsonApply, evalRaw, runNixCli)
 import NixEvaluator (EvalFailure, RepoSource (..))
 import StorageBus (headMoved)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getHomeDirectory, removeDirectoryRecursive, removeFile, renameDirectory)
@@ -79,9 +79,6 @@ instance RepoContext ReadRepoContext where
     evaluatorSource (ReadRepoContext repoPath commitHash) =
         RepoRef $ "git+file://" ++ repoPath ++ "?rev=" ++ commitHash ++ "&allRefs=true"
 
-instance RepoContext WriteRepoContext where
-    evaluatorSource = RepoWorktree . writeWorktreePath
-
 runNix :: (Nix :> es) => [String] -> ExceptT String (Eff es) ByteString
 runNix args = ExceptT $ do
     (code, stdout, stderr) <- runNixCli args
@@ -100,9 +97,6 @@ runNixEvalJsonApplyInRepo ctx applyExpr attr = ExceptT $ evalJsonApply (evaluato
 
 runHistoryEvalJsonApplyInRepo :: (RepoContext ctx, Eval :> es) => ctx -> String -> String -> Eff es (Either EvalFailure ByteString)
 runHistoryEvalJsonApplyInRepo ctx applyExpr attr = evalHistoryJsonApply (evaluatorSource ctx) applyExpr attr
-
-runNixEvalImpureJsonExpr :: (Eval :> es) => String -> ExceptT String (Eff es) ByteString
-runNixEvalImpureJsonExpr = ExceptT . evalImpure
 
 userRepoPath :: IO FilePath
 userRepoPath = do
@@ -385,6 +379,35 @@ writeRepoHeadContext (WriteRepoContext worktreePath) = do
         ExitSuccess -> Right $ ReadRepoContext repoPath (filter (`notElem` ("\n\r" :: String)) out)
         ExitFailure _ -> Left ("git rev-parse HEAD failed in worktree: " ++ err)
 
+snapshotWriteRepo :: (IOE :> es) => WriteRepoContext -> Eff es (Either String ReadRepoContext)
+snapshotWriteRepo (WriteRepoContext worktreePath) = do
+    repoPath <- liftIO userRepoPath
+    liftIO $ do
+        (addCode, addOut, addErr) <- runGitIn worktreePath ["add", "-A"]
+        case addCode of
+            ExitFailure code -> pure $ Left $ formatGitFailure "git add" code addOut addErr
+            ExitSuccess -> do
+                (treeCode, treeOut, treeErr) <- runGitIn worktreePath ["write-tree"]
+                case treeCode of
+                    ExitFailure code -> pure $ Left $ formatGitFailure "git write-tree" code treeOut treeErr
+                    ExitSuccess -> do
+                        (commitCode, commitOut, commitErr) <-
+                            runGitIn worktreePath ["commit-tree", trimmed treeOut, "-p", "HEAD", "-m", "pointy write snapshot"]
+                        case commitCode of
+                            ExitFailure code -> pure $ Left $ formatGitFailure "git commit-tree" code commitOut commitErr
+                            ExitSuccess -> do
+                                let commit = trimmed commitOut
+                                (refCode, refOut, refErr) <- runGitIn repoPath ["update-ref", "refs/pointy/write-snapshot", commit]
+                                pure $ case refCode of
+                                    ExitSuccess -> Right $ ReadRepoContext repoPath commit
+                                    ExitFailure code -> Left $ formatGitFailure "git update-ref" code refOut refErr
+  where
+    trimmed = filter (`notElem` ("\n\r" :: String))
+    formatGitFailure command code stdout stderr =
+        command ++ " failed with exit code " ++ show code
+            ++ (if null stdout then "" else "\nstdout:\n" ++ stdout)
+            ++ (if null stderr then "" else "\nstderr:\n" ++ stderr)
+
 withWriteRepoTransactionRaw :: (IOE :> es) => (WriteRepoContext -> ExceptT String (Eff es) a) -> Eff es (Either String a)
 withWriteRepoTransactionRaw action = do
     cfg <- liftIO $ resolveConfigPath >>= loadConfig
@@ -396,7 +419,9 @@ withWriteRepoTransactionRaw action = do
 
     withRepoLock lockPath ReadWrite $ do
         worktreePath <- liftIO $ createTempDirectory "/tmp" "pointy-worktree"
-        let cleanup = liftIO $ void $ runGitIn repoPath ["worktree", "remove", "--force", worktreePath]
+        let cleanup = liftIO $ do
+                void $ runGitIn repoPath ["update-ref", "-d", "refs/pointy/write-snapshot"]
+                void $ runGitIn repoPath ["worktree", "remove", "--force", worktreePath]
         res <-
             ( runExceptT $ do
                 (addCode, _, addErr) <- liftIO $ runGitIn repoPath ["worktree", "add", worktreePath, branch]

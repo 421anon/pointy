@@ -16,6 +16,7 @@ import qualified Data.IntMap.Strict as IntMap
 import Data.List (sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (mapMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -46,16 +47,9 @@ data ColdSummary = ColdSummary
     }
     deriving (Eq, Show)
 
-parseHistory :: String -> [(Text, UTCTime, [FilePath])]
-parseHistory output = reverse (map ordered (finish (foldl' step (Nothing, []) (lines output))))
+parseHistory :: String -> [(Text, UTCTime)]
+parseHistory output = mapMaybe parseHeader (lines output)
   where
-    ordered (commit, time, files) = (commit, time, reverse files)
-    step (current, commits) line = case parseHeader line of
-        Just (commit, time) -> (Just (commit, time, []), maybe commits (: commits) current)
-        Nothing
-            | null line -> (current, commits)
-            | otherwise -> (fmap (\(commit, time, files) -> (commit, time, line : files)) current, commits)
-    finish (current, commits) = maybe commits (: commits) current
     parseHeader line = case words line of
         [commit, seconds]
             | length commit == 40 && all isHexDigit commit

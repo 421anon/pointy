@@ -30,7 +30,7 @@ import Data.ByteArray (convert)
 import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
-import Data.List (intercalate, sortOn)
+import Data.List (intercalate, sortOn, stripPrefix)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust, mapMaybe)
 import Data.Text (Text)
@@ -171,17 +171,41 @@ cosine a b = realToFrac (VU.sum (VU.zipWith (*) a b))
 
 runEvalFixture :: (IOE :> es) => FixtureState -> Eff (Eval : es) a -> Eff es a
 runEvalFixture state = interpret $ \_ -> \case
-    EvalJson ref attr -> pure (fmap bytes (jsonAnswer (documentForRef state ref) attr))
-    EvalRaw ref attr -> pure (fmap bytes (rawAnswer (documentForRef state ref) attr))
-    EvalJsonApply ref applyExpr attr -> pure (fmap bytes (appliedAnswer (documentForRef state ref) applyExpr attr))
-    EvalHistoryJsonApply ref applyExpr attr -> pure (first EvalError (fmap bytes (appliedAnswer (documentForRef state ref) applyExpr attr)))
-    EvalImpure expression -> liftIO $ evalNixJson state expression
+    EvalJson ref attr -> do
+        document <- liftIO $ documentForRef state ref
+        pure (fmap bytes (jsonAnswer document attr))
+    EvalRaw ref attr -> do
+        document <- liftIO $ documentForRef state ref
+        pure (fmap bytes (rawAnswer document attr))
+    EvalJsonApply ref applyExpr attr -> do
+        document <- liftIO $ documentForRef state ref
+        pure (fmap bytes (appliedAnswer document applyExpr attr))
+    EvalHistoryJsonApply ref applyExpr attr -> do
+        document <- liftIO $ documentForRef state ref
+        pure (first EvalError (fmap bytes (appliedAnswer document applyExpr attr)))
+    EvalExpr expression -> liftIO $ evalNixExpression expression
 
-documentForRef :: FixtureState -> RepoSource -> FixtureDocument
+documentForRef :: FixtureState -> RepoSource -> IO FixtureDocument
 documentForRef state (RepoRef ref) = case commitFromRef ref of
-    Just rev | not (null (fixtureHeadCommit state)) && rev /= fixtureHeadCommit state -> forPriorCommit (fixtureDocument state)
-    _ -> fixtureDocument state
-documentForRef state (RepoWorktree _) = fixtureDocument state
+    Just rev
+        | not (null (fixtureHeadCommit state))
+        , rev /= fixtureHeadCommit state -> do
+            snapshot <- isSnapshotRef ref
+            pure $ if snapshot then fixtureDocument state else forPriorCommit (fixtureDocument state)
+    _ -> pure (fixtureDocument state)
+
+isSnapshotRef :: String -> IO Bool
+isSnapshotRef ref = case (repoPathFromRef ref, commitFromRef ref) of
+    (Just repoPath, Just rev) -> do
+        (code, out, _) <- cli "git" ["-C", repoPath, "rev-parse", "--verify", "--quiet", "refs/pointy/write-snapshot"]
+        pure $ code == ExitSuccess && filter (`notElem` ("\n\r" :: String)) out == rev
+    _ -> pure False
+
+repoPathFromRef :: String -> Maybe FilePath
+repoPathFromRef ref = do
+    path <- stripPrefix "git+file://" ref
+    let (repoPath, _) = break (== '?') path
+    if null repoPath then Nothing else Just repoPath
 
 commitFromRef :: String -> Maybe String
 commitFromRef ref = case T.breakOn "rev=" (T.pack ref) of
@@ -191,13 +215,12 @@ commitFromRef ref = case T.breakOn "rev=" (T.pack ref) of
     _ -> Nothing
 
 
-evalNixJson :: FixtureState -> String -> IO (Either String BS.ByteString)
-evalNixJson _state expression = do
-    (code, stdout, stderr) <- cli "nix" ["--extra-experimental-features", "nix-command", "eval", "--impure", "--json", "--expr", expression]
+evalNixExpression :: String -> IO (Either String BS.ByteString)
+evalNixExpression expression = do
+    (code, stdout, stderr) <- cli "nix" ["--extra-experimental-features", "nix-command", "eval", "--json", "--expr", expression]
     pure $ case code of
         ExitSuccess -> Right (bytes stdout)
         ExitFailure _ -> Left (T.unpack (T.strip (TE.decodeUtf8With (\_ _ -> Just '\xFFFD') (bytes stderr))))
-  where
 
 runNixFixture :: (IOE :> es) => FixtureState -> Eff (Nix : es) a -> Eff es a
 runNixFixture state = interpret $ \_ -> \case
@@ -208,7 +231,7 @@ runNixFixture state = interpret $ \_ -> \case
         ["--query", "--references", drv] -> pure (storePathsAnswer "references" (documentReferences (fixtureDocument state)) drv)
         ["--query", "--outputs", drv] -> pure (storePathsAnswer "outputs" (documentOutputs (fixtureDocument state)) drv)
         _ -> pure (ExitFailure 1, BS.empty, bytes ("fixture: unsupported nix-store invocation: " ++ unwords args))
-    RegisterGcRoot _ _ -> pure ()
+    RegisterGcRoot _ _ -> pure (Right ())
     RegisterDerivationRoot _ _ -> pure (Right ())
     IngestDirectory _ _ _ -> pure (Left "fixture: the ingest program is not available")
     ProbeMimeType path -> liftIO $ do

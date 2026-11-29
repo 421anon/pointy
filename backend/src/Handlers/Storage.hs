@@ -36,7 +36,7 @@ import Data.Aeson (FromJSON (..), eitherDecodeStrict', withObject, (.!=), (.:), 
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Lazy as LBS
-import Data.List (isPrefixOf, sortOn)
+import Data.List (sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isNothing, listToMaybe, mapMaybe)
@@ -49,9 +49,9 @@ import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
 import EffectRunner (runAppEffects)
 import Effectful (Eff, IOE, UnliftStrategy (SeqUnlift), liftIO, withEffToIO, (:>))
 import EvalOutput (evalOutputText)
-import Effects (AppEffects, AppM, ColdStorage, Eval, Nix, SlurmQuery (..), coldStorageConfigured, coldStorageDelete, coldStorageOffload, pathValidity, querySlurm, rootStorePath, runNixCli, runNixStoreCli, unrootStorePath)
+import Effects (AppEffects, AppM, ColdStorage, Eval, Nix, SlurmQuery (..), coldStorageConfigured, coldStorageDelete, coldStorageOffload, pathValid, pathValidity, querySlurm, rootStorePath, runNixCli, runNixStoreCli, unrootStorePath)
 import Handlers.Cold (clearRefusalsAndBroadcast, coldStatusFor, isOffloadingFile, mapColdProvider, onloadable, startOnload)
-import Handlers.RunStep (stepInputsNixDefs)
+import Handlers.RunStep (ExtrasTarget (..), getExtrasTarget, stepInputsNixDefs)
 import Handlers.StepOutput (resolveStepOutPath)
 import NixEvaluator (EvalFailure (..), historyEvaluatorWorkers)
 import NixStore (rootedPath)
@@ -105,9 +105,6 @@ data Caches = Caches
     , cachedSizes :: Map Text (Maybe Integer)
     , cachedHistoryError :: Maybe Text
     }
-
-storageHistoryLimit :: Int
-storageHistoryLimit = 5000
 
 scanRetryDelaySeconds :: Int
 scanRetryDelaySeconds = 60
@@ -238,6 +235,7 @@ onloadOutPaths paths = do
 deleteRevisionHandler :: Int -> Maybe Text -> AppM NoContent
 deleteRevisionHandler stepId mCommit = do
     outPath <- resolveStepOutPath stepId mCommit
+    mExtrasPath <- extrasPathAtRevision stepId mCommit
     withStorageMutationLock $ do
         refusePathBusy outPath
         refuseOffloadRunning outPath
@@ -251,12 +249,12 @@ deleteRevisionHandler stepId mCommit = do
             Right True -> do
                 deleteColdCopy outPath
                 liftIO (clearOffloadError outPath)
-                lift (removeCertificationEvidence path certificatePath)
+                lift (removeCertificationEvidence path certificatePath mExtrasPath)
                 (code, _, err) <- lift (runNixStoreCli ["--delete", path])
                 case code of
-                    ExitSuccess -> confirmStoreDeletion path certificatePath
+                    ExitSuccess -> confirmStoreDeletion path certificatePath mExtrasPath
                     ExitFailure _ -> do
-                        restoreStoreRoots path certificatePath
+                        restoreStoreRoots path certificatePath mExtrasPath
                         let message = "The store refused to delete this output: " <> storeErrorLine (TE.decodeUtf8Lenient err)
                         throwError err409{errBody = LBS.fromStrict (TE.encodeUtf8 message)}
         liftIO $ do
@@ -264,6 +262,26 @@ deleteRevisionHandler stepId mCommit = do
             recheckCold outPath
             invalidate mempty{invalidOutputs = True}
         pure NoContent
+
+extrasPathAtRevision :: Int -> Maybe Text -> AppM (Maybe FilePath)
+extrasPathAtRevision stepId mCommit = do
+    commit <- case mCommit of
+        Just revision -> pure (Just revision)
+        Nothing -> cachedHead <$> liftIO (readTVarIO cachesVar)
+    case commit of
+        Nothing -> pure Nothing
+        Just revision -> do
+            repoPath <- liftIO userRepoPath
+            resolved <- lift $ runExceptT $ do
+                ctx <- commitContextEff repoPath revision
+                target <- getExtrasTarget ctx stepId
+                pure (extrasTargetPath <$> target)
+            case resolved of
+                Left _ -> pure Nothing
+                Right Nothing -> pure Nothing
+                Right (Just path) -> do
+                    valid <- lift (pathValid path)
+                    pure (if valid then Just path else Nothing)
 
 deleteColdCopy :: (ColdStorage :> es, IOE :> es) => Text -> ExceptT ServerError (Eff es) ()
 deleteColdCopy outPath = do
@@ -281,22 +299,25 @@ deleteColdCopy outPath = do
                         Left message -> throwError err502{errBody = LBS.fromStrict (TE.encodeUtf8 ("Could not delete the output from cold storage: " <> message))}
                         Right () -> liftIO (recheckCold outPath)
 
-confirmStoreDeletion :: FilePath -> FilePath -> AppM ()
-confirmStoreDeletion path certificatePath = do
+confirmStoreDeletion :: FilePath -> FilePath -> Maybe FilePath -> AppM ()
+confirmStoreDeletion path certificatePath mExtrasPath = do
     remaining <- lift (pathValidity path)
     case remaining of
         Right False -> pure ()
         Right True -> do
-            restoreStoreRoots path certificatePath
+            restoreStoreRoots path certificatePath mExtrasPath
             liftIO (putStrLn ("Storage delete left " ++ path ++ " valid after nix-store --delete; another store path or a lower store still holds it"))
             throwError err409{errBody = "This output could not be deleted because it is still shared elsewhere. It has been kept."}
         Left err ->
             throwError err503{errBody = LBS.fromStrict (TE.encodeUtf8 ("Cannot check whether the store deleted the output: " <> TE.decodeUtf8Lenient (LBS.toStrict err)))}
 
-restoreStoreRoots :: FilePath -> FilePath -> AppM ()
-restoreStoreRoots path certificatePath = do
-    lift (rootStorePath path)
-    lift (rootStorePath certificatePath)
+restoreStoreRoots :: FilePath -> FilePath -> Maybe FilePath -> AppM ()
+restoreStoreRoots path certificatePath mExtrasPath = do
+    results <- lift $ mapM rootStorePath (path : certificatePath : maybe [] pure mExtrasPath)
+    case [message | Left message <- results] of
+        message : _ ->
+            throwError err500{errBody = LBS.fromStrict (TE.encodeUtf8 ("The output was kept, but its GC root could not be restored: " <> T.pack message))}
+        [] -> pure ()
 
 {-# NOINLINE pathMutationSemaphore #-}
 pathMutationSemaphore :: QSem
@@ -312,10 +333,11 @@ storeErrorLine stderr =
         [] -> T.strip stderr
         errors -> last errors
 
-removeCertificationEvidence :: IOE :> es => FilePath -> FilePath -> Eff es ()
-removeCertificationEvidence outPath certificate = do
+removeCertificationEvidence :: IOE :> es => FilePath -> FilePath -> Maybe FilePath -> Eff es ()
+removeCertificationEvidence outPath certificate mExtrasPath = do
     unrootStorePath outPath
     unrootStorePath certificate
+    mapM_ unrootStorePath mExtrasPath
 
 certificatePreparationError :: String -> ServerError
 certificatePreparationError reason = err500{errBody = LBS.fromStrict (TE.encodeUtf8 ("Cannot prepare the output's certificate revision: " <> T.pack reason))}
@@ -443,7 +465,6 @@ runStorageCenter = do
                     , storageScanning = False
                     , storageScanned = 0
                     , storageHistory = 0
-                    , storageTruncated = False
                     , storageRevisionCount = 0
                     , storageRevisions = []
                     , storageError = Just "Storage usage is unavailable. The server could not read it."
@@ -464,10 +485,9 @@ refresh work running = do
         seeds = revisionsFromHistory evaluations relevant
         scannedCount = length [() | (commit, _) <- relevant, evaluatedCommit commit evaluations]
         pending = [commit | (commit, _) <- relevant, not (evaluatedCommit commit evaluations)]
-        toScan = take (max 0 (storageHistoryLimit - scannedCount)) pending
         seedPaths = Set.fromList (map seedPath seeds)
         unknown = Set.filter (unknownSize (invalidOutputs work) (cachedSizes caches)) seedPaths
-    liftIO (startScan repoPath toScan)
+    liftIO (startScan repoPath pending)
     sizeOutcome <- pathSizes (Set.toList unknown)
     let sizes = Map.restrictKeys (either (const (cachedSizes caches)) (\found -> Map.union (Map.fromSet (`Map.lookup` found) unknown) (cachedSizes caches)) sizeOutcome) seedPaths
         present = Map.mapMaybe id sizes
@@ -531,10 +551,9 @@ refresh work running = do
                 , storageCold = coldBytes
                 , storageCapacity = stepOutputCapacity localBytes capacity
                 , storageColdCapacity = if coldConfigured then coldCapacityBytes else Nothing
-                , storageScanning = not (null toScan)
+                , storageScanning = not (null pending)
                 , storageScanned = scannedCount
                 , storageHistory = length relevant
-                , storageTruncated = null toScan && not (null pending)
                 , storageRevisionCount = length revisions
                 , storageRevisions = revisions
                 , storageError =
@@ -542,7 +561,7 @@ refresh work running = do
                         [ cachedHistoryError caches
                         , either Just (const Nothing) sizeOutcome
                         , either Just (const Nothing) (cachedHeadSteps caches)
-                        , if null toScan
+                        , if null pending
                             then Nothing
                             else fmap (\reason -> "Some revisions could not be evaluated yet and will be retried: " <> reason) scanFailure
                         ]
@@ -612,7 +631,7 @@ refreshHistory repoPath caches = do
                         pure
                             caches
                                 { cachedHead = Just headHash
-                                , cachedRelevant = [(commit, time) | (commit, time, files) <- entries, commitAffectsOutputs files]
+                                , cachedRelevant = entries
                                 , cachedHeadSteps = first T.pack headSteps
                                 , cachedHistoryError = Nothing
                                 }
@@ -719,21 +738,12 @@ repoHead repoPath = do
         ExitSuccess -> Right (T.strip (T.pack output))
         ExitFailure _ -> Left (T.pack err)
 
-gitHistory :: FilePath -> IO (Either Text [(Text, UTCTime, [FilePath])])
+gitHistory :: FilePath -> IO (Either Text [(Text, UTCTime)])
 gitHistory repoPath = do
-    (code, output, err) <- runGitIn repoPath ["log", "--first-parent", "--format=%H %ct", "--name-only"]
+    (code, output, err) <- runGitIn repoPath ["log", "--format=%H %ct"]
     pure $ case code of
         ExitSuccess -> Right (parseHistory output)
         ExitFailure _ -> Left (T.pack err)
-
-commitAffectsOutputs :: [FilePath] -> Bool
-commitAffectsOutputs files =
-    null files
-        || any (`elem` globalPaths) files
-        || any (\file -> any (`isPrefixOf` file) relevantPrefixes) files
-  where
-    globalPaths = ["flake.nix", "flake.lock", "pointy.nix", "main.pointy"]
-    relevantPrefixes = ["steps/", "srcFiles/", "templates/", "packages/"]
 
 startScan :: FilePath -> [Text] -> IO ()
 startScan _ [] = pure ()

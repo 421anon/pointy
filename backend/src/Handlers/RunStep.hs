@@ -5,8 +5,10 @@
 {-# LANGUAGE TypeOperators #-}
 
 module Handlers.RunStep (
+    ExtrasTarget (..),
     StepTarget (..),
     buildExtras,
+    getExtrasTarget,
     getInputGraph,
     resolveStepTargets,
     restoreJobsFromSlurm,
@@ -372,7 +374,7 @@ ensureRooted ctx sid target =
 finishStep :: App es => ReadRepoContext -> (Int, SubmitOutcome) -> Eff es ()
 finishStep ctx (sid, outcome) = case outcome of
     AlreadyCertified certificate -> do
-        rootStorePath certificate
+        rootStorePathReporting certificate
         liftIO outputsBuilt
         broadcastSingleStepForProjects sid targetCommitText certificate
         buildExtras ctx sid
@@ -406,11 +408,18 @@ finishStep ctx (sid, outcome) = case outcome of
 
 registerCertificationRoots :: App es => ReadRepoContext -> Int -> FilePath -> Eff es ()
 registerCertificationRoots ctx sid certificate = do
-    rootStorePath certificate
+    rootStorePathReporting certificate
     result <- runExceptT $ getStepOutPath ctx sid
     case result of
-        Right outPath -> rootStorePath (T.unpack outPath)
+        Right outPath -> rootStorePathReporting (T.unpack outPath)
         Left _ -> return ()
+
+rootStorePathReporting :: (Nix :> es, IOE :> es) => FilePath -> Eff es ()
+rootStorePathReporting path = do
+    result <- rootStorePath path
+    case result of
+        Left err -> liftIO $ putStrLn $ "Could not register a GC root for " ++ path ++ ": " ++ err
+        Right () -> return ()
 
 buildExtras :: App es => ReadRepoContext -> Int -> Eff es ()
 buildExtras ctx eid = do
@@ -423,7 +432,7 @@ buildExtras ctx eid = do
                 let extrasPath = extrasTargetPath target
                 built <- lift $ isBuilt extrasPath
                 if built
-                    then lift $ rootStorePath extrasPath
+                    then lift $ rootStorePathReporting extrasPath
                     else do
                         requirements <- getExtrasRequirements ctx eid
                         command <- liftIO realiseCommand
@@ -447,7 +456,7 @@ buildExtras ctx eid = do
                         case exitCode of
                             ExitSuccess -> do
                                 nowBuilt <- lift $ isBuilt extrasPath
-                                if nowBuilt then lift $ rootStorePath extrasPath else return ()
+                                if nowBuilt then lift $ rootStorePathReporting extrasPath else return ()
                             ExitFailure _ -> return ()
     case result of
         Left err -> liftIO $ putStrLn $ "buildExtras error for step " ++ show eid ++ ": " ++ err

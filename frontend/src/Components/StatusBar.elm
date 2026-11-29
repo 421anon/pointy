@@ -1198,9 +1198,6 @@ viewStorageContent model snapshot =
     in
     Html.div [ class "storage-panel__content" ]
         [ viewStorageScan snapshot
-        , Html.viewIf snapshot.truncated <|
-            Html.div [ class "storage-panel__notice" ]
-                [ Html.text "Older history is not scanned; the scan stops after 5000 changes." ]
         , Html.viewMaybe
             (\message -> Html.div [ class "storage-panel__notice storage-panel__notice--error" ] [ Html.text message ])
             snapshot.error

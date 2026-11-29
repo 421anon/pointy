@@ -15,7 +15,7 @@ module NixEvaluator (
     jsonAppliedExpression,
     evaluate,
     evaluateHistory,
-    evaluateImpure,
+    evaluateExpression,
 ) where
 
 import Control.Concurrent (forkIO)
@@ -32,7 +32,6 @@ import System.IO.Unsafe (unsafePerformIO)
 
 data RepoSource
     = RepoRef String
-    | RepoWorktree FilePath
     deriving (Eq, Ord)
 
 data RepoExpression = RepoExpression
@@ -48,7 +47,6 @@ data EvalFailure
 
 data NixEvaluator = NixEvaluator
     { pureWorker :: ReplWorker
-    , impureWorker :: ReplWorker
     }
 
 newtype HistoryEvaluator = HistoryEvaluator (TQueue QueuedEval)
@@ -95,10 +93,7 @@ defaultNixEvaluator = unsafePerformIO newNixEvaluator
 newNixEvaluator :: IO NixEvaluator
 newNixEvaluator = do
     pureQueue <- newTQueueIO
-    impureQueue <- newTQueueIO
-    NixEvaluator
-        <$> newWorker PureRepl pureQueue ReleaseWhenIdle
-        <*> newWorker ImpureRepl impureQueue ReleaseWhenIdle
+    NixEvaluator <$> newWorker PureRepl pureQueue ReleaseWhenIdle
 
 {-# NOINLINE historyNixEvaluator #-}
 historyNixEvaluator :: HistoryEvaluator
@@ -133,40 +128,27 @@ evaluateHistory (HistoryEvaluator queue) source repoExpr =
 requestForSource :: RepoSource -> RepoExpression -> NixEvalRequest
 requestForSource source repoExpr =
     NixEvalRequest
-        { evalImpure = sourceImpure source
-        , evalOutput = expressionOutput repoExpr
+        { evalOutput = expressionOutput repoExpr
         , evalApply = expressionApply repoExpr
         , evalTarget = EvalInstallable (sourceInstallable source) (expressionAttr repoExpr)
         }
 
 sourceInstallable :: RepoSource -> String
-sourceInstallable = \case
-    RepoRef reference -> reference
-    RepoWorktree path -> path
+sourceInstallable (RepoRef reference) = reference
 
-sourceImpure :: RepoSource -> Bool
-sourceImpure = \case
-    RepoRef _ -> False
-    RepoWorktree _ -> True
-
-evaluateImpure :: NixEvaluator -> String -> IO (Either String ByteString)
-evaluateImpure evaluator expr =
-    eitherFailureMessage <$> evaluateRequest evaluator (NixEvalRequest True EvalJson Nothing $ EvalExpr expr)
+evaluateExpression :: NixEvaluator -> String -> IO (Either String ByteString)
+evaluateExpression evaluator expr =
+    eitherFailureMessage <$> evaluateRequest evaluator (NixEvalRequest EvalJson Nothing (EvalExpr expr))
 
 evaluateRequest :: NixEvaluator -> NixEvalRequest -> IO (Either EvalFailure ByteString)
 evaluateRequest evaluator request =
-    enqueueEval (replWorkerQueue $ workerForRequest evaluator request) request
+    enqueueEval (replWorkerQueue (pureWorker evaluator)) request
 
 enqueueEval :: TQueue QueuedEval -> NixEvalRequest -> IO (Either EvalFailure ByteString)
 enqueueEval queue request = do
     response <- newEmptyTMVarIO
     atomically $ writeTQueue queue (QueuedEval request response)
     atomically $ takeTMVar response
-
-workerForRequest :: NixEvaluator -> NixEvalRequest -> ReplWorker
-workerForRequest evaluator request
-    | evalImpure request = impureWorker evaluator
-    | otherwise = pureWorker evaluator
 
 newWorker :: ReplKind -> TQueue QueuedEval -> ReleasePolicy -> IO ReplWorker
 newWorker kind queue release = do

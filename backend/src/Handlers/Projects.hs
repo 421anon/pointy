@@ -6,7 +6,7 @@ module Handlers.Projects (getProjectsHandler, readJsonAtCommit, readJsonAtCommit
 
 import ApiTypes (DynamicJson (..))
 import Control.Concurrent.MVar (MVar, modifyMVar_, newMVar, readMVar)
-import Control.Monad.Except (ExceptT, liftEither, throwError)
+import Control.Monad.Except (ExceptT (..), liftEither, throwError)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Class (lift)
 import Data.Aeson (FromJSON (..), Object, Result (..), ToJSON, Value (..), eitherDecode, eitherDecodeStrict', encode, fromJSON, toJSON, withObject, (.:))
@@ -33,7 +33,7 @@ import Servant.Server (ServerError, err400, err409, err500, errBody)
 import System.Exit (ExitCode (..))
 import System.IO.Unsafe (unsafePerformIO)
 import Text.Read (readMaybe)
-import UserRepo (ReadRepoContext (..), WriteRepoContext (..), commitAndPushChanges, runGitIn, runNixEvalJsonApplyInRepo, withReadRepoTransaction)
+import UserRepo (ReadRepoContext (..), WriteRepoContext (..), commitAndPushChanges, runGitIn, runNixEvalJsonApplyInRepo, snapshotWriteRepo, withReadRepoTransaction)
 
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
@@ -160,12 +160,13 @@ batchProjectOpsHandler :: [TreeOp] -> AppM NoContent
 batchProjectOpsHandler [] =
     throwError $ err400{errBody = "Empty project tree batch"}
 batchProjectOpsHandler ops = do
-    result <- lift $ withWriteRepoTransaction $ \ctx@(WriteRepoContext worktreePath) -> do
+    result <- lift $ withWriteRepoTransaction $ \ctx -> do
         let validate state plan = do
-                ensureStepsUnreviewed ctx (planDeletedSteps plan)
-                ensureDeletedStepsUnused ctx state (planDeletedSteps plan)
-        (_, plan) <- applyTreeOpsInWith worktreePath validate ops
-        removeDeletedFiles worktreePath plan
+                snapshot <- ExceptT $ snapshotWriteRepo ctx
+                ensureStepsUnreviewed snapshot (planDeletedSteps plan)
+                ensureDeletedStepsUnused snapshot state (planDeletedSteps plan)
+        (_, plan) <- applyTreeOpsInWith ctx validate ops
+        removeDeletedFiles (writeWorktreePath ctx) plan
         commitAndPushChanges ctx (describeTreeOps ops)
         return (planChangedChildren plan)
     case result of
@@ -174,7 +175,7 @@ batchProjectOpsHandler ops = do
             return NoContent
         Left err -> throwError $ err409{errBody = TLE.encodeUtf8 (TL.pack err)}
 
-ensureDeletedStepsUnused :: (Eval :> es) => WriteRepoContext -> TreeState -> [Int] -> ExceptT String (Eff es) ()
+ensureDeletedStepsUnused :: (Eval :> es) => ReadRepoContext -> TreeState -> [Int] -> ExceptT String (Eff es) ()
 ensureDeletedStepsUnused _ _ [] = return ()
 ensureDeletedStepsUnused ctx state deleted = do
     let deletedSet = Set.fromList deleted
@@ -191,7 +192,7 @@ ensureDeletedStepsUnused ctx state deleted = do
         ((stepId, dependencyId) : _) ->
             throwError $ "Step " ++ show stepId ++ " depends on step " ++ show dependencyId ++ ", so it cannot be deleted."
 
-evaluatedStepDependencies :: (Eval :> es) => WriteRepoContext -> [Int] -> ExceptT String (Eff es) (Map.Map Int [Int])
+evaluatedStepDependencies :: (Eval :> es) => ReadRepoContext -> [Int] -> ExceptT String (Eff es) (Map.Map Int [Int])
 evaluatedStepDependencies ctx remaining = do
     output <- runNixEvalJsonApplyInRepo ctx (stepDependenciesExpression remaining) "#pointy.steps"
     entries <- liftEither $ either (Left . ("Failed to evaluate step dependencies: " ++)) Right $ eitherDecodeStrict' output
@@ -223,9 +224,9 @@ postProjectHandler maybeParentId fields = do
     result <- lift $ withWriteRepoTransaction $ \ctx@(WriteRepoContext worktreePath) -> do
         projectId <- liftIO $ nextProjectId worktreePath
         liftIO $ TIO.writeFile (projectFilePath worktreePath projectId) (valueToNix (newProject fields) <> "\n")
-        _ <- liftIO $ runGitIn worktreePath ["add", "--intent-to-add", "-A"]
-        _ <- applyTreeOpsIn worktreePath [TreeLink parentId (ProjectChild projectId)]
-        output <- evalProjectDefinition ctx projectId
+        _ <- applyTreeOpsIn ctx [TreeLink parentId (ProjectChild projectId)]
+        snapshot <- ExceptT $ snapshotWriteRepo ctx
+        output <- evalProjectDefinition snapshot projectId
         commitAndPushChanges ctx $ "Create project " ++ show projectId ++ " in project " ++ show parentId
         return output
     case result of
@@ -233,5 +234,5 @@ postProjectHandler maybeParentId fields = do
         Left err -> throwError $ err400{errBody = TLE.encodeUtf8 (TL.pack err)}
 
 rewriteProjectFile :: (Eval :> es, IOE :> es) => WriteRepoContext -> Int -> T.Text -> ExceptT String (Eff es) ()
-rewriteProjectFile (WriteRepoContext worktreePath) projectId =
-    rewriteNixFile (projectFilePath worktreePath projectId)
+rewriteProjectFile ctx@(WriteRepoContext worktreePath) projectId =
+    rewriteNixFile ctx (projectFilePath worktreePath projectId)

@@ -27,7 +27,7 @@ module Effects (
     evalRaw,
     evalJsonApply,
     evalHistoryJsonApply,
-    evalImpure,
+    evalExpr,
     runNixCli,
     runNixStoreCli,
     localLogStamp,
@@ -91,7 +91,7 @@ data Eval :: Effect where
     EvalRaw :: RepoSource -> String -> Eval m (Either String ByteString)
     EvalJsonApply :: RepoSource -> String -> String -> Eval m (Either String ByteString)
     EvalHistoryJsonApply :: RepoSource -> String -> String -> Eval m (Either EvalFailure ByteString)
-    EvalImpure :: String -> Eval m (Either String ByteString)
+    EvalExpr :: String -> Eval m (Either String ByteString)
 
 type instance DispatchOf Eval = Dynamic
 
@@ -99,7 +99,7 @@ data Nix :: Effect where
     RunNixCli :: [String] -> Nix m (ExitCode, ByteString, ByteString)
     RunNixStoreCli :: [String] -> Nix m (ExitCode, ByteString, ByteString)
     PathValid :: FilePath -> Nix m (Either LBS.ByteString Bool)
-    RegisterGcRoot :: FilePath -> FilePath -> Nix m ()
+    RegisterGcRoot :: FilePath -> FilePath -> Nix m (Either String ())
     RegisterDerivationRoot :: FilePath -> FilePath -> Nix m (Either String ())
     IngestDirectory :: FilePath -> String -> (Integer -> Integer -> IO ()) -> Nix m (Either String IngestResult)
     ProbeMimeType :: FilePath -> Nix m (Maybe Text)
@@ -163,8 +163,8 @@ evalJsonApply source applyExpr attr = send (EvalJsonApply source applyExpr attr)
 evalHistoryJsonApply :: (Eval :> es) => RepoSource -> String -> String -> Eff es (Either EvalFailure ByteString)
 evalHistoryJsonApply source applyExpr attr = send (EvalHistoryJsonApply source applyExpr attr)
 
-evalImpure :: (Eval :> es) => String -> Eff es (Either String ByteString)
-evalImpure = send . EvalImpure
+evalExpr :: (Eval :> es) => String -> Eff es (Either String ByteString)
+evalExpr = send . EvalExpr
 
 runNixCli :: (Nix :> es) => [String] -> Eff es (ExitCode, ByteString, ByteString)
 runNixCli = send . RunNixCli
@@ -181,10 +181,10 @@ pathValid path = send (PathValid path) >>= either (const (pure False)) pure
 pathValidity :: (Nix :> es) => FilePath -> Eff es (Either LBS.ByteString Bool)
 pathValidity = send . PathValid
 
-registerGcRoot :: (Nix :> es) => FilePath -> FilePath -> Eff es ()
+registerGcRoot :: (Nix :> es) => FilePath -> FilePath -> Eff es (Either String ())
 registerGcRoot gcRootPath outPath = send (RegisterGcRoot gcRootPath outPath)
 
-rootStorePath :: (Nix :> es, IOE :> es) => FilePath -> Eff es ()
+rootStorePath :: (Nix :> es, IOE :> es) => FilePath -> Eff es (Either String ())
 rootStorePath path = do
     gcRootPath <- liftIO $ gcRootPathFor path
     registerGcRoot gcRootPath path

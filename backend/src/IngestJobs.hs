@@ -12,27 +12,23 @@ module IngestJobs (
 ) where
 
 import Control.Concurrent (forkIO)
-import Control.Exception (SomeException, try)
+import Control.Exception (SomeException, displayException, try)
 import Control.Monad (void, when)
-import Control.Monad.Except (ExceptT, liftEither)
-import Control.Monad.IO.Class (liftIO)
+import Control.Monad.Except (ExceptT (..))
 import qualified Data.Text as T
-import qualified Data.Text.IO as TIO
-import qualified Data.ByteString.Lazy as LBS
-import qualified Data.Text.Lazy as TL
-import qualified Data.Text.Lazy.Encoding as TLE
 import Data.Text (Text)
 import EffectRunner (runAppEffects)
 import Effectful (Eff, IOE, (:>))
+import qualified Effectful.Exception as Effectful
 import Effects (AppEffects, Eval, ingestDirectory)
-import ProjectFiles (jsonToNix, stepFilePath)
+import ProjectFiles (rewriteNixFile, stepFilePath)
 import Handlers.StepReview (ensureStepsUnreviewed)
 import Ingest (IngestResult (..), storeRefName)
 import qualified IngestBus
 import Certificates (withWriteRepoTransaction)
 import System.Directory (removeDirectoryRecursive)
 import System.IO.Error (catchIOError)
-import UserRepo (WriteRepoContext (..), commitAndPushChanges, runNixEvalImpureJsonExpr)
+import UserRepo (WriteRepoContext (..), commitAndPushChanges, snapshotWriteRepo)
 
 data IngestRequest = IngestRequest
     { ingestRequestStepId :: Int
@@ -54,33 +50,42 @@ startIngestJob request = do
 sourceName :: IngestRequest -> Text
 sourceName request = maybe "upload" (const "scratch") (ingestRequestPath request)
 
+data IngestFailure = IngestFailure
+    { ingestFailureMessage :: String
+    , ingestFailureResult :: Maybe IngestResult
+    }
+
 runJob :: Int -> IngestRequest -> IO ()
 runJob ident request = do
     outcome <- try (runAppEffects (ingest ident request))
     case outcome of
-        Left (err :: SomeException) -> failJob (show err)
-        Right (Left message) -> failJob message
+        Left (err :: SomeException) -> failJob Nothing (show err)
+        Right (Left failure) -> failJob (ingestFailureResult failure) (ingestFailureMessage failure)
         Right (Right result) -> do
             when (not (ingestReferencesSource result)) (discardStaging request)
             IngestBus.recordSuccess ident (ingestNarHash result)
   where
-    failJob message = do
-        discardStaging request
+    failJob ingested message = do
+        when (maybe True (not . ingestReferencesSource) ingested) (discardStaging request)
         IngestBus.recordFailure ident (T.pack message)
 
-ingest :: Int -> IngestRequest -> Eff AppEffects (Either String IngestResult)
+ingest :: Int -> IngestRequest -> Eff AppEffects (Either IngestFailure IngestResult)
 ingest ident request = do
     result <- ingestDirectory (ingestRequestDirectory request) storeRefName (IngestBus.recordProgress ident)
     case result of
-        Left message -> pure (Left message)
+        Left message -> pure (Left (IngestFailure message Nothing))
         Right ingested -> do
-            written <- withWriteRepoTransaction $ \context -> do
-                ensureStepsUnreviewed context [ingestRequestStepId request]
-                updateStepNixFile context (ingestRequestStepId request) (ingestNarHash ingested)
-                commitAndPushChanges context (ingestRequestMessage request)
+            written <-
+                Effectful.try $
+                    withWriteRepoTransaction $ \context -> do
+                        snapshot <- ExceptT $ snapshotWriteRepo context
+                        ensureStepsUnreviewed snapshot [ingestRequestStepId request]
+                        updateStepNixFile context (ingestRequestStepId request) (ingestNarHash ingested)
+                        commitAndPushChanges context (ingestRequestMessage request)
             pure $ case written of
-                Left message -> Left message
-                Right () -> Right ingested
+                Left (err :: SomeException) -> Left (IngestFailure (displayException err) (Just ingested))
+                Right (Left message) -> Left (IngestFailure message (Just ingested))
+                Right (Right ()) -> Right ingested
 
 discardStaging :: IngestRequest -> IO ()
 discardStaging request = case ingestRequestStaging request of
@@ -91,10 +96,6 @@ discardDirectory :: FilePath -> IO ()
 discardDirectory directory = removeDirectoryRecursive directory `catchIOError` \_ -> pure ()
 
 updateStepNixFile :: (Eval :> es, IOE :> es) => WriteRepoContext -> Int -> Text -> ExceptT String (Eff es) ()
-updateStepNixFile (WriteRepoContext worktreePath) stepId hash = do
-    let nixFilePath = stepFilePath worktreePath stepId
-        nixExpr = "let orig = import " <> T.pack nixFilePath <> "; in orig // { args = orig.args // { uploaded = (orig.args.uploaded or {}) // { hash = \"" <> hash <> "\"; }; }; }"
-
-    output <- runNixEvalImpureJsonExpr (T.unpack nixExpr)
-    nixResult <- liftEither $ jsonToNix (LBS.fromStrict output)
-    liftIO $ TIO.writeFile nixFilePath nixResult
+updateStepNixFile ctx@(WriteRepoContext worktreePath) stepId hash =
+    rewriteNixFile ctx (stepFilePath worktreePath stepId) $
+        "orig // { args = orig.args // { uploaded = (orig.args.uploaded or {}) // { hash = \"" <> hash <> "\"; }; }; }"

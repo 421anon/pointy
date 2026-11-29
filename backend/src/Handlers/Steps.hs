@@ -26,7 +26,7 @@ import ProjectTree (ChildRef (..), TreeOp (..))
 import Servant (NoContent (..), throwError)
 import Servant.Server (err400, err409, err500, errBody)
 import System.Process (readProcessWithExitCode)
-import UserRepo (ReadRepoContext (..), WriteRepoContext (..), commitAndPushChanges, commitRepoChanges, pushRepoChanges, runGitIn, runNixEvalJsonApplyInRepo, runNixEvalJsonInRepo, withReadRepoTransaction, writeRepoHeadContext)
+import UserRepo (ReadRepoContext (..), WriteRepoContext (..), commitAndPushChanges, commitRepoChanges, pushRepoChanges, runNixEvalJsonApplyInRepo, runNixEvalJsonInRepo, snapshotWriteRepo, withReadRepoTransaction, writeRepoHeadContext)
 
 prefetchDownloadUrl :: T.Text -> AppM (T.Text, T.Text)
 prefetchDownloadUrl url = do
@@ -115,7 +115,8 @@ patchStepHandler stepId (DynamicJson jsonBody) = do
 
         case mDownloaded of
             Just _ -> do
-                _ <- runNixEvalJsonInRepo ctx (stepDefAttr stepId)
+                snapshot <- liftEither =<< lift (snapshotWriteRepo ctx)
+                _ <- runNixEvalJsonInRepo snapshot (stepDefAttr stepId)
                 return ()
             Nothing -> return ()
 
@@ -165,17 +166,18 @@ postStepHandler maybeProjectId maybeSourceId (DynamicJson jsonBody) = do
     result <- lift $ withWriteRepoTransaction $ \ctx@(WriteRepoContext worktreePath) -> do
         stepId <- saveStep worktreePath Nothing (unDynamicJson finalBody)
         liftIO $ copyClonedSrcFiles worktreePath maybeSourceId stepId
-        _ <- liftIO $ runGitIn worktreePath ["add", "--intent-to-add", "-A"]
 
-        templatesW <- discoverDownloadTemplates ctx
+        templatesSnapshot <- liftEither =<< lift (snapshotWriteRepo ctx)
+        templatesW <- discoverDownloadTemplates templatesSnapshot
         let isDownloadW = maybe False (\t -> Set.member t templatesW) mReqType
         when (isDownload /= isDownloadW) $
             throwError "Step kind classification changed; retry"
         case maybeProjectId of
             Just projectId ->
-                void (applyTreeOpsIn worktreePath [TreeLink projectId (StepChild stepId)])
+                void (applyTreeOpsIn ctx [TreeLink projectId (StepChild stepId)])
             Nothing -> return ()
-        output <- catchError (runNixEvalJsonInRepo ctx (stepDefAttr stepId)) $ \err -> do
+        snapshot <- liftEither =<< lift (snapshotWriteRepo ctx)
+        output <- catchError (runNixEvalJsonInRepo snapshot (stepDefAttr stepId)) $ \err -> do
             _ <- liftIO $ readProcessWithExitCode "git" ["-C", worktreePath, "rm", "-f", stepFilePath worktreePath stepId] ""
             throwError err
         let cloneNote = maybe "" (\srcId -> " (clone of " ++ show srcId ++ ")") maybeSourceId

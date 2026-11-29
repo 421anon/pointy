@@ -55,10 +55,10 @@ main = do
 checkHistoryParsing :: IO ()
 checkHistoryParsing = do
     assertEqual
-        "commits are newest first and carry their files"
-        ( [ ("c" <> T.replicate 39 "c", time 300, ["steps/2.nix"])
-          , ("b" <> T.replicate 39 "b", time 200, ["steps/1.nix", "steps/2.nix"])
-          , ("a" <> T.replicate 39 "a", time 100, ["steps/1.nix"])
+        "commits are newest first"
+        ( [ ("c" <> T.replicate 39 "c", time 300)
+          , ("b" <> T.replicate 39 "b", time 200)
+          , ("a" <> T.replicate 39 "a", time 100)
           ]
         )
         (parseHistory sampleLog)
@@ -326,17 +326,8 @@ sampleLog :: String
 sampleLog =
     unlines
         [ "cccccccccccccccccccccccccccccccccccccccc 300"
-        , ""
-        , "steps/2.nix"
-        , ""
         , "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 200"
-        , ""
-        , "steps/1.nix"
-        , "steps/2.nix"
-        , ""
         , "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 100"
-        , ""
-        , "steps/1.nix"
         ]
 
 sampleHistory :: [(Text, UTCTime, Map Int CachedStep)]

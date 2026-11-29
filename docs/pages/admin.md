@@ -14,7 +14,7 @@ A Pointy deployment has five moving parts:
 
 1. **Frontend**: the browser UI where users manage folders, steps, runs, outputs, and share links.
 2. **Backend**: a service that reads and writes the user repository, serves API endpoints, streams live step statuses, accepts uploads, runs ingest jobs, scratch wraps, and two-sandbox agent sessions, and starts or stops builds.
-3. **Nix evaluation**: two long-lived `nix repl` sessions evaluate the user repository: a pure one for pinned `git+file` revisions and an impure one for write worktrees and raw expressions. Short-lived `nix eval` processes handle bulk certificate work, and a write-once certificate store under `/home/backend/.local/state/pointy/certificates/` caches each step key's certificate and output paths.
+3. **Nix evaluation**: one long-lived pure `nix repl` session evaluates the user repository, covering pinned `git+file` revisions and snapshots of write worktrees. Short-lived `nix eval` processes handle bulk certificate work, and a write-once certificate store under `/home/backend/.local/state/pointy/certificates/` caches each step key's certificate and output paths.
 4. **User repository**: a Git-backed Nix flake that stores templates, optional presets, step definitions, folder definitions, and source files. Folders nest: `projects/<id>.nix` holds tagged `children`, and the root folder **Home** is `projects/0.nix`.
 5. **Nix / Slurm runtime**: each build target is a derivation the backend evaluated. Slurm batch jobs run a configured realise command against that derivation, by default `pointy-realise`, which runs `nix build` on it and its pinned inputs.
 

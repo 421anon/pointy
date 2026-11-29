@@ -29,7 +29,7 @@ import Effects (AppEffects, ColdStorage (..), Eval (..), Inference (..), LogStam
 import Ingest (runIngest)
 import Network.HTTP.Types.URI (Query, parseQuery)
 import Processes (cli, cliBytes)
-import NixEvaluator (defaultNixEvaluator, evaluate, evaluateHistory, evaluateImpure, historyNixEvaluator, jsonAppliedExpression, jsonExpression, rawExpression)
+import NixEvaluator (defaultNixEvaluator, evaluate, evaluateExpression, evaluateHistory, historyNixEvaluator, jsonAppliedExpression, jsonExpression, rawExpression)
 import ProviderHttp (embedRequest, judgeRequest)
 import System.Directory (doesFileExist, getFileSize, getModificationTime, renameFile)
 import System.Environment (lookupEnv)
@@ -84,7 +84,7 @@ runEvalProduction = interpret $ \_ -> \case
     EvalRaw source attr -> liftIO $ evaluate defaultNixEvaluator source (rawExpression attr)
     EvalJsonApply source applyExpr attr -> liftIO $ evaluate defaultNixEvaluator source (jsonAppliedExpression applyExpr attr)
     EvalHistoryJsonApply source applyExpr attr -> liftIO $ evaluateHistory historyNixEvaluator source (jsonAppliedExpression applyExpr attr)
-    EvalImpure expression -> liftIO $ evaluateImpure defaultNixEvaluator expression
+    EvalExpr expression -> liftIO $ evaluateExpression defaultNixEvaluator expression
 
 runNixProduction :: (IOE :> es) => Eff (Nix : es) a -> Eff es a
 runNixProduction = interpret $ \_ -> \case
@@ -97,8 +97,10 @@ runNixProduction = interpret $ \_ -> \case
             ExitFailure _ | T.isInfixOf "does not exist in the store" (T.pack err) || T.isInfixOf "is not valid" (T.pack err) -> Right False
             ExitFailure _ -> Left (LBS.fromStrict (TE.encodeUtf8 (T.pack err)))
     RegisterGcRoot gcRootPath outPath -> do
-        _ <- liftIO $ cli "nix-store" ["--add-root", gcRootPath, "--realise", outPath]
-        pure ()
+        (code, _, err) <- liftIO $ cli "nix-store" ["--add-root", gcRootPath, "--realise", outPath]
+        pure $ case code of
+            ExitSuccess -> Right ()
+            ExitFailure _ -> Left (gcRootErrorLine err)
     RegisterDerivationRoot gcRootPath drvPath -> do
         let expression =
                 "derivation { name = \"pointy-realise-root\"; system = builtins.currentSystem; builder = \"/bin/sh\"; args = [ \"-c\" \"\" ]; target = builtins.storePath "
@@ -120,6 +122,11 @@ runNixProduction = interpret $ \_ -> \case
             ExitSuccess -> Just (T.strip (T.pack stdout))
             ExitFailure _ -> Nothing
     LocalLogStamp drv -> liftIO $ productionLogStamp drv
+
+gcRootErrorLine :: String -> String
+gcRootErrorLine err = case [line | line <- T.lines (T.pack err), "error:" `T.isInfixOf` line] of
+    [] -> T.unpack (T.strip (T.pack err))
+    errors -> T.unpack (T.strip (last errors))
 
 retargetGcRoot :: FilePath -> FilePath -> IO ()
 retargetGcRoot gcRootPath target = do

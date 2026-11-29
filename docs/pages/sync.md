@@ -17,7 +17,7 @@ The backend commits and pushes on every user edit. It does not fetch periodicall
 
 Until one of these runs, a direct push to the remote is invisible to unpinned reads. When histories diverge, the backend resolves conflicts automatically where it can.
 
-Writes run in a temporary worktree under `/tmp/pointy-worktree*` and take one exclusive lock; reads wait for writes, including while a push runs.
+Writes run in a temporary worktree under `/tmp/pointy-worktree*` and take one exclusive lock; reads wait for writes, including while a push runs. Reads inside a write transaction evaluate a snapshot commit under `refs/pointy/write-snapshot`, which the transaction deletes when it ends.
 
 ### On fetch
 
@@ -47,7 +47,7 @@ If you place Pointy behind a reverse proxy, make sure this connection is allowed
 
 ## Nix evaluation
 
-User-repository expressions are evaluated by two long-lived `nix repl` sessions: a **pure** session for pinned `git+file` revisions and an **impure** session for write worktrees and raw expressions. Each session serves one request at a time from a FIFO queue and binds each distinct installable once, reusing it for later requests. When a session has been idle, the backend reads its memory; above **2 GiB RSS** it closes the session and logs `Warning: <PureRepl|ImpureRepl> nix repl released at <N> MiB RSS`. The next request starts a fresh session, and a request whose session died is retried once. There is no warm-up and no configurable memory limit.
+User-repository expressions are evaluated by one long-lived **pure** `nix repl` session, for pinned `git+file` revisions, write snapshots, and raw file expressions. It serves one request at a time from a FIFO queue and binds each distinct installable once, reusing it for later requests. When the session has been idle, the backend reads its memory; above **2 GiB RSS** it closes the session and logs `Warning: PureRepl nix repl released at <N> MiB RSS`. The next request starts a fresh session, and a request whose session died is retried once. There is no warm-up and no configurable memory limit.
 
 Bulk certificate work runs short-lived `nix eval` processes, with step keys evaluated in batches of 512. After every successful write the backend forks a certificate refresh at the new head; a refresh is also scheduled when a status request meets step keys that are not stored yet. Only one refresh runs at a time and the newest pending commit is queued; the journal logs `Certificate refresh for <c> skipped|failed: …`.
 

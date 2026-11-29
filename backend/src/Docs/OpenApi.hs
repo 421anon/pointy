@@ -382,7 +382,6 @@ instance ToSchema StorageView where
                 , ("scanning", boolField)
                 , ("scanned", integerField)
                 , ("history", integerField)
-                , ("truncated", boolField)
                 , ("revisionCount", integerField)
                 , ("revisions", arrayOf revisionSchema)
                 , ("error", nullableField OpenApiString)

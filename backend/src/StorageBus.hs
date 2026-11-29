@@ -171,7 +171,6 @@ data StorageView = StorageView
     , storageScanning :: Bool
     , storageScanned :: Int
     , storageHistory :: Int
-    , storageTruncated :: Bool
     , storageRevisionCount :: Int
     , storageRevisions :: [StorageRevision]
     , storageError :: Maybe Text
@@ -190,7 +189,6 @@ instance ToJSON StorageView where
             , "scanning" .= storageScanning view
             , "scanned" .= storageScanned view
             , "history" .= storageHistory view
-            , "truncated" .= storageTruncated view
             , "revisionCount" .= storageRevisionCount view
             , "revisions" .= storageRevisions view
             , "error" .= storageError view

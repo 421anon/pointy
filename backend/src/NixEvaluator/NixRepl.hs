@@ -46,14 +46,13 @@ data NixEvalTarget
     deriving (Eq, Show)
 
 data NixEvalRequest = NixEvalRequest
-    { evalImpure :: Bool
-    , evalOutput :: NixEvalOutput
+    { evalOutput :: NixEvalOutput
     , evalApply :: Maybe String
     , evalTarget :: NixEvalTarget
     }
     deriving (Eq, Show)
 
-data ReplKind = PureRepl | ImpureRepl
+data ReplKind = PureRepl
     deriving (Eq, Show)
 
 replSystem :: String
@@ -86,10 +85,7 @@ data ReplOutcome
 openSession :: ReplKind -> IO ReplSession
 openSession kind = do
     events <- newTQueueIO
-    let args =
-            ["repl", "--extra-experimental-features", "nix-command flakes"]
-                ++ (if kind == PureRepl then ["--option", "pure-eval", "true"] else [])
-                ++ ["--impure" | kind == ImpureRepl]
+    let args = ["repl", "--extra-experimental-features", "nix-command flakes", "--option", "pure-eval", "true"]
         cp =
             (proc "nix" args)
                 { std_in = CreatePipe

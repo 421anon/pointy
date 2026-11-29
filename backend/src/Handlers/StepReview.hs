@@ -60,7 +60,7 @@ import System.Exit (ExitCode (..))
 import System.FilePath (takeFileName, (</>))
 import System.IO.Temp (withTempDirectory)
 import System.Process (readProcessWithExitCode)
-import UserRepo (ReadRepoContext (..), RepoContext, WriteRepoContext (..), commitAndPushChanges, commitContextEff, runNix, runNixEvalJsonApplyInRepo, userRepoPath, withReadRepoTransaction)
+import UserRepo (ReadRepoContext (..), RepoContext, WriteRepoContext (..), commitAndPushChanges, commitContextEff, runNix, runNixEvalJsonApplyInRepo, snapshotWriteRepo, userRepoPath, withReadRepoTransaction)
 
 data ReviewComparison
     = NoReview
@@ -161,7 +161,8 @@ reviewStepHandler stepId mCommit request = do
                 setReview context stepId (Just (Review revision by comments))
                 commitAndPushChanges context $ "review step " ++ show stepId ++ " by " ++ T.unpack by
                 pure False
-        review <- stepReview context stepId
+        snapshot <- liftEither =<< lift (snapshotWriteRepo context)
+        review <- stepReview snapshot stepId
         reviewedOutputs <- reviewedPaths repoPath stepOutPaths (Map.singleton stepId review)
         comparison <- Map.findWithDefault NoReview stepId <$> stepComparisons viewed (Map.singleton stepId review) reviewedOutputs
         case comparison of
@@ -183,7 +184,8 @@ reviewStepHandler stepId mCommit request = do
 removeReviewHandler :: Int -> AppM NoContent
 removeReviewHandler stepId = do
     removed <- lift (withWriteRepoTransaction $ \context -> do
-        reviewed <- any isJust <$> stepReviews context [stepId]
+        snapshot <- liftEither =<< lift (snapshotWriteRepo context)
+        reviewed <- any isJust <$> stepReviews snapshot [stepId]
         when reviewed $ do
             setReview context stepId Nothing
             commitAndPushChanges context $ "remove review of step " ++ show stepId
@@ -512,7 +514,7 @@ reviewedOutputUnbuiltDetail :: Int -> FilePath -> Text
 reviewedOutputUnbuiltDetail stepId outPath =
     T.pack $ "Step " ++ show stepId ++ ": the reviewed revision has no built output (" ++ outPath ++ "). Rebuild the reviewed revision or remove the review."
 
-ensureStepsUnreviewed :: (RepoContext ctx, Eval :> es) => ctx -> [Int] -> ExceptT String (Eff es) ()
+ensureStepsUnreviewed :: (Eval :> es) => ReadRepoContext -> [Int] -> ExceptT String (Eff es) ()
 ensureStepsUnreviewed ctx stepIds = do
     reviews <- stepReviews ctx stepIds
     when (any isJust reviews) $ throwError "Reviewed steps cannot be edited. Remove the review first."
@@ -595,8 +597,8 @@ storeHashes paths = do
     pure $ Map.mapMaybe (fmap narHash) (infos :: Map FilePath (Maybe PathInfo))
 
 setReview :: (Eval :> es, IOE :> es) => WriteRepoContext -> Int -> Maybe Review -> ExceptT String (Eff es) ()
-setReview (WriteRepoContext worktreePath) stepId mReview =
-    rewriteNixFile (stepFilePath worktreePath stepId) $ case mReview of
+setReview ctx@(WriteRepoContext worktreePath) stepId mReview =
+    rewriteNixFile ctx (stepFilePath worktreePath stepId) $ case mReview of
         Just (Review revision by comments) ->
             "orig // { reviewedRevision = " <> nixString revision <> "; reviewedBy = " <> nixString by <> "; reviewComments = " <> nixString comments <> "; }"
         Nothing -> "builtins.removeAttrs orig [ \"reviewedRevision\" \"reviewedBy\" \"reviewComments\" ]"

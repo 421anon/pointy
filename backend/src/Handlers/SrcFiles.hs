@@ -34,7 +34,7 @@ import Servant (Header, Headers, NoContent (..), ServerError (..), Tagged (..), 
 import qualified Servant.Types.SourceT as S
 import System.Directory (createDirectoryIfMissing, doesFileExist, doesPathExist, removeFile)
 import System.FilePath (isAbsolute, splitDirectories, takeDirectory, (</>))
-import UserRepo (ReadRepoContext (..), WriteRepoContext (..), commitAndPushChanges, commitContext, runNixEvalJsonApplyInRepo, withReadRepoTransaction)
+import UserRepo (ReadRepoContext (..), WriteRepoContext (..), commitAndPushChanges, commitContext, runNixEvalJsonApplyInRepo, snapshotWriteRepo, withReadRepoTransaction)
 
 data UserRepoInfo = UserRepoInfo
     { url :: Text
@@ -112,7 +112,8 @@ mutateSrcFile stepId rel verb falseErr action
         throwError err400{errBody = "Invalid source file path"}
     | otherwise = do
         result <- lift $ withWriteRepoTransaction $ \ctx@(WriteRepoContext worktreePath) -> do
-            ensureStepsUnreviewed ctx [stepId]
+            snapshot <- ExceptT $ snapshotWriteRepo ctx
+            ensureStepsUnreviewed snapshot [stepId]
             done <- liftIO $ action (worktreePath </> "srcFiles" </> relPath)
             when done $ commitAndPushChanges ctx (verb ++ " source file " ++ relPath)
             pure done

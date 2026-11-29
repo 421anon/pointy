@@ -234,7 +234,6 @@ type alias StorageView =
     , scanning : Bool
     , scanned : Int
     , history : Int
-    , truncated : Bool
     , revisionCount : Int
     , revisions : List StorageRevision
     , error : Maybe String

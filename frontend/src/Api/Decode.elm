@@ -1107,7 +1107,6 @@ storageView =
         |> required "scanning" Decode.bool
         |> required "scanned" Decode.int
         |> required "history" Decode.int
-        |> required "truncated" Decode.bool
         |> required "revisionCount" Decode.int
         |> required "revisions" (Decode.list storageRevision)
         |> optional "error" (maybe Decode.string) Nothing
