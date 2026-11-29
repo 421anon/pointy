@@ -21,7 +21,6 @@ module Handlers.Storage (
     runningRefusal,
     runningStepStates,
     runStorageCenter,
-    stillValidStorePaths,
     storageHandler,
     uploadedPathUsedByOtherStep,
 ) where
@@ -302,12 +301,10 @@ deleteSharedRevision stepId mCommit path certificatePath mExtrasPath = do
                 Just upload
                     | upload `notElem` releaseRoots -> restoreUploadRoot upload
                 _ -> pure ()
-            stillValid <- lift (stillValidStorePaths releaseRoots)
-            unless (null stillValid) $ do
-                released <- lift (releaseStorePaths stillValid)
-                case released of
-                    Left message -> throwError err502{errBody = LBS.fromStrict (TE.encodeUtf8 ("Could not release the output from the shared store: " <> message))}
-                    Right () -> pure ()
+            released <- lift (releaseStorePaths (map T.pack (nub releaseRoots)))
+            case released of
+                Left message -> throwError err502{errBody = LBS.fromStrict (TE.encodeUtf8 ("Could not release the output from the shared store: " <> message))}
+                Right () -> pure ()
 
 deleteSharedLocalPaths :: Nix :> es => [FilePath] -> Maybe FilePath -> Eff es (Either Text [FilePath])
 deleteSharedLocalPaths baseRoots uploadPath = do
@@ -431,13 +428,6 @@ deleteStorePaths (path : rest) = do
     case code of
         ExitSuccess -> deleteStorePaths rest
         ExitFailure _ -> pure (Left (storeErrorLine (TE.decodeUtf8Lenient err)))
-
-stillValidStorePaths :: Nix :> es => [FilePath] -> Eff es [Text]
-stillValidStorePaths paths = fmap catMaybes $ forM paths $ \path -> do
-    validity <- pathValidity path
-    pure $ case validity of
-        Right False -> Nothing
-        _ -> Just (T.pack path)
 
 {-# NOINLINE pathMutationSemaphore #-}
 pathMutationSemaphore :: QSem

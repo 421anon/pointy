@@ -28,7 +28,7 @@ import Effectful.Dispatch.Dynamic (interpret)
 import Effects (ColdStorage (..), Nix (..))
 import Fixture.Document (FixtureDocument (..))
 import Interpreters.Fixture (newFixtureState, runFixture)
-import Handlers.Storage (HeadStep (..), RunningJob (..), deleteColdCopy, deleteSharedLocalPaths, deleteStorePaths, deletionPaths, headUploadPaths, pathOwners, runningRefusal, runningStepStates, stillValidStorePaths, uploadedPathUsedByOtherStep)
+import Handlers.Storage (HeadStep (..), RunningJob (..), deleteColdCopy, deleteSharedLocalPaths, deleteStorePaths, deletionPaths, headUploadPaths, pathOwners, runningRefusal, runningStepStates, uploadedPathUsedByOtherStep)
 import Interpreters.Production (storeReleaseArgs)
 import System.Exit (ExitCode (..))
 import BuildRunner (JobComment (..), encodeJobComment, parseSlurmJobLine)
@@ -254,10 +254,6 @@ checkStoreDeletionSequence = do
     refused <- runEff $ runNixTest refusedCalls (\path -> Right (path /= "/nix/store/b")) (deleteStorePaths ["/nix/store/a", "/nix/store/b", "/nix/store/c"])
     assertEqual "a refused path stops later deletes" ["/nix/store/a", "/nix/store/b"] =<< readIORef refusedCalls
     assertEqual "a refused path reports Nix's error line" (Left "error: this path is still alive") refused
-    validityCalls <- newIORef []
-    released <- runEff $ runNixTest validityCalls (\path -> if path == "/nix/store/b" then Right False else if path == "/nix/store/c" then Left "unavailable" else Right True) (stillValidStorePaths ["/nix/store/a", "/nix/store/b", "/nix/store/c"])
-    assertEqual "release keeps still-valid and unknown paths but drops invalid ones" ["/nix/store/a", "/nix/store/c"] released
-    assertEqual "release checks every path" ["/nix/store/a", "/nix/store/b", "/nix/store/c"] =<< readIORef validityCalls
 
 runNixTest :: (IOE :> es) => IORef [FilePath] -> (FilePath -> Either String Bool) -> Eff (Nix : es) a -> Eff es a
 runNixTest calls validity = interpret $ \_ operation -> case operation of
