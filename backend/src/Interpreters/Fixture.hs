@@ -41,7 +41,7 @@ import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import qualified Data.Vector.Unboxed as VU
 import Effectful (Eff, IOE, liftIO, runEff, (:>))
 import Effectful.Dispatch.Dynamic (interpret)
-import Effects (AppEffects, ColdStorage (..), Eval (..), Inference (..), LogStamp (..), Nix (..), Slurm (..), SlurmQuery (..), SubmitRequest (..))
+import Effects (AppEffects, ColdStorage (..), Eval (..), Inference (..), LogStamp (..), Nix (..), Slurm (..), SlurmQuery (..), StoreRelease (..), SubmitRequest (..))
 import Fixture.Document (FixtureDocument (..), appliedAnswer, coldStorageStatus, derivationAnswer, derivationOutputs, forPriorCommit, jsonAnswer, logAnswer, narSizeFor, pseudoHash, rawAnswer)
 import JobWatch (markJobNameEnded)
 import NixEvaluator (EvalFailure (..), RepoSource (..))
@@ -122,7 +122,7 @@ savingState = "SAVING"
 
 runFixture :: FixtureState -> Eff AppEffects a -> IO a
 runFixture state action =
-    runEff (runInferenceFixture (runColdStorageFixture state (runSlurmFixture state (runNixFixture state (runEvalFixture state action)))))
+    runEff (runInferenceFixture (runStoreReleaseFixture (runColdStorageFixture state (runSlurmFixture state (runNixFixture state (runEvalFixture state action))))))
 
 runInferenceFixture :: (IOE :> es) => Eff (Inference : es) a -> Eff es a
 runInferenceFixture = interpret $ \_ -> \case
@@ -136,6 +136,11 @@ runColdStorageFixture state = interpret $ \_ -> \case
     ColdStorageOnload _ _ -> pure (Right ())
     ColdStorageOffload _ _ -> pure (Right ())
     ColdStorageDelete _ -> pure (Right ())
+
+runStoreReleaseFixture :: (IOE :> es) => Eff (StoreRelease : es) a -> Eff es a
+runStoreReleaseFixture = interpret $ \_ -> \case
+    StoreReleaseConfigured -> pure False
+    StoreReleasePaths _ -> pure (Right ())
 
 jsonBytes :: A.Value -> BS.ByteString
 jsonBytes = LBS.toStrict . A.encode

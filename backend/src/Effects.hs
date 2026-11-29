@@ -19,6 +19,7 @@ module Effects (
     LogStamp (..),
     Slurm (..),
     ColdStorage (..),
+    StoreRelease (..),
     Inference (..),
     SubmitRequest (..),
     SlurmQuery (..),
@@ -51,6 +52,8 @@ module Effects (
     coldStorageOnload,
     coldStorageOffload,
     coldStorageDelete,
+    storeReleaseConfigured,
+    releaseStorePaths,
     embedTexts,
     judgeCandidates,
 ) where
@@ -77,9 +80,9 @@ import ProviderHttp (JudgeTask)
 import Servant.Server (ServerError)
 import Servant.Server.Internal.Handler (Handler (..))
 
-type AppEffects = '[Eval, Nix, Slurm, ColdStorage, Inference, IOE]
+type AppEffects = '[Eval, Nix, Slurm, ColdStorage, StoreRelease, Inference, IOE]
 
-type App es = (Eval :> es, Nix :> es, Slurm :> es, ColdStorage :> es, Inference :> es, IOE :> es)
+type App es = (Eval :> es, Nix :> es, Slurm :> es, ColdStorage :> es, StoreRelease :> es, Inference :> es, IOE :> es)
 
 type AppM = ExceptT ServerError (Eff AppEffects)
 
@@ -128,6 +131,12 @@ data ColdStorage :: Effect where
     ColdStorageDelete :: Text -> ColdStorage m (Either Text ())
 
 type instance DispatchOf ColdStorage = Dynamic
+
+data StoreRelease :: Effect where
+    StoreReleaseConfigured :: StoreRelease m Bool
+    StoreReleasePaths :: [Text] -> StoreRelease m (Either Text ())
+
+type instance DispatchOf StoreRelease = Dynamic
 
 data Inference :: Effect where
     Embed :: [Text] -> Inference m (Either String [VU.Vector Float])
@@ -286,6 +295,12 @@ coldStorageOffload outPath = send . ColdStorageOffload outPath
 
 coldStorageDelete :: (ColdStorage :> es) => Text -> Eff es (Either Text ())
 coldStorageDelete = send . ColdStorageDelete
+
+storeReleaseConfigured :: (StoreRelease :> es) => Eff es Bool
+storeReleaseConfigured = send StoreReleaseConfigured
+
+releaseStorePaths :: (StoreRelease :> es) => [Text] -> Eff es (Either Text ())
+releaseStorePaths = send . StoreReleasePaths
 
 embedTexts :: (Inference :> es) => [Text] -> Eff es (Either String [VU.Vector Float])
 embedTexts = send . Embed

@@ -25,10 +25,12 @@ import Data.Time.Clock (UTCTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Effectful (Eff, IOE, liftIO, runEff, (:>))
 import Effectful.Dispatch.Dynamic (interpret)
-import Effects (ColdStorage (..))
+import Effects (ColdStorage (..), Nix (..))
 import Fixture.Document (FixtureDocument (..))
 import Interpreters.Fixture (newFixtureState, runFixture)
-import Handlers.Storage (HeadStep (..), RunningJob (..), deleteColdCopy, pathOwners, runningRefusal, runningStepStates)
+import Handlers.Storage (HeadStep (..), RunningJob (..), deleteColdCopy, deleteSharedLocalPaths, deleteStorePaths, deletionPaths, headUploadPaths, pathOwners, runningRefusal, runningStepStates, stillValidStorePaths, uploadedPathUsedByOtherStep)
+import Interpreters.Production (storeReleaseArgs)
+import System.Exit (ExitCode (..))
 import BuildRunner (JobComment (..), encodeJobComment, parseSlurmJobLine)
 import StepEvaluations (CachedStep (..), EvaluationRecord, StepEvaluations, decodeEvaluationLog, emptyStepEvaluations, encodeEvaluationRecords, recordEvaluation)
 import StorageBus (StorageBlocker (..), StorageCapacity (..), StorageRevision (..), parseStorageCapacity, revisionMovable)
@@ -51,6 +53,11 @@ main = do
     checkValidityBatchSkipsNonStorePaths
     checkSharedOutputOwners
     checkRevisionBlockScope
+    checkDeletionPaths
+    checkStoreDeletionSequence
+    checkSharedDeleteBestEffort
+    checkUploadRoots
+    checkStoreReleaseArgs
 
 checkHistoryParsing :: IO ()
 checkHistoryParsing = do
@@ -100,11 +107,15 @@ checkDirectReaders = do
     graph = Map.fromList [(1, Set.empty), (2, Set.singleton 1), (3, Set.singleton 2)]
 
 checkHeadStepInputs :: IO ()
-checkHeadStepInputs =
+checkHeadStepInputs = do
     assertEqual
         "head steps decode their direct inputs"
-        (Right (HeadStep "reader" (Set.singleton 2) "/nix/store/out" "/nix/store/cert"))
+        (Right (HeadStep "reader" (Set.singleton 2) "/nix/store/out" "/nix/store/cert" Nothing))
         (eitherDecode "{\"name\":\"reader\",\"inputs\":[2],\"output\":\"/nix/store/out\",\"certificate\":\"/nix/store/cert\"}")
+    assertEqual
+        "head steps decode their upload path"
+        (Right (HeadStep "upload" Set.empty "/nix/store/out" "/nix/store/cert" (Just "/nix/store/data")))
+        (eitherDecode "{\"name\":\"upload\",\"inputs\":[],\"output\":\"/nix/store/out\",\"certificate\":\"/nix/store/cert\",\"upload\":\"/nix/store/data\"}")
 
 checkBlockerShape :: IO ()
 checkBlockerShape = do
@@ -121,9 +132,9 @@ checkRunningBlocker :: IO ()
 checkRunningBlocker = do
     let headSteps =
             Map.fromList
-                [ (1, HeadStep "owner" Set.empty "/nix/store/owner-out" "/nix/store/owner-cert")
-                , (2, HeadStep "reader" (Set.singleton 1) "/nix/store/reader-out" "/nix/store/reader-cert")
-                , (3, HeadStep "extras-reader" (Set.singleton 1) "/nix/store/other-out" "/nix/store/other-cert")
+                [ (1, HeadStep "owner" Set.empty "/nix/store/owner-out" "/nix/store/owner-cert" Nothing)
+                , (2, HeadStep "reader" (Set.singleton 1) "/nix/store/reader-out" "/nix/store/reader-cert" Nothing)
+                , (3, HeadStep "extras-reader" (Set.singleton 1) "/nix/store/other-out" "/nix/store/other-cert" Nothing)
                 ]
         certificateOnly = RunningJob "RUNNING" "step" "/nix/store/reader-cert"
     assertEqual
@@ -218,6 +229,89 @@ runColdStorageTest deleted configured statusResult deleteResult =
             liftIO (modifyIORef' deleted (outPath :))
             pure deleteResult
 
+checkDeletionPaths :: IO ()
+checkDeletionPaths = do
+    assertEqual
+        "a certificate and extras are deleted before the output and its upload"
+        ["/nix/store/cert", "/nix/store/extras", "/nix/store/out", "/nix/store/upload"]
+        (deletionPaths "/nix/store/cert" (Just "/nix/store/extras") "/nix/store/out" (Just "/nix/store/upload"))
+    assertEqual
+        "an upload is deleted after the output"
+        ["/nix/store/cert", "/nix/store/out", "/nix/store/upload"]
+        (deletionPaths "/nix/store/cert" Nothing "/nix/store/out" (Just "/nix/store/upload"))
+    assertEqual
+        "each path is deleted once, certificate first"
+        ["/nix/store/cert", "/nix/store/out"]
+        (deletionPaths "/nix/store/cert" Nothing "/nix/store/out" (Just "/nix/store/out"))
+
+checkStoreDeletionSequence :: IO ()
+checkStoreDeletionSequence = do
+    calls <- newIORef []
+    deleted <- runEff $ runNixTest calls (const (Right True)) (deleteStorePaths ["/nix/store/a", "/nix/store/b", "/nix/store/c"])
+    assertEqual "paths are deleted one per call in order" ["/nix/store/a", "/nix/store/b", "/nix/store/c"] =<< readIORef calls
+    assertEqual "a successful delete deletes every path" (Right ()) deleted
+    refusedCalls <- newIORef []
+    refused <- runEff $ runNixTest refusedCalls (\path -> Right (path /= "/nix/store/b")) (deleteStorePaths ["/nix/store/a", "/nix/store/b", "/nix/store/c"])
+    assertEqual "a refused path stops later deletes" ["/nix/store/a", "/nix/store/b"] =<< readIORef refusedCalls
+    assertEqual "a refused path reports Nix's error line" (Left "error: this path is still alive") refused
+    validityCalls <- newIORef []
+    released <- runEff $ runNixTest validityCalls (\path -> if path == "/nix/store/b" then Right False else if path == "/nix/store/c" then Left "unavailable" else Right True) (stillValidStorePaths ["/nix/store/a", "/nix/store/b", "/nix/store/c"])
+    assertEqual "release keeps still-valid and unknown paths but drops invalid ones" ["/nix/store/a", "/nix/store/c"] released
+    assertEqual "release checks every path" ["/nix/store/a", "/nix/store/b", "/nix/store/c"] =<< readIORef validityCalls
+
+runNixTest :: (IOE :> es) => IORef [FilePath] -> (FilePath -> Either String Bool) -> Eff (Nix : es) a -> Eff es a
+runNixTest calls validity = interpret $ \_ operation -> case operation of
+    RunNixStoreCli ["--delete", path] -> do
+        liftIO (modifyIORef' calls (++ [path]))
+        pure $ case validity path of
+            Right True -> (ExitSuccess, "", "")
+            _ -> (ExitFailure 1, "", "error: this path is still alive")
+    PathValid path -> do
+        liftIO (modifyIORef' calls (++ [path]))
+        pure $ case validity path of
+            Right valid -> Right valid
+            Left message -> Left (LBS.pack message)
+    _ -> error "unexpected nix operation"
+
+checkSharedDeleteBestEffort :: IO ()
+checkSharedDeleteBestEffort = do
+    baseCalls <- newIORef []
+    baseRefused <- runEff $ runNixTest baseCalls (\path -> Right (path /= "/nix/store/b")) (deleteSharedLocalPaths ["/nix/store/a", "/nix/store/b", "/nix/store/c"] (Just "/nix/store/upload"))
+    assertEqual "a base refusal stops before the upload" ["/nix/store/a", "/nix/store/b"] =<< readIORef baseCalls
+    assertEqual "a base refusal reports the store error" (Left "error: this path is still alive") baseRefused
+    uploadCalls <- newIORef []
+    uploadRefused <- runEff $ runNixTest uploadCalls (\path -> Right (path /= "/nix/store/upload")) (deleteSharedLocalPaths ["/nix/store/a", "/nix/store/b", "/nix/store/c"] (Just "/nix/store/upload"))
+    assertEqual "the base paths are deleted before the upload" ["/nix/store/a", "/nix/store/b", "/nix/store/c", "/nix/store/upload"] =<< readIORef uploadCalls
+    assertEqual "a refused upload keeps the completed base paths for release" (Right ["/nix/store/a", "/nix/store/b", "/nix/store/c"]) uploadRefused
+    uploadDoneCalls <- newIORef []
+    uploadDone <- runEff $ runNixTest uploadDoneCalls (const (Right True)) (deleteSharedLocalPaths ["/nix/store/a", "/nix/store/b", "/nix/store/c"] (Just "/nix/store/upload"))
+    assertEqual "a successful upload is deleted last" ["/nix/store/a", "/nix/store/b", "/nix/store/c", "/nix/store/upload"] =<< readIORef uploadDoneCalls
+    assertEqual "a successful upload is released with the base paths" (Right ["/nix/store/a", "/nix/store/b", "/nix/store/c", "/nix/store/upload"]) uploadDone
+    sharedCalls <- newIORef []
+    sharedDone <- runEff $ runNixTest sharedCalls (const (Right True)) (deleteSharedLocalPaths ["/nix/store/a", "/nix/store/upload"] (Just "/nix/store/upload"))
+    assertEqual "an upload that is also a base path is deleted once" ["/nix/store/a", "/nix/store/upload"] =<< readIORef sharedCalls
+    assertEqual "an upload that is also a base path is released once" (Right ["/nix/store/a", "/nix/store/upload"]) sharedDone
+
+checkUploadRoots :: IO ()
+checkUploadRoots = do
+    let shared =
+            Map.fromList
+                [ (1, HeadStep "upload" Set.empty "/nix/store/out1" "/nix/store/cert1" (Just "/nix/store/data"))
+                , (2, HeadStep "other-upload" Set.empty "/nix/store/out2" "/nix/store/cert2" (Just "/nix/store/data"))
+                , (3, HeadStep "reader" Set.empty "/nix/store/out3" "/nix/store/cert3" Nothing)
+                ]
+        single = Map.fromList [(1, HeadStep "upload" Set.empty "/nix/store/out1" "/nix/store/cert1" (Just "/nix/store/data"))]
+    assertEqual "head upload paths are deduplicated" ["/nix/store/data"] (headUploadPaths shared)
+    assertEqual "another head step keeps the upload rooted" True (uploadedPathUsedByOtherStep 1 "/nix/store/data" shared)
+    assertEqual "the deleting step's own reference does not keep the upload" False (uploadedPathUsedByOtherStep 1 "/nix/store/data" single)
+
+checkStoreReleaseArgs :: IO ()
+checkStoreReleaseArgs =
+    assertEqual
+        "the release command gets one release argument and then every path"
+        ["release", "/nix/store/a", "/nix/store/b"]
+        (storeReleaseArgs ["/nix/store/a", "/nix/store/b"])
+
 checkRevisionMovable :: IO ()
 checkRevisionMovable = do
     assertEqual "a local revision is movable" True (revisionMovable (revision 1 "Name" 1 10 0 "local" Nothing))
@@ -290,16 +384,16 @@ checkValidityBatchSkipsNonStorePaths = do
 
 checkSharedOutputOwners :: IO ()
 checkSharedOutputOwners = do
-    let owners = Map.fromList [(1, HeadStep "one" Set.empty "/nix/store/shared" "/nix/store/cert1"), (2, HeadStep "two" Set.empty "/nix/store/other" "/nix/store/cert2"), (3, HeadStep "three" Set.empty "/nix/store/shared" "/nix/store/cert3")]
+    let owners = Map.fromList [(1, HeadStep "one" Set.empty "/nix/store/shared" "/nix/store/cert1" Nothing), (2, HeadStep "two" Set.empty "/nix/store/other" "/nix/store/cert2" Nothing), (3, HeadStep "three" Set.empty "/nix/store/shared" "/nix/store/cert3" Nothing)]
     assertEqual "all owners of a shared output are protected" [1, 3] (pathOwners owners "/nix/store/shared")
 
 checkRevisionBlockScope :: IO ()
 checkRevisionBlockScope = do
     let headSteps =
             Map.fromList
-                [ (1, HeadStep "runner" Set.empty "/nix/store/shared" "/nix/store/runner-cert")
-                , (4, HeadStep "also-owner" Set.empty "/nix/store/shared" "/nix/store/also-owner-cert")
-                , (5, HeadStep "unrelated" Set.empty "/nix/store/other" "/nix/store/unrelated-cert")
+                [ (1, HeadStep "runner" Set.empty "/nix/store/shared" "/nix/store/runner-cert" Nothing)
+                , (4, HeadStep "also-owner" Set.empty "/nix/store/shared" "/nix/store/also-owner-cert" Nothing)
+                , (5, HeadStep "unrelated" Set.empty "/nix/store/other" "/nix/store/unrelated-cert" Nothing)
                 ]
         running = Map.singleton 1 (RunningJob "RUNNING" "step" "/nix/store/shared")
     assertEqual

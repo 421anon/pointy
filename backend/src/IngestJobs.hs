@@ -18,9 +18,9 @@ import Control.Monad.Except (ExceptT (..))
 import qualified Data.Text as T
 import Data.Text (Text)
 import EffectRunner (runAppEffects)
-import Effectful (Eff, IOE, (:>))
+import Effectful (Eff, IOE, liftIO, (:>))
 import qualified Effectful.Exception as Effectful
-import Effects (AppEffects, Eval, ingestDirectory)
+import Effects (AppEffects, Eval, ingestDirectory, rootStorePath, storeReleaseConfigured)
 import ProjectFiles (rewriteNixFile, stepFilePath)
 import Handlers.StepReview (ensureStepsUnreviewed)
 import Ingest (IngestResult (..), storeRefName)
@@ -82,10 +82,20 @@ ingest ident request = do
                         ensureStepsUnreviewed snapshot [ingestRequestStepId request]
                         updateStepNixFile context (ingestRequestStepId request) (ingestNarHash ingested)
                         commitAndPushChanges context (ingestRequestMessage request)
-            pure $ case written of
-                Left (err :: SomeException) -> Left (IngestFailure (displayException err) (Just ingested))
-                Right (Left message) -> Left (IngestFailure message (Just ingested))
-                Right (Right ()) -> Right ingested
+            let committed = case written of
+                    Left (err :: SomeException) -> Left (IngestFailure (displayException err) (Just ingested))
+                    Right (Left message) -> Left (IngestFailure message (Just ingested))
+                    Right (Right ()) -> Right ingested
+            case committed of
+                Left failure -> pure (Left failure)
+                Right ingested' -> do
+                    releaseConfigured <- storeReleaseConfigured
+                    when releaseConfigured $ do
+                        rooted <- rootStorePath (ingestStorePath ingested')
+                        case rooted of
+                            Left message -> liftIO $ putStrLn ("Could not register a GC root for " ++ ingestStorePath ingested' ++ ": " ++ message)
+                            Right () -> pure ()
+                    pure (Right ingested')
 
 discardStaging :: IngestRequest -> IO ()
 discardStaging request = case ingestRequestStaging request of

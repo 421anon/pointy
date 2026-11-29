@@ -69,6 +69,7 @@ let
   // lib.optionalAttrs (cfg.buildLogMirror != null) { POINTY_BUILD_LOG_MIRROR = cfg.buildLogMirror; }
   // lib.optionalAttrs (cfg.uploadDirectory != null) { POINTY_UPLOAD_DIR = cfg.uploadDirectory; }
   // lib.optionalAttrs (cfg.coldStorage.command != null) { POINTY_COLD_STORAGE_COMMAND = cfg.coldStorage.command; }
+  // lib.optionalAttrs (cfg.storeReleaseCommand != null) { POINTY_STORE_RELEASE_COMMAND = cfg.storeReleaseCommand; }
   // lib.optionalAttrs (cfg.storageDiskPath != null) { POINTY_STORAGE_DISK_PATH = cfg.storageDiskPath; }
   // lib.optionalAttrs (cfg.storageCapacityCommand != null) { POINTY_STORAGE_CAPACITY_COMMAND = cfg.storageCapacityCommand; }
   // lib.optionalAttrs (cfg.agentMemoryMax != null) { POINTY_AGENT_MEMORY_MAX = cfg.agentMemoryMax; }
@@ -223,6 +224,21 @@ in
         backend's user. Null disables cold storage.
       '';
       example = lib.literalExpression "config.services.pointy-scratch-store.coldStorage.pointyCommand";
+    };
+
+    storeReleaseCommand = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Executable that asks a shared store to free deleted paths, exported as
+        POINTY_STORE_RELEASE_COMMAND. The backend runs `<command> release <path>...`
+        with every path of a revision it deleted that is still valid, after removing
+        the revision's GC roots and deleting each path locally. When set, revision
+        delete does not call the cold storage provider, and uploads are rooted at
+        ingest. Null keeps standalone behavior: delete calls the cold provider and
+        runs nix-store --delete on the output alone.
+      '';
+      example = "/run/current-system/sw/bin/pointy-cloud-account-release";
     };
 
     scratchDirectory = lib.mkOption {

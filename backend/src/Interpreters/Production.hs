@@ -7,7 +7,7 @@
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeOperators #-}
 
-module Interpreters.Production (runProduction, submitArgs) where
+module Interpreters.Production (runProduction, storeReleaseArgs, submitArgs) where
 
 import BuildRunner (shellCommand)
 import ColdProvider (OffloadProgress, parseOffloadProgress)
@@ -25,7 +25,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Effectful (Eff, IOE, liftIO, runEff, (:>))
 import Effectful.Dispatch.Dynamic (interpret)
-import Effects (AppEffects, ColdStorage (..), Eval (..), Inference (..), LogStamp (..), Nix (..), Slurm (..), SlurmQuery (..), SubmitRequest (..), uniquePath)
+import Effects (AppEffects, ColdStorage (..), Eval (..), Inference (..), LogStamp (..), Nix (..), Slurm (..), SlurmQuery (..), StoreRelease (..), SubmitRequest (..), uniquePath)
 import Ingest (runIngest)
 import Network.HTTP.Types.URI (Query, parseQuery)
 import Processes (cli, cliBytes)
@@ -42,7 +42,7 @@ import System.Timeout (timeout)
 
 
 runProduction :: Eff AppEffects a -> IO a
-runProduction action = runEff (runInferenceProduction (runColdStorageProduction (runSlurmProduction (runNixProduction (runEvalProduction action)))))
+runProduction action = runEff (runInferenceProduction (runStoreReleaseProduction (runColdStorageProduction (runSlurmProduction (runNixProduction (runEvalProduction action))))))
 
 runInferenceProduction :: (IOE :> es) => Eff (Inference : es) a -> Eff es a
 runInferenceProduction = interpret $ \_ -> \case
@@ -255,6 +255,42 @@ coldStorageCommand = do
     pure $ case value of
         Just command | not (null command) -> Just command
         _ -> Nothing
+
+runStoreReleaseProduction :: (IOE :> es) => Eff (StoreRelease : es) a -> Eff es a
+runStoreReleaseProduction = interpret $ \_ -> \case
+    StoreReleaseConfigured -> liftIO (isJust <$> storeReleaseCommand)
+    StoreReleasePaths paths -> liftIO $ do
+        command <- storeReleaseCommand
+        case command of
+            Nothing -> pure (Left "store release is not configured")
+            Just program -> runStoreRelease program (storeReleaseArgs paths)
+
+storeReleaseCommand :: IO (Maybe FilePath)
+storeReleaseCommand = do
+    value <- lookupEnv "POINTY_STORE_RELEASE_COMMAND"
+    pure $ case value of
+        Just command | not (null command) -> Just command
+        _ -> Nothing
+
+storeReleaseArgs :: [Text] -> [String]
+storeReleaseArgs paths = "release" : map T.unpack paths
+
+runStoreRelease :: FilePath -> [String] -> IO (Either Text ())
+runStoreRelease program args = do
+    result <-
+        try (readProcessWithExitCode program args "") ::
+            IO (Either IOException (ExitCode, String, String))
+    pure $ case result of
+        Left err -> Left (T.pack (show err))
+        Right (ExitSuccess, _, _) -> Right ()
+        Right (ExitFailure code, _, err) -> Left (storeReleaseFailure code (T.pack err))
+
+storeReleaseFailure :: Int -> Text -> Text
+storeReleaseFailure code err
+    | T.null message = "store release command exited with code " <> T.pack (show code)
+    | otherwise = message
+  where
+    message = T.strip err
 
 coldStatusTimeoutMicros :: Int
 coldStatusTimeoutMicros = 2000000

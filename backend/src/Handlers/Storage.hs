@@ -7,6 +7,10 @@
 module Handlers.Storage (
     deleteColdCopy,
     deleteRevisionHandler,
+    deleteSharedLocalPaths,
+    deleteStorePaths,
+    deletionPaths,
+    headUploadPaths,
     offloadHandler,
     offloadStepHandler,
     onloadRevisionHandler,
@@ -17,7 +21,9 @@ module Handlers.Storage (
     runningRefusal,
     runningStepStates,
     runStorageCenter,
+    stillValidStorePaths,
     storageHandler,
+    uploadedPathUsedByOtherStep,
 ) where
 
 import BuildRunner (JobComment (..), SlurmJob (..), decodeJobComment, isRunningState, parseSlurmJobLine)
@@ -29,17 +35,17 @@ import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVarIO, retry, writeTVar)
 import Control.Exception (SomeException, bracket_, displayException, try)
-import Control.Monad (join, unless, void, when)
+import Control.Monad (filterM, forM, join, unless, void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.Trans.Class (lift)
 import Data.Aeson (FromJSON (..), eitherDecodeStrict', withObject, (.!=), (.:), (.:?))
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Lazy as LBS
-import Data.List (sortOn)
+import Data.List (nub, sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, isNothing, listToMaybe, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isNothing, listToMaybe, mapMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -49,7 +55,7 @@ import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
 import EffectRunner (runAppEffects)
 import Effectful (Eff, IOE, UnliftStrategy (SeqUnlift), liftIO, withEffToIO, (:>))
 import EvalOutput (evalOutputText)
-import Effects (AppEffects, AppM, ColdStorage, Eval, Nix, SlurmQuery (..), coldStorageConfigured, coldStorageDelete, coldStorageOffload, pathValid, pathValidity, querySlurm, rootStorePath, runNixCli, runNixStoreCli, unrootStorePath)
+import Effects (AppEffects, AppM, ColdStorage, Eval, Nix, SlurmQuery (..), coldStorageConfigured, coldStorageDelete, coldStorageOffload, pathValid, pathValidity, querySlurm, releaseStorePaths, rootStorePath, runNixCli, runNixStoreCli, storeReleaseConfigured, unrootStorePath)
 import Handlers.Cold (clearRefusalsAndBroadcast, coldStatusFor, isOffloadingFile, mapColdProvider, onloadable, startOnload)
 import Handlers.RunStep (ExtrasTarget (..), getExtrasTarget, stepInputsNixDefs)
 import Handlers.StepOutput (resolveStepOutPath)
@@ -72,6 +78,7 @@ data HeadStep = HeadStep
     , headStepInputs :: Set Int
     , headStepOutput :: Text
     , headStepCertificate :: Text
+    , headStepUpload :: Maybe Text
     }
     deriving (Eq, Show)
 
@@ -82,6 +89,7 @@ instance FromJSON HeadStep where
             <*> (Set.fromList <$> fields .:? "inputs" .!= [])
             <*> fields .: "output"
             <*> fields .: "certificate"
+            <*> fields .:? "upload"
 
 newtype PathInfo = PathInfo {pathNarSize :: Integer}
 
@@ -247,21 +255,81 @@ deleteRevisionHandler stepId mCommit = do
             Left err -> throwError err503{errBody = LBS.fromStrict (TE.encodeUtf8 ("Cannot check whether the output exists: " <> TE.decodeUtf8Lenient (LBS.toStrict err)))}
             Right False -> pure ()
             Right True -> do
-                deleteColdCopy outPath
-                liftIO (clearOffloadError outPath)
-                lift (removeCertificationEvidence path certificatePath mExtrasPath)
-                (code, _, err) <- lift (runNixStoreCli ["--delete", path])
-                case code of
-                    ExitSuccess -> confirmStoreDeletion path certificatePath mExtrasPath
-                    ExitFailure _ -> do
-                        restoreStoreRoots path certificatePath mExtrasPath
-                        let message = "The store refused to delete this output: " <> storeErrorLine (TE.decodeUtf8Lenient err)
-                        throwError err409{errBody = LBS.fromStrict (TE.encodeUtf8 message)}
+                shared <- lift storeReleaseConfigured
+                if shared
+                    then deleteSharedRevision stepId mCommit path certificatePath mExtrasPath
+                    else do
+                        localExtrasPath <- case mExtrasPath of
+                            Nothing -> pure Nothing
+                            Just extrasPath -> do
+                                valid <- lift (pathValid extrasPath)
+                                pure (if valid then Just extrasPath else Nothing)
+                        deleteLocalRevision path certificatePath localExtrasPath
         liftIO $ do
             clearRefusalsAndBroadcast outPath
             recheckCold outPath
             invalidate mempty{invalidOutputs = True}
         pure NoContent
+
+deleteLocalRevision :: FilePath -> FilePath -> Maybe FilePath -> AppM ()
+deleteLocalRevision path certificatePath mExtrasPath = do
+    deleteColdCopy (T.pack path)
+    liftIO (clearOffloadError (T.pack path))
+    let roots = deletionPaths certificatePath mExtrasPath path Nothing
+    lift (removeStoreRoots roots)
+    (code, _, err) <- lift (runNixStoreCli ["--delete", path])
+    case code of
+        ExitSuccess -> confirmStoreDeletion path roots
+        ExitFailure _ -> do
+            restoreStoreRoots roots
+            let message = "The store refused to delete this output: " <> storeErrorLine (TE.decodeUtf8Lenient err)
+            throwError err409{errBody = LBS.fromStrict (TE.encodeUtf8 message)}
+
+deleteSharedRevision :: Int -> Maybe Text -> FilePath -> FilePath -> Maybe FilePath -> AppM ()
+deleteSharedRevision stepId mCommit path certificatePath mExtrasPath = do
+    liftIO (clearOffloadError (T.pack path))
+    uploadPath <- uploadPathAtRevision stepId mCommit
+    let roots = deletionPaths certificatePath mExtrasPath path uploadPath
+        baseRoots = deletionPaths certificatePath mExtrasPath path Nothing
+    lift (removeStoreRoots roots)
+    deleted <- lift (deleteSharedLocalPaths baseRoots uploadPath)
+    case deleted of
+        Left message -> do
+            restoreStoreRoots roots
+            throwError err409{errBody = LBS.fromStrict (TE.encodeUtf8 ("The store refused to delete this output: " <> message))}
+        Right releaseRoots -> do
+            case uploadPath of
+                Just upload
+                    | upload `notElem` releaseRoots -> restoreUploadRoot upload
+                _ -> pure ()
+            stillValid <- lift (stillValidStorePaths releaseRoots)
+            unless (null stillValid) $ do
+                released <- lift (releaseStorePaths stillValid)
+                case released of
+                    Left message -> throwError err502{errBody = LBS.fromStrict (TE.encodeUtf8 ("Could not release the output from the shared store: " <> message))}
+                    Right () -> pure ()
+
+deleteSharedLocalPaths :: Nix :> es => [FilePath] -> Maybe FilePath -> Eff es (Either Text [FilePath])
+deleteSharedLocalPaths baseRoots uploadPath = do
+    deleted <- deleteStorePaths baseRoots
+    case deleted of
+        Left message -> pure (Left message)
+        Right () -> case uploadPath of
+            Nothing -> pure (Right baseRoots)
+            Just upload
+                | upload `elem` baseRoots -> pure (Right baseRoots)
+                | otherwise -> do
+                    uploadDeleted <- deleteStorePaths [upload]
+                    pure $ case uploadDeleted of
+                        Left _ -> Right baseRoots
+                        Right () -> Right (baseRoots ++ [upload])
+
+restoreUploadRoot :: FilePath -> AppM ()
+restoreUploadRoot upload = do
+    restored <- lift (rootStorePath upload)
+    case restored of
+        Right () -> pure ()
+        Left message -> liftIO $ putStrLn ("Could not restore the upload's GC root for " ++ upload ++ ": " ++ message)
 
 extrasPathAtRevision :: Int -> Maybe Text -> AppM (Maybe FilePath)
 extrasPathAtRevision stepId mCommit = do
@@ -279,9 +347,40 @@ extrasPathAtRevision stepId mCommit = do
             case resolved of
                 Left _ -> pure Nothing
                 Right Nothing -> pure Nothing
-                Right (Just path) -> do
-                    valid <- lift (pathValid path)
-                    pure (if valid then Just path else Nothing)
+                Right (Just path) -> pure (Just path)
+
+uploadPathAtRevision :: Int -> Maybe Text -> AppM (Maybe FilePath)
+uploadPathAtRevision stepId mCommit = do
+    caches <- liftIO (readTVarIO cachesVar)
+    let headSteps = either (const Map.empty) id (cachedHeadSteps caches)
+        headKnown = either (const False) (const True) (cachedHeadSteps caches)
+    uploaded <- case mCommit of
+        Nothing -> pure (headStepUpload =<< Map.lookup stepId headSteps)
+        Just revision -> do
+            repoPath <- liftIO userRepoPath
+            resolved <- lift $ runExceptT $ do
+                ctx <- commitContextEff repoPath revision
+                runNixEvalRawInRepo ctx (uploadedPathExpression stepId)
+            pure (either (const Nothing) (Just . evalOutputText) resolved)
+    pure $ case uploaded of
+        Just upload
+            | headKnown
+            , not (uploadedPathUsedByOtherStep stepId upload headSteps) -> Just (T.unpack upload)
+        _ -> Nothing
+
+uploadedPathExpression :: Int -> String
+uploadedPathExpression stepId = "#pointy.steps." ++ show stepId ++ ".meta.pointy.args.uploaded.outPath"
+
+deletionPaths :: FilePath -> Maybe FilePath -> FilePath -> Maybe FilePath -> [FilePath]
+deletionPaths certificate mExtrasPath output mUpload =
+    nub ([certificate] ++ maybe [] pure mExtrasPath ++ [output] ++ maybe [] pure mUpload)
+
+headUploadPaths :: Map Int HeadStep -> [Text]
+headUploadPaths = Set.toList . Set.fromList . mapMaybe headStepUpload . Map.elems
+
+uploadedPathUsedByOtherStep :: Int -> Text -> Map Int HeadStep -> Bool
+uploadedPathUsedByOtherStep stepId uploaded steps =
+    any ((== Just uploaded) . headStepUpload) [step | (otherId, step) <- Map.toList steps, otherId /= stepId]
 
 deleteColdCopy :: (ColdStorage :> es, IOE :> es) => Text -> ExceptT ServerError (Eff es) ()
 deleteColdCopy outPath = do
@@ -299,25 +398,46 @@ deleteColdCopy outPath = do
                         Left message -> throwError err502{errBody = LBS.fromStrict (TE.encodeUtf8 ("Could not delete the output from cold storage: " <> message))}
                         Right () -> liftIO (recheckCold outPath)
 
-confirmStoreDeletion :: FilePath -> FilePath -> Maybe FilePath -> AppM ()
-confirmStoreDeletion path certificatePath mExtrasPath = do
+confirmStoreDeletion :: FilePath -> [FilePath] -> AppM ()
+confirmStoreDeletion path roots = do
     remaining <- lift (pathValidity path)
     case remaining of
         Right False -> pure ()
         Right True -> do
-            restoreStoreRoots path certificatePath mExtrasPath
+            restoreStoreRoots roots
             liftIO (putStrLn ("Storage delete left " ++ path ++ " valid after nix-store --delete; another store path or a lower store still holds it"))
             throwError err409{errBody = "This output could not be deleted because it is still shared elsewhere. It has been kept."}
         Left err ->
             throwError err503{errBody = LBS.fromStrict (TE.encodeUtf8 ("Cannot check whether the store deleted the output: " <> TE.decodeUtf8Lenient (LBS.toStrict err)))}
 
-restoreStoreRoots :: FilePath -> FilePath -> Maybe FilePath -> AppM ()
-restoreStoreRoots path certificatePath mExtrasPath = do
-    results <- lift $ mapM rootStorePath (path : certificatePath : maybe [] pure mExtrasPath)
-    case [message | Left message <- results] of
+restoreStoreRoots :: [FilePath] -> AppM ()
+restoreStoreRoots roots = do
+    failures <- lift $ fmap catMaybes $ forM roots $ \path -> do
+        result <- rootStorePath path
+        case result of
+            Right () -> pure Nothing
+            Left message -> do
+                valid <- pathValid path
+                pure $ if valid then Just (path ++ ": " ++ message) else Nothing
+    case failures of
         message : _ ->
             throwError err500{errBody = LBS.fromStrict (TE.encodeUtf8 ("The output was kept, but its GC root could not be restored: " <> T.pack message))}
         [] -> pure ()
+
+deleteStorePaths :: Nix :> es => [FilePath] -> Eff es (Either Text ())
+deleteStorePaths [] = pure (Right ())
+deleteStorePaths (path : rest) = do
+    (code, _, err) <- runNixStoreCli ["--delete", path]
+    case code of
+        ExitSuccess -> deleteStorePaths rest
+        ExitFailure _ -> pure (Left (storeErrorLine (TE.decodeUtf8Lenient err)))
+
+stillValidStorePaths :: Nix :> es => [FilePath] -> Eff es [Text]
+stillValidStorePaths paths = fmap catMaybes $ forM paths $ \path -> do
+    validity <- pathValidity path
+    pure $ case validity of
+        Right False -> Nothing
+        _ -> Just (T.pack path)
 
 {-# NOINLINE pathMutationSemaphore #-}
 pathMutationSemaphore :: QSem
@@ -333,11 +453,8 @@ storeErrorLine stderr =
         [] -> T.strip stderr
         errors -> last errors
 
-removeCertificationEvidence :: IOE :> es => FilePath -> FilePath -> Maybe FilePath -> Eff es ()
-removeCertificationEvidence outPath certificate mExtrasPath = do
-    unrootStorePath outPath
-    unrootStorePath certificate
-    mapM_ unrootStorePath mExtrasPath
+removeStoreRoots :: IOE :> es => [FilePath] -> Eff es ()
+removeStoreRoots = mapM_ unrootStorePath
 
 certificatePreparationError :: String -> ServerError
 certificatePreparationError reason = err500{errBody = LBS.fromStrict (TE.encodeUtf8 ("Cannot prepare the output's certificate revision: " <> T.pack reason))}
@@ -628,11 +745,15 @@ refreshHistory repoPath caches = do
                     Left err -> pure caches{cachedHistoryError = Just ("Cannot read the user repository's history: " <> err)}
                     Right entries -> do
                         headSteps <- runExceptT (evalHeadSteps repoPath headHash)
+                        let decoded = first T.pack headSteps
+                        releaseConfigured <- storeReleaseConfigured
+                        when (releaseConfigured && isNothing (cachedHead caches)) $
+                            either (const (pure ())) backfillUploadRoots decoded
                         pure
                             caches
                                 { cachedHead = Just headHash
                                 , cachedRelevant = entries
-                                , cachedHeadSteps = first T.pack headSteps
+                                , cachedHeadSteps = decoded
                                 , cachedHistoryError = Nothing
                                 }
 
@@ -641,6 +762,17 @@ evalHeadSteps repoPath headHash = do
     ctx <- commitContextEff repoPath headHash
     output <- runNixEvalJsonApplyInRepo ctx headStepsExpression "#pointy.steps"
     either (throwError . ("Cannot decode step information: " ++)) (pure . Map.mapMaybe id) (eitherDecodeStrict' output :: Either String (Map Int (Maybe HeadStep)))
+
+backfillUploadRoots :: (Nix :> es, IOE :> es) => Map Int HeadStep -> Eff es ()
+backfillUploadRoots steps = do
+    valid <- filterM (pathValid . T.unpack) (headUploadPaths steps)
+    mapM_ (rootUpload . T.unpack) valid
+  where
+    rootUpload path = do
+        result <- rootStorePath path
+        case result of
+            Left err -> liftIO $ putStrLn ("Could not register a GC root for " ++ path ++ ": " ++ err)
+            Right () -> pure ()
 
 headStepsExpression :: String
 headStepsExpression =
@@ -653,11 +785,13 @@ headStepsExpression =
                , "  let name = builtins.tryEval (s.def.name or (s.name or \"\"));"
                , "      output = builtins.tryEval s.outPath;"
                , "      certificate = builtins.tryEval ((s.certificate or s).outPath);"
+               , "      upload = builtins.tryEval (toString (s.meta.pointy.args.uploaded.outPath or \"\"));"
                , "  in if output.success && certificate.success then {"
                , "    name = if name.success && builtins.isString name.value then name.value else \"\";"
                , "    inputs = builtins.map builtins.fromJSON (inputsOf id);"
                , "    output = output.value;"
                , "    certificate = certificate.value;"
+               , "    upload = if upload.success && upload.value != \"\" then upload.value else null;"
                , "  } else null) steps"
                ]
 
