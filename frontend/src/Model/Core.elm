@@ -326,7 +326,7 @@ storageCapacityFraction used capacity =
                     fraction (Maybe.withDefault used cap.usedBytes) cap.totalBytes
 
                 CapacityFilesystem ->
-                    fraction (used + cap.availableBytes) cap.totalBytes
+                    fraction used (used + cap.availableBytes)
 
         Nothing ->
             Nothing
