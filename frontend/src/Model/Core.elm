@@ -256,6 +256,7 @@ type alias StorageRevision =
     , committedAt : Time.Posix
     , local : Int
     , cold : Int
+    , frees : Int
     , state : StorageState
     , done : Int
     , total : Int
@@ -283,6 +284,7 @@ type alias StorageDeleteUpload =
     { stepId : Int
     , name : String
     , revision : String
+    , frees : Int
     , directory : DirectoryFolder
     }
 

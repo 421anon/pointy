@@ -81,6 +81,7 @@ data StorageRevision = StorageRevision
     , revisionCommittedAt :: UTCTime
     , revisionLocal :: Integer
     , revisionCold :: Integer
+    , revisionFrees :: Integer
     , revisionState :: Text
     , revisionDone :: Integer
     , revisionTotal :: Integer
@@ -100,6 +101,7 @@ instance ToJSON StorageRevision where
             , "committedAt" .= revisionCommittedAt revision
             , "local" .= revisionLocal revision
             , "cold" .= revisionCold revision
+            , "frees" .= revisionFrees revision
             , "state" .= revisionState revision
             , "done" .= revisionDone revision
             , "total" .= revisionTotal revision

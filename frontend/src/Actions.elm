@@ -6185,6 +6185,7 @@ openStorageDeleteUpload revision =
             { stepId = revision.step
             , name = revision.name
             , revision = revision.revision
+            , frees = revision.frees
             , directory = Model.blankStorageDirectory
             }
     in

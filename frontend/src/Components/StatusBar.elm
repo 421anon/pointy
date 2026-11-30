@@ -1072,7 +1072,7 @@ viewStorageControl model =
                     (\snapshot ->
                         "Storage · "
                             ++ Model.formatStorageSize snapshot.local
-                            ++ " in step outputs"
+                            ++ " kept by this notebook"
                             ++ (Maybe.map (\capacity -> " · " ++ capacityRemainderString capacity) snapshot.capacity
                                     |> Maybe.withDefault ""
                                )
@@ -1278,6 +1278,9 @@ viewStorageWarmTier snapshot =
         shown =
             Maybe.withDefault local quotaUsed
 
+        keptDescription =
+            "Everything this notebook stores: step outputs, uploaded and downloaded files, certificates and the tools they need."
+
         summary =
             case snapshot.capacity of
                 Just capacity ->
@@ -1291,11 +1294,13 @@ viewStorageWarmTier snapshot =
 
                     else
                         Model.formatStorageSize local
-                            ++ " of step outputs on this server · "
+                            ++ " kept by this notebook · "
                             ++ capacityRemainderString capacity
+                            ++ ". "
+                            ++ keptDescription
 
                 Nothing ->
-                    Model.formatStorageSize local ++ " of step outputs on this server"
+                    Model.formatStorageSize local ++ " kept by this notebook. " ++ keptDescription
     in
     Html.div [ class "storage-panel__tier", title summary ]
         (Html.strong [] [ Html.text (Model.formatStorageSize shown) ]
@@ -1362,7 +1367,7 @@ viewStorageCapacityBar cold capacity used =
                                 " account quota"
 
                             else
-                                " step outputs"
+                                " kept by this notebook"
                            )
                         ++ "; "
                         ++ (if capacity.kind == Model.CapacityQuota then capacityRemainderString capacity else Model.formatStorageSize capacity.availableBytes ++ " free")
@@ -2014,17 +2019,17 @@ storageRevisionDeleteButton model revision blockedId =
                 "Deleting this revision."
 
             else if armed then
-                "Click again to delete"
+                "Click again to delete. Frees up to " ++ Model.formatStorageSize revision.frees ++ "."
 
             else
-                storageDeleteTooltip revision.kind
+                storageDeleteTooltip revision
 
         label =
             if deleting then
                 "Deleting revision " ++ String.left 7 revision.revision
 
             else if armed then
-                "Click again to delete revision " ++ String.left 7 revision.revision
+                "Click again to delete revision " ++ String.left 7 revision.revision ++ ". Frees up to " ++ Model.formatStorageSize revision.frees ++ "."
 
             else
                 "Delete revision " ++ String.left 7 revision.revision ++ ". " ++ tooltip
@@ -2055,17 +2060,21 @@ storageRevisionDeleteButton model revision blockedId =
         )
 
 
-storageDeleteTooltip : StorageKind -> String
-storageDeleteTooltip kind =
-    case kind of
+storageDeleteTooltip : StorageRevision -> String
+storageDeleteTooltip revision =
+    let
+        frees =
+            "Frees up to " ++ Model.formatStorageSize revision.frees ++ "."
+    in
+    case revision.kind of
         StorageDerived ->
-            "Delete this output. This data can be re-derived as long as its inputs still exist."
+            "Delete this output. " ++ frees ++ " This data can be re-derived as long as its inputs still exist."
 
         StorageDownload ->
-            "Delete this output. This data can be re-downloaded as long as it still exists at its original source."
+            "Delete this downloaded output. " ++ frees ++ " Downloaded files can be fetched again, as long as the source is still available."
 
         StorageUpload ->
-            "Delete this uploaded output. There is no undeleting it."
+            "Delete this uploaded output. " ++ frees ++ " Uploaded files can't be recreated. To get them back you would have to upload them again. There is no undeleting it."
 
 
 storageRevisionMoveButton : Model -> StorageRevision -> String -> Html (Flow Model ())
@@ -2154,7 +2163,12 @@ viewStorageDeleteDialogContent model upload =
                 )
             ]
         , Html.node "p" [ class "storage-delete-dialog-warning" ]
-            [ Html.text "This data was uploaded directly. Make sure you have an alternate copy or that you really want to delete it. There is no undeleting it. You can download it here if you wish to." ]
+            [ Html.text
+                ("Frees up to "
+                    ++ Model.formatStorageSize upload.frees
+                    ++ ". This data was uploaded directly. Uploaded files can't be recreated. To get them back you would have to upload them again. Make sure you have an alternate copy or that you really want to delete it. There is no undeleting it. You can download it here if you wish to."
+                )
+            ]
         , Html.div [ class "storage-delete-dialog-explorer" ]
             [ FileBrowser.viewOutputDirectory model upload.stepId upload.revision upload.directory ]
         , Html.div [ class "dialog-actions" ]

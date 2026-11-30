@@ -7,15 +7,11 @@
 module Handlers.Storage (
     deleteColdCopy,
     deleteRevisionHandler,
-    deleteSharedLocalPaths,
     deleteStorePaths,
-    deletionPaths,
-    headUploadPaths,
     offloadHandler,
     offloadStepHandler,
     onloadRevisionHandler,
     onloadStepHandler,
-    pathOwners,
     HeadStep (..),
     RunningJob (..),
     runningRefusal,
@@ -23,10 +19,9 @@ module Handlers.Storage (
     runStorageCenter,
     storageHandler,
     withPathMutationLock,
-    uploadedPathUsedByOtherStep,
 ) where
 
-import BuildRunner (JobComment (..), SlurmJob (..), decodeJobComment, isRunningState, parseSlurmJobLine)
+import BuildRunner (BuildKey (..), JobComment (..), SlurmJob (..), buildKeyForOutPath, decodeJobComment, isRunningState, parseSlurmJobLine, unBuildKey)
 import ClusterBus (latestSlurmJobs)
 import ColdProvider (ColdFile (..), ColdStatus (..), OffloadProgress (..))
 import Control.Concurrent (forkIO, threadDelay)
@@ -39,6 +34,9 @@ import Control.Monad (filterM, forM, join, unless, void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.Trans.Class (lift)
 import Data.Aeson (FromJSON (..), eitherDecodeStrict', withObject, (.!=), (.:), (.:?))
+import Data.Aeson.Types (Parser)
+import qualified Data.Aeson.Key as Key
+import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Lazy as LBS
@@ -55,9 +53,9 @@ import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
 import EffectRunner (runAppEffects)
 import Effectful (Eff, IOE, UnliftStrategy (SeqUnlift), liftIO, withEffToIO, (:>))
 import EvalOutput (evalOutputText)
-import Effects (AppEffects, AppM, ColdStorage, Eval, Nix, SlurmQuery (..), StoreRelease, coldStorageConfigured, coldStorageDelete, coldStorageOffload, pathPresent, pathPresentValidity, pathValid, pathValidity, querySlurm, releaseDeletedStorePaths, rootStorePath, runNixCli, runNixStoreCli, storeReleaseConfigured, unrootStorePath)
+import Effects (AppEffects, AppM, ColdStorage, Eval, Nix, SlurmQuery (..), StoreRelease, coldStorageConfigured, coldStorageDelete, coldStorageOffload, currentGcRootTargets, derivationRootTargets, pathPresentValidity, pathValid, pathValidity, querySlurm, releaseDeletedStorePaths, rootStorePath, runNixCli, runNixStoreCli, storeReleaseConfigured, unrootStorePath)
 import Handlers.Cold (clearRefusalsAndBroadcast, coldStatusFor, isOffloadingFile, mapColdProvider, onloadable, startOnload)
-import Handlers.RunStep (ExtrasTarget (..), getExtrasTarget, stepInputsNixDefs)
+import Handlers.RunStep (ExtrasTarget (..), getExtrasTarget)
 import Handlers.StepOutput (resolveStepOutPath)
 import NixEvaluator (EvalFailure (..), historyEvaluatorWorkers)
 import NixStore (rootedPath)
@@ -66,7 +64,8 @@ import qualified Released
 import Servant (NoContent (..), ServerError (..), err400, err409, err500, err502, err503)
 import StepEvaluations (CachedStep (..), StepEvaluations, appendEvaluationRecords, evaluatedCommit, loadStepEvaluations, recordEvaluation)
 import StorageBus (ColdRecheck (..), Invalidation (..), OffloadState (..), StorageBlocker (..), StorageCapacity (..), StorageRevision (..), StorageView (..), beginOffload, clearOffloadError, currentView, endOffload, invalidate, knownColdCapacity, knownColdStatuses, offloadStates, parseStorageCapacity, publishView, recordOffloadProgress, recheckCold, revisionMovable, takeInvalidation, trackPaths, viewInputsChanged)
-import StorageHistory (ColdSummary (..), RevisionSeed (..), directReadersOf, parseHistory, revisionsFromHistory, summarizeCold)
+import StorageGraph (PathInfo (..), RevisionAccount (..), RevisionKind (..), StoreAccounting (..), accountStore)
+import StorageHistory (ColdSummary (..), RevisionSeed (..), combineCold, parseHistory, revisionsFromHistory, summarizeCold)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.IO.Unsafe (unsafePerformIO)
@@ -76,10 +75,8 @@ import UserRepo (commitContext, commitContextEff, runGitIn, runHistoryEvalJsonAp
 
 data HeadStep = HeadStep
     { headStepName :: Text
-    , headStepInputs :: Set Int
     , headStepOutput :: Text
     , headStepCertificate :: Text
-    , headStepUpload :: Maybe Text
     }
     deriving (Eq, Show)
 
@@ -87,15 +84,22 @@ instance FromJSON HeadStep where
     parseJSON = withObject "head step" $ \fields ->
         HeadStep
             <$> fields .:? "name" .!= ""
-            <*> (Set.fromList <$> fields .:? "inputs" .!= [])
             <*> fields .: "output"
             <*> fields .: "certificate"
-            <*> fields .:? "upload"
 
-newtype PathInfo = PathInfo {pathNarSize :: Integer}
+newtype PathInfos = PathInfos (Map Text PathInfo)
+
+instance FromJSON PathInfos where
+    parseJSON = withObject "store path infos" $ \fields ->
+        PathInfos . Map.fromList
+            <$> forM (KeyMap.toList fields) (\(key, value) -> (,) (Key.toText key) <$> parseJSON value)
 
 instance FromJSON PathInfo where
-    parseJSON = withObject "path info" $ \fields -> PathInfo <$> fields .: "narSize"
+    parseJSON = withObject "store path info" $ \fields ->
+        PathInfo
+            <$> fields .: "narSize"
+            <*> fields .:? "references" .!= []
+            <*> (maybe False (T.isPrefixOf "fixed:") <$> (fields .:? "ca" :: Parser (Maybe Text)))
 
 newtype EvalEntry = EvalEntry (Int, CachedStep)
 
@@ -104,14 +108,23 @@ instance FromJSON EvalEntry where
         stepId <- fields .: "id"
         name <- fields .:? "name" .!= ""
         path <- fields .:? "path"
-        kind <- fields .: "kind"
-        pure (EvalEntry (stepId, CachedStep name path kind))
+        pure (EvalEntry (stepId, CachedStep name path))
+
+data StoreSnapshot = StoreSnapshot
+    { snapshotInfos :: Map Text PathInfo
+    , snapshotRoots :: Set Text
+    , snapshotOutputs :: Set Text
+    , snapshotAccounting :: StoreAccounting
+    }
+
+emptyAccounting :: StoreAccounting
+emptyAccounting = StoreAccounting 0 Map.empty
 
 data Caches = Caches
     { cachedHead :: Maybe Text
     , cachedRelevant :: [(Text, UTCTime)]
     , cachedHeadSteps :: Either Text (Map Int HeadStep)
-    , cachedSizes :: Map Text (Maybe Integer)
+    , cachedStore :: Maybe StoreSnapshot
     , cachedHistoryError :: Maybe Text
     }
 
@@ -132,7 +145,7 @@ capacityCommandTimeout = 5000000
 
 {-# NOINLINE cachesVar #-}
 cachesVar :: TVar Caches
-cachesVar = unsafePerformIO (newTVarIO (Caches Nothing [] (Left "The repository has not been read yet.") Map.empty Nothing))
+cachesVar = unsafePerformIO (newTVarIO (Caches Nothing [] (Left "The repository has not been read yet.") Nothing Nothing))
 
 {-# NOINLINE evaluationsRef #-}
 evaluationsRef :: MVar (Maybe StepEvaluations)
@@ -175,12 +188,21 @@ offloadHandler stepId mCommit = do
     unless configured $ throwError err400{errBody = "Cold storage is not configured."}
     outPath <- resolveStepOutPath stepId mCommit
     withStorageMutationLock $ do
-        refusePathBusy outPath
-        started <- liftIO (beginOffload outPath)
-        when started $ liftIO $ void $ forkIO $ do
-            outcome <- try (runAppEffects (coldStorageOffload outPath (recordOffloadProgress outPath)))
-            endOffload outPath (either (\(err :: SomeException) -> Left (T.pack (displayException err))) id outcome)
+        paths <- rootedPathsFor outPath
+        mapM_ refusePathBusy paths
+        unless (null paths) $
+            liftIO $ void $ forkIO $ mapM_ offloadPath paths
         pure NoContent
+  where
+    offloadPath outPath = do
+        outcome <- runAppEffects (runExceptT (withStorageMutationLock $ do
+            refusePathBusy outPath
+            liftIO (beginOffload outPath)))
+        case outcome of
+            Left _ -> pure ()
+            Right started -> when started $ do
+                result <- try (runAppEffects (coldStorageOffload outPath (recordOffloadProgress outPath)))
+                endOffload outPath (either (\(err :: SomeException) -> Left (T.pack (displayException err))) id result)
 
 offloadStepHandler :: Int -> AppM NoContent
 offloadStepHandler stepId = do
@@ -208,7 +230,7 @@ onloadRevisionHandler stepId mCommit = do
     configured <- lift coldStorageConfigured
     unless configured $ throwError err400{errBody = "Cold storage is not configured."}
     outPath <- resolveStepOutPath stepId mCommit
-    onloadOutPaths [outPath]
+    onloadOutPaths =<< rootedPathsFor outPath
 
 onloadStepHandler :: Int -> AppM NoContent
 onloadStepHandler stepId = do
@@ -241,92 +263,108 @@ onloadOutPaths paths = do
         throwError err502{errBody = LBS.fromStrict (TE.encodeUtf8 ("Could not start rewarming: " <> T.intercalate "; " failures))}
     pure NoContent
 
+rootedPathsFor :: Text -> AppM [Text]
+rootedPathsFor outPath = do
+    snapshot <- currentStore
+    pure $ case snapshot of
+        Right store -> case Map.lookup outPath (accountingRevisions (snapshotAccounting store)) of
+            Just account -> accountRooted account
+            Nothing -> [outPath]
+        Left _ -> [outPath]
+
 deleteRevisionHandler :: Int -> Maybe Text -> AppM NoContent
 deleteRevisionHandler stepId mCommit = do
     outPath <- resolveStepOutPath stepId mCommit
     mExtrasPath <- extrasPathAtRevision stepId mCommit
     withStorageMutationLock $ do
-        refusePathBusy outPath
-        refuseOffloadRunning outPath
+        snapshot <- currentStore
         certificate <- certificateForPath stepId mCommit outPath
-        let path = T.unpack outPath
-            certificatePath = T.unpack certificate
-        validity <- lift (pathPresentValidity path)
-        case validity of
-            Left err -> throwError err503{errBody = LBS.fromStrict (TE.encodeUtf8 ("Cannot check whether the output exists: " <> TE.decodeUtf8Lenient (LBS.toStrict err)))}
-            Right False -> pure ()
-            Right True -> do
+        let accounting = either (const emptyAccounting) snapshotAccounting snapshot
+            rooted = case Map.lookup outPath (accountingRevisions accounting) of
+                Just account -> map T.unpack (accountRooted account)
+                Nothing -> []
+            baseRoots = nub ([T.unpack outPath, T.unpack certificate] ++ maybe [] pure mExtrasPath)
+            candidates = nub (rooted ++ baseRoots)
+        valid <- filterM storePathExists candidates
+        let outputPath = T.unpack outPath
+            paths = case filter (== outputPath) valid of
+                [] -> []
+                _ -> outputPath : filter (/= outputPath) valid
+        case paths of
+            [] -> pure ()
+            _ -> do
+                mapM_ refusePathBusy (map T.pack paths)
+                mapM_ refuseOffloadRunning (map T.pack paths)
                 shared <- lift storeReleaseConfigured
                 if shared
-                    then deleteSharedRevision stepId mCommit path certificatePath mExtrasPath
-                    else do
-                        localExtrasPath <- case mExtrasPath of
-                            Nothing -> pure Nothing
-                            Just extrasPath -> do
-                                valid <- lift (pathValid extrasPath)
-                                pure (if valid then Just extrasPath else Nothing)
-                        deleteLocalRevision path certificatePath localExtrasPath
+                    then deleteSharedRevision paths
+                    else deleteLocalRevision paths
         liftIO $ do
             clearRefusalsAndBroadcast outPath
             recheckCold outPath
             invalidate mempty{invalidOutputs = True}
         pure NoContent
 
-deleteLocalRevision :: FilePath -> FilePath -> Maybe FilePath -> AppM ()
-deleteLocalRevision path certificatePath mExtrasPath = do
-    deleteColdCopy (T.pack path)
-    liftIO (clearOffloadError (T.pack path))
-    let roots = deletionPaths certificatePath mExtrasPath path Nothing
-    lift (removeStoreRoots roots)
-    (code, _, err) <- lift (runNixStoreCli ["--delete", path])
-    case code of
-        ExitSuccess -> confirmStoreDeletion path roots
-        ExitFailure _ -> do
-            restoreStoreRoots roots
-            let message = "The store refused to delete this output: " <> storeErrorLine (TE.decodeUtf8Lenient err)
-            throwError err409{errBody = LBS.fromStrict (TE.encodeUtf8 message)}
+storePathExists :: FilePath -> AppM Bool
+storePathExists path = do
+    validity <- lift (pathValidity path)
+    pure (validity == Right True)
 
-deleteSharedRevision :: Int -> Maybe Text -> FilePath -> FilePath -> Maybe FilePath -> AppM ()
-deleteSharedRevision stepId mCommit path certificatePath mExtrasPath = do
-    liftIO (clearOffloadError (T.pack path))
-    uploadPath <- uploadPathAtRevision stepId mCommit
-    let roots = deletionPaths certificatePath mExtrasPath path uploadPath
-        baseRoots = deletionPaths certificatePath mExtrasPath path Nothing
-    lift (removeStoreRoots roots)
-    deleted <- lift (deleteSharedLocalPaths baseRoots uploadPath)
-    case deleted of
-        Left message -> do
-            restoreStoreRoots roots
-            throwError err409{errBody = LBS.fromStrict (TE.encodeUtf8 ("The store refused to delete this output: " <> message))}
-        Right releaseRoots -> do
-            case uploadPath of
-                Just upload
-                    | upload `notElem` releaseRoots -> restoreUploadRoot upload
-                _ -> pure ()
-            liftIO (Released.markReleased releaseRoots)
-            lift (releaseDeletedStorePaths (map T.pack (nub releaseRoots)))
+deleteLocalRevision :: [FilePath] -> AppM ()
+deleteLocalRevision paths = do
+    output <- deleteRevisionColdCopies paths
+    lift (removeStoreRoots paths)
+    (deleted, failures) <- lift (deleteStorePathsBestEffort paths)
+    if output `elem` deleted
+        then do
+            restoreStoreRoots (paths `without` deleted)
+            pure ()
+        else do
+            restoreStoreRoots paths
+            throwError err409{errBody = LBS.fromStrict (TE.encodeUtf8 (refusalMessage output failures))}
 
-deleteSharedLocalPaths :: Nix :> es => [FilePath] -> Maybe FilePath -> Eff es (Either Text [FilePath])
-deleteSharedLocalPaths baseRoots uploadPath = do
-    deleted <- deleteStorePaths baseRoots
-    case deleted of
-        Left message -> pure (Left message)
-        Right () -> case uploadPath of
-            Nothing -> pure (Right baseRoots)
-            Just upload
-                | upload `elem` baseRoots -> pure (Right baseRoots)
+deleteSharedRevision :: [FilePath] -> AppM ()
+deleteSharedRevision paths = do
+    output <- deleteRevisionColdCopies paths
+    lift (removeStoreRoots paths)
+    (deleted, failures) <- lift (deleteStorePathsBestEffort paths)
+    if output `elem` deleted
+        then do
+            restoreStoreRoots (paths `without` deleted)
+            liftIO (Released.markReleased deleted)
+            lift (releaseDeletedStorePaths (map T.pack deleted))
+        else do
+            restoreStoreRoots paths
+            throwError err409{errBody = LBS.fromStrict (TE.encodeUtf8 (refusalMessage output failures))}
+
+refusalMessage :: FilePath -> Maybe Text -> Text
+refusalMessage _ (Just message) = "The store refused to delete this output: " <> message
+refusalMessage _ Nothing = "This output could not be deleted because it is still shared elsewhere. It has been kept."
+
+without :: Eq a => [a] -> [a] -> [a]
+without paths removed = filter (`notElem` removed) paths
+
+deleteRevisionColdCopies :: [FilePath] -> AppM FilePath
+deleteRevisionColdCopies [] = throwError err400{errBody = "There is nothing to delete."}
+deleteRevisionColdCopies (output : rest) = do
+    deleteColdCopy (T.pack output)
+    mapM_ (deleteColdCopyBestEffort . T.pack) rest
+    mapM_ (liftIO . clearOffloadError . T.pack) (output : rest)
+    pure output
+
+deleteColdCopyBestEffort :: (ColdStorage :> es, IOE :> es) => Text -> ExceptT ServerError (Eff es) ()
+deleteColdCopyBestEffort outPath = do
+    configured <- lift coldStorageConfigured
+    when configured $ do
+        cold <- lift (coldStatusFor outPath)
+        case cold of
+            Nothing -> pure ()
+            Just status
+                | any isOffloadingFile (coldStatusFiles status) ->
+                    throwError err409{errBody = "This output is freezing to cold storage. Wait for it to finish, then try again."}
                 | otherwise -> do
-                    uploadDeleted <- deleteStorePaths [upload]
-                    pure $ case uploadDeleted of
-                        Left _ -> Right baseRoots
-                        Right () -> Right (baseRoots ++ [upload])
-
-restoreUploadRoot :: FilePath -> AppM ()
-restoreUploadRoot upload = do
-    restored <- lift (rootStorePath upload)
-    case restored of
-        Right () -> pure ()
-        Left message -> liftIO $ putStrLn ("Could not restore the upload's GC root for " ++ upload ++ ": " ++ message)
+                    _ <- lift (coldStorageDelete outPath)
+                    liftIO (recheckCold outPath)
 
 extrasPathAtRevision :: Int -> Maybe Text -> AppM (Maybe FilePath)
 extrasPathAtRevision stepId mCommit = do
@@ -346,39 +384,6 @@ extrasPathAtRevision stepId mCommit = do
                 Right Nothing -> pure Nothing
                 Right (Just path) -> pure (Just path)
 
-uploadPathAtRevision :: Int -> Maybe Text -> AppM (Maybe FilePath)
-uploadPathAtRevision stepId mCommit = do
-    caches <- liftIO (readTVarIO cachesVar)
-    let headSteps = either (const Map.empty) id (cachedHeadSteps caches)
-        headKnown = either (const False) (const True) (cachedHeadSteps caches)
-    uploaded <- case mCommit of
-        Nothing -> pure (headStepUpload =<< Map.lookup stepId headSteps)
-        Just revision -> do
-            repoPath <- liftIO userRepoPath
-            resolved <- lift $ runExceptT $ do
-                ctx <- commitContextEff repoPath revision
-                runNixEvalRawInRepo ctx (uploadedPathExpression stepId)
-            pure (either (const Nothing) (Just . evalOutputText) resolved)
-    pure $ case uploaded of
-        Just upload
-            | headKnown
-            , not (uploadedPathUsedByOtherStep stepId upload headSteps) -> Just (T.unpack upload)
-        _ -> Nothing
-
-uploadedPathExpression :: Int -> String
-uploadedPathExpression stepId = "#pointy.steps." ++ show stepId ++ ".meta.pointy.args.uploaded.outPath"
-
-deletionPaths :: FilePath -> Maybe FilePath -> FilePath -> Maybe FilePath -> [FilePath]
-deletionPaths certificate mExtrasPath output mUpload =
-    nub ([certificate] ++ maybe [] pure mExtrasPath ++ [output] ++ maybe [] pure mUpload)
-
-headUploadPaths :: Map Int HeadStep -> [Text]
-headUploadPaths = Set.toList . Set.fromList . mapMaybe headStepUpload . Map.elems
-
-uploadedPathUsedByOtherStep :: Int -> Text -> Map Int HeadStep -> Bool
-uploadedPathUsedByOtherStep stepId uploaded steps =
-    any ((== Just uploaded) . headStepUpload) [step | (otherId, step) <- Map.toList steps, otherId /= stepId]
-
 deleteColdCopy :: (ColdStorage :> es, IOE :> es) => Text -> ExceptT ServerError (Eff es) ()
 deleteColdCopy outPath = do
     configured <- lift coldStorageConfigured
@@ -395,18 +400,6 @@ deleteColdCopy outPath = do
                         Left message -> throwError err502{errBody = LBS.fromStrict (TE.encodeUtf8 ("Could not delete the output from cold storage: " <> message))}
                         Right () -> liftIO (recheckCold outPath)
 
-confirmStoreDeletion :: FilePath -> [FilePath] -> AppM ()
-confirmStoreDeletion path roots = do
-    remaining <- lift (pathValidity path)
-    case remaining of
-        Right False -> pure ()
-        Right True -> do
-            restoreStoreRoots roots
-            liftIO (putStrLn ("Storage delete left " ++ path ++ " valid after nix-store --delete; another store path or a lower store still holds it"))
-            throwError err409{errBody = "This output could not be deleted because it is still shared elsewhere. It has been kept."}
-        Left err ->
-            throwError err503{errBody = LBS.fromStrict (TE.encodeUtf8 ("Cannot check whether the store deleted the output: " <> TE.decodeUtf8Lenient (LBS.toStrict err)))}
-
 restoreStoreRoots :: [FilePath] -> AppM ()
 restoreStoreRoots roots = do
     failures <- lift $ fmap catMaybes $ forM roots $ \path -> do
@@ -422,12 +415,19 @@ restoreStoreRoots roots = do
         [] -> pure ()
 
 deleteStorePaths :: Nix :> es => [FilePath] -> Eff es (Either Text ())
-deleteStorePaths [] = pure (Right ())
-deleteStorePaths (path : rest) = do
-    (code, _, err) <- runNixStoreCli ["--delete", path]
-    case code of
-        ExitSuccess -> deleteStorePaths rest
-        ExitFailure _ -> pure (Left (storeErrorLine (TE.decodeUtf8Lenient err)))
+deleteStorePaths paths = do
+    (_, failure) <- deleteStorePathsBestEffort paths
+    pure (maybe (Right ()) Left failure)
+
+deleteStorePathsBestEffort :: Nix :> es => [FilePath] -> Eff es ([FilePath], Maybe Text)
+deleteStorePathsBestEffort = go [] Nothing
+  where
+    go deleted failure [] = pure (reverse deleted, failure)
+    go deleted failure (path : rest) = do
+        (code, _, err) <- runNixStoreCli ["--delete", path]
+        case code of
+            ExitSuccess -> go (path : deleted) failure rest
+            ExitFailure _ -> go deleted (maybe (Just (storeErrorLine (TE.decodeUtf8Lenient err))) Just failure) rest
 
 {-# NOINLINE pathMutationSemaphore #-}
 pathMutationSemaphore :: QSem
@@ -474,13 +474,11 @@ refusePathBusy outPath = do
     case (cachedHeadSteps caches, running) of
         (Left err, _) -> throwError err503{errBody = LBS.fromStrict (TE.encodeUtf8 err)}
         (_, Left err) -> throwError err503{errBody = LBS.fromStrict (TE.encodeUtf8 err)}
-        (Right steps, Right states) ->
-            case [(owner, blocker) | owner <- pathOwners steps outPath, Just blocker <- [runningRefusal steps states owner]] of
-                (owner, blocker) : _ -> throwError err409{errBody = LBS.fromStrict (TE.encodeUtf8 (storageBlockerMessage owner blocker))}
-                [] -> pure ()
-
-pathOwners :: Map Int HeadStep -> Text -> [Int]
-pathOwners steps outPath = Map.keys (Map.filter ((== outPath) . headStepOutput) steps)
+        (Right steps, Right states) -> do
+            closures <- lift (stepInputClosures states)
+            case runningRefusal steps states closures outPath of
+                Just blocker -> throwError err409{errBody = LBS.fromStrict (TE.encodeUtf8 (storageBlockerMessage blocker))}
+                Nothing -> pure ()
 
 refuseOffloadRunning :: Text -> AppM ()
 refuseOffloadRunning outPath = do
@@ -490,6 +488,14 @@ refuseOffloadRunning outPath = do
             throwError err409{errBody = "This output is freezing to cold storage. Wait for it to finish, then try again."}
         _ -> pure ()
 
+data RunningJob = RunningJob
+    { runningJobState :: Text
+    , runningJobKind :: String
+    , runningJobStep :: Int
+    , runningJobOutPath :: String
+    }
+    deriving (Eq, Show)
+
 runningSteps :: AppM (Either Text (Map Int RunningJob))
 runningSteps = do
     result <- lift (querySlurm AllJobs)
@@ -497,36 +503,42 @@ runningSteps = do
         Left err -> Left (T.pack err)
         Right output -> Right (runningStepStates (mapMaybe parseSlurmJobLine (lines output)))
 
-data RunningJob = RunningJob
-    { runningJobState :: Text
-    , runningJobKind :: String
-    , runningJobOutPath :: String
-    }
-    deriving (Eq, Show)
-
 runningStepStates :: [SlurmJob] -> Map Int RunningJob
 runningStepStates jobs =
     Map.fromList
-        [ (jobCommentStep comment, RunningJob (T.pack (slurmJobState job)) (jobCommentKind comment) (jobCommentOutPath comment))
+        [ (jobCommentStep comment, RunningJob (T.pack (slurmJobState job)) (jobCommentKind comment) (jobCommentStep comment) (jobCommentOutPath comment))
         | job <- jobs
         , isRunningState (slurmJobState job)
         , Just comment <- [decodeJobComment =<< slurmJobComment job]
         , jobCommentKind comment == "step" || jobCommentKind comment == "extras"
         ]
 
-runningRefusal :: Map Int HeadStep -> Map Int RunningJob -> Int -> Maybe StorageBlocker
-runningRefusal headSteps running stepId =
-    case Map.lookup stepId running of
-        Just job -> Just (blockerFor stepId job)
-        Nothing ->
-            case sortOn fst [(reader, job) | reader <- Set.toList readers, Just job <- [Map.lookup reader running], buildsOwnOutput reader job] of
-                [] -> Nothing
-                (reader, job) : _ -> Just (blockerFor reader job)
+stepInputClosures :: (Nix :> es, IOE :> es) => Map Int RunningJob -> Eff es (Map Int (Set Text))
+stepInputClosures states = fmap Map.fromList $ forM (Map.toList states) $ \(stepId, job) -> do
+    targets <- liftIO (derivationRootTargets (unBuildKey (buildKeyForOutPath (runningJobOutPath job))))
+    closure <- closureOfPaths targets
+    pure (stepId, closure)
+
+closureOfPaths :: (Nix :> es) => [FilePath] -> Eff es (Set Text)
+closureOfPaths [] = pure Set.empty
+closureOfPaths targets = do
+    (code, output, _) <- runNixStoreCli (["--query", "--requisites", "--include-outputs", "--"] ++ targets)
+    pure $ case code of
+        ExitSuccess -> Set.fromList (T.lines (TE.decodeUtf8Lenient output))
+        ExitFailure _ -> Set.empty
+
+runningRefusal :: Map Int HeadStep -> Map Int RunningJob -> Map Int (Set Text) -> Text -> Maybe StorageBlocker
+runningRefusal headSteps running closures outPath =
+    case sortOn fst blockers of
+        [] -> Nothing
+        (stepId, job) : _ -> Just (blockerFor stepId job)
   where
-    readers = directReadersOf (Map.map headStepInputs headSteps) stepId
-    buildsOwnOutput reader job = case Map.lookup reader headSteps of
-        Just step -> runningJobKind job /= "step" || runningJobOutPath job == T.unpack (headStepOutput step)
-        Nothing -> True
+    blockers =
+        [ (stepId, job)
+        | (stepId, job) <- Map.toList running
+        , let reads = maybe (runningJobOutPath job == T.unpack outPath) (Set.member outPath) (Map.lookup stepId closures)
+        , reads
+        ]
     blockerFor blockerId job =
         StorageBlockerStep
             { blockerStep = blockerId
@@ -537,10 +549,10 @@ runningRefusal headSteps running stepId =
         Just step | not (T.null (headStepName step)) -> headStepName step
         _ -> "step " <> T.pack (show blockerId)
 
-storageBlockerMessage :: Int -> StorageBlocker -> Text
-storageBlockerMessage owner blocker = case blocker of
+storageBlockerMessage :: StorageBlocker -> Text
+storageBlockerMessage blocker = case blocker of
     StorageBlockerStep step name state
-        | step == owner -> "This step is " <> state <> "."
+        | T.null name || name == "step " <> T.pack (show step) -> "Step " <> T.pack (show step) <> " is " <> state <> " and reads this output."
         | otherwise -> "Step " <> T.pack (show step) <> " (" <> name <> ") is " <> state <> " and reads this output."
     StorageBlockerError message -> message
 
@@ -597,59 +609,62 @@ refresh work running = do
         scannedCount = length [() | (commit, _) <- relevant, evaluatedCommit commit evaluations]
         pending = [commit | (commit, _) <- relevant, not (evaluatedCommit commit evaluations)]
         seedPaths = Set.fromList (map seedPath seeds) `Set.difference` Set.map T.pack released
-        unknown = Set.filter (unknownSize (invalidOutputs work) (cachedSizes caches)) seedPaths
     liftIO (startScan repoPath pending)
-    sizeOutcome <- pathSizes (Set.toList unknown)
-    let sizes = Map.restrictKeys (either (const (cachedSizes caches)) (\found -> Map.union (Map.fromSet (`Map.lookup` found) unknown) (cachedSizes caches)) sizeOutcome) seedPaths
-        present = Map.mapMaybe id sizes
-    liftIO $ atomically $ writeTVar cachesVar caches{cachedSizes = sizes}
-    liftIO (trackPaths (Map.keysSet present))
+    storeOutcome <- storeSnapshot
+    let accounting = either (const emptyAccounting) snapshotAccounting storeOutcome
+        infos = either (const Map.empty) snapshotInfos storeOutcome
+        tracked =
+            Set.union seedPaths
+                (Set.fromList [path | account <- Map.elems (accountingRevisions accounting), path <- accountRooted account])
+    liftIO (trackPaths tracked)
     coldConfigured <- coldStorageConfigured
     known <- liftIO knownColdStatuses
     let recheck = case invalidCold work of
-            RecheckAll -> Map.keysSet present
-            RecheckPaths paths -> Set.intersection paths (Map.keysSet present)
+            RecheckAll -> tracked
+            RecheckPaths paths -> Set.intersection paths tracked
             RecheckNone -> Set.empty
-        toCheck = Set.union recheck (Map.keysSet (Map.difference present known))
+        toCheck = Set.union recheck (Set.difference tracked (Map.keysSet known))
     when coldConfigured $ void $ mapColdProvider coldStatusFor (Set.toList toCheck)
     colds <- liftIO knownColdStatuses
     coldCapacityBytes <- liftIO knownColdCapacity
     offloads <- liftIO offloadStates
     capacity <- liftIO (capacityUsage (invalidBroadcast work))
+    closures <- stepInputClosures running
     now <- liftIO getCurrentTime
     scanFailure <- liftIO (fmap (fmap snd . scanUnavailable) (readMVar scanStateRef))
-    let blockedFor seed = case cachedHeadSteps caches of
-            Right headSteps ->
-                listToMaybe
-                    [ blocker
-                    | owner <- pathOwners headSteps (seedPath seed)
-                    , Just blocker <- [runningRefusal headSteps running owner]
-                    ]
-            Left _ -> Just (StorageBlockerError "Cannot tell which steps read this output until the current revision evaluates.")
+    let blockedFor paths = listToMaybe
+            [ blocker
+            | path <- paths
+            , Just blocker <- [runningRefusal steps running closures path]
+            ]
+        steps = either (const Map.empty) id (cachedHeadSteps caches)
         revisionsWithSeeds =
-            [ (seed, storageRevision coldConfigured (Map.lookup (seedPath seed) colds) (Map.lookup (seedPath seed) offloads) (blockedFor seed) (headStepName <$> either (const Nothing) (Map.lookup (seedStep seed)) (cachedHeadSteps caches)) seed narSize)
+            [ (seed, accountRooted account, storageRevision coldConfigured colds offloads (blockedFor (accountRooted account)) (headStepName <$> Map.lookup (seedStep seed) steps) seed infos account)
             | seed <- seeds
-            , Just narSize <- [Map.lookup (seedPath seed) present]
+            , Just account <- [Map.lookup (seedPath seed) (accountingRevisions accounting)]
             ]
         revisions =
             sortOn
                 (\revision -> (negate (revisionLocal revision), negate (revisionCold revision)))
-                (map snd revisionsWithSeeds)
+                [ revision
+                | (_, _, revision) <- revisionsWithSeeds
+                ]
         movablePaths =
             Map.fromListWith Set.union
-                [ (seedStep seed, Set.singleton (seedPath seed))
-                | (seed, revision) <- revisionsWithSeeds
+                [ (seedStep seed, Set.fromList paths)
+                | (seed, paths, revision) <- revisionsWithSeeds
                 , revisionMovable revision
                 ]
         rewarmablePaths =
             Map.fromListWith Set.union
-                [ (seedStep seed, Set.singleton (seedPath seed))
-                | (seed, revision) <- revisionsWithSeeds
+                [ (seedStep seed, Set.fromList paths)
+                | (seed, paths, revision) <- revisionsWithSeeds
                 , revisionCold revision > 0
                 , revisionState revision `elem` ["cold", "failed"]
                 ]
-        localBytes = sum (map revisionLocal revisions)
         coldBytes = sum (map revisionCold revisions)
+        keptBytes = accountingKeptBytes accounting
+        localBytes = max 0 (keptBytes - coldBytes)
     liftIO $ atomically $ do
         writeTVar movablePathsVar movablePaths
         writeTVar rewarmablePathsVar rewarmablePaths
@@ -670,7 +685,7 @@ refresh work running = do
                 , storageError =
                     firstError
                         [ cachedHistoryError caches
-                        , either Just (const Nothing) sizeOutcome
+                        , either Just (const Nothing) storeOutcome
                         , either Just (const Nothing) (cachedHeadSteps caches)
                         , if null pending
                             then Nothing
@@ -682,9 +697,6 @@ refresh work running = do
     firstError errors = case [message | Just message <- errors] of
         message : _ -> Just message
         [] -> Nothing
-
-unknownSize :: Bool -> Map Text (Maybe Integer) -> Text -> Bool
-unknownSize recheckAll sizes path = recheckAll || Map.notMember path sizes
 
 stepOutputCapacity :: Integer -> Maybe StorageCapacity -> Maybe StorageCapacity
 stepOutputCapacity used capacity =
@@ -703,17 +715,18 @@ stepOutputCapacity used capacity =
         )
         capacity
 
-storageRevision :: Bool -> Maybe (Maybe ColdStatus) -> Maybe OffloadState -> Maybe StorageBlocker -> Maybe Text -> RevisionSeed -> Integer -> StorageRevision
-storageRevision coldConfigured status offload blocked currentName seed narSize =
+storageRevision :: Bool -> Map Text (Maybe ColdStatus) -> Map Text OffloadState -> Maybe StorageBlocker -> Maybe Text -> RevisionSeed -> Map Text PathInfo -> RevisionAccount -> StorageRevision
+storageRevision coldConfigured statuses offloads blocked currentName seed infos account =
     StorageRevision
         { revisionStep = seedStep seed
         , revisionCurrentName = currentName
         , revisionName = if T.null (seedName seed) then "Step " <> T.pack (show (seedStep seed)) else seedName seed
-        , revisionKind = seedKind seed
+        , revisionKind = kindLabel (accountKind account)
         , revisionCommit = seedCommit seed
         , revisionCommittedAt = seedCommitTime seed
         , revisionLocal = coldSummaryLocal summary
         , revisionCold = coldSummaryCold summary
+        , revisionFrees = accountFreedBytes account
         , revisionState = coldSummaryState summary
         , revisionDone = coldSummaryDone summary
         , revisionTotal = coldSummaryTotal summary
@@ -721,13 +734,26 @@ storageRevision coldConfigured status offload blocked currentName seed narSize =
         , revisionBlocked = blocked
         }
   where
-    provided
-        | coldConfigured = summarizeCold narSize (join status)
-        | otherwise = ColdSummary "local" narSize 0 0 0 Nothing
-    summary = case offload of
-        Just (OffloadRunning (OffloadProgress done total)) -> provided{coldSummaryState = "offloading", coldSummaryDone = done, coldSummaryTotal = total}
+    parts =
+        [ (size, summarise path size)
+        | path <- accountRooted account
+        , size <- maybe [] (pure . pathInfoSize) (Map.lookup path infos)
+        ]
+    summary = combineCold (accountOwnBytes account) parts
+    summarise path size = case offload of
+        Just (OffloadRunning (OffloadProgress done total)) -> provided{ coldSummaryState = "offloading", coldSummaryDone = done, coldSummaryTotal = total}
         Just (OffloadFailed message) -> provided{coldSummaryError = Just ("Freezing failed: " <> message)}
         Nothing -> provided
+      where
+        provided
+            | coldConfigured = summarizeCold size (join (Map.lookup path statuses))
+            | otherwise = ColdSummary "local" size 0 0 0 Nothing
+        offload = Map.lookup path offloads
+
+kindLabel :: RevisionKind -> Text
+kindLabel Upload = "upload"
+kindLabel Download = "download"
+kindLabel Derived = "derived"
 
 refreshHistory :: FilePath -> Caches -> Eff AppEffects Caches
 refreshHistory repoPath caches = do
@@ -743,9 +769,6 @@ refreshHistory repoPath caches = do
                     Right entries -> do
                         headSteps <- runExceptT (evalHeadSteps repoPath headHash)
                         let decoded = first T.pack headSteps
-                        releaseConfigured <- storeReleaseConfigured
-                        when (releaseConfigured && isNothing (cachedHead caches)) $
-                            either (const (pure ())) backfillUploadRoots decoded
                         pure
                             caches
                                 { cachedHead = Just headHash
@@ -760,52 +783,84 @@ evalHeadSteps repoPath headHash = do
     output <- runNixEvalJsonApplyInRepo ctx headStepsExpression "#pointy.steps"
     either (throwError . ("Cannot decode step information: " ++)) (pure . Map.mapMaybe id) (eitherDecodeStrict' output :: Either String (Map Int (Maybe HeadStep)))
 
-backfillUploadRoots :: (Nix :> es, StoreRelease :> es, IOE :> es) => Map Int HeadStep -> Eff es ()
-backfillUploadRoots steps = do
-    valid <- filterM (pathPresent . T.unpack) (headUploadPaths steps)
-    mapM_ (rootUpload . T.unpack) valid
-  where
-    rootUpload path = do
-        result <- rootStorePath path
-        case result of
-            Left err -> liftIO $ putStrLn ("Could not register a GC root for " ++ path ++ ": " ++ err)
-            Right () -> pure ()
-
 headStepsExpression :: String
 headStepsExpression =
-    unlines $
+    unlines
         [ "steps:"
-        , "let"
+        , "builtins.mapAttrs (id: s:"
+        , "  let name = builtins.tryEval (s.name or \"\");"
+        , "      output = builtins.tryEval s.outPath;"
+        , "      certificate = builtins.tryEval ((s.certificate or s).outPath);"
+        , "  in if output.success && certificate.success then {"
+        , "    name = if name.success && builtins.isString name.value then name.value else \"\";"
+        , "    output = output.value;"
+        , "    certificate = certificate.value;"
+        , "  } else null) steps"
         ]
-            ++ stepInputsNixDefs
-            ++ [ "in builtins.mapAttrs (id: s:"
-               , "  let name = builtins.tryEval (s.def.name or (s.name or \"\"));"
-               , "      output = builtins.tryEval s.outPath;"
-               , "      certificate = builtins.tryEval ((s.certificate or s).outPath);"
-               , "      upload = builtins.tryEval (toString (s.meta.pointy.args.uploaded.outPath or \"\"));"
-               , "  in if output.success && certificate.success then {"
-               , "    name = if name.success && builtins.isString name.value then name.value else \"\";"
-               , "    inputs = builtins.map builtins.fromJSON (inputsOf id);"
-               , "    output = output.value;"
-               , "    certificate = certificate.value;"
-               , "    upload = if upload.success && upload.value != \"\" then upload.value else null;"
-               , "  } else null) steps"
-               ]
 
-pathSizes :: (Nix :> es) => [Text] -> Eff es (Either Text (Map Text Integer))
-pathSizes paths = go paths
+currentStore :: AppM (Either Text StoreSnapshot)
+currentStore = lift storeSnapshot
+
+storeSnapshot :: Eff AppEffects (Either Text StoreSnapshot)
+storeSnapshot = do
+    caches <- liftIO (readTVarIO cachesVar)
+    evaluations <- liftIO readEvaluations
+    released <- liftIO Released.releasedPaths
+    let seeds = revisionsFromHistory evaluations (cachedRelevant caches)
+        outputs = Set.fromList (map seedPath seeds) `Set.difference` Set.map T.pack released
+    roots <- liftIO (Set.fromList . map T.pack <$> currentGcRootTargets)
+    outcome <- loadStore (cachedStore caches) roots outputs
+    case outcome of
+        Left message -> pure (Left message)
+        Right snapshot -> do
+            liftIO $ atomically $ writeTVar cachesVar caches{cachedStore = Just snapshot}
+            pure (Right snapshot)
+
+loadStore :: (Nix :> es) => Maybe StoreSnapshot -> Set Text -> Set Text -> Eff es (Either Text StoreSnapshot)
+loadStore cached roots outputs = case cached of
+    Just snapshot
+        | snapshotRoots snapshot == roots && snapshotOutputs snapshot == outputs -> pure (Right snapshot)
+    _ -> do
+        let known = maybe Map.empty snapshotInfos cached
+            wanted = filter (`Map.notMember` known) (Set.toList (Set.union roots outputs))
+        fetched <- pathInfos wanted
+        pure $ do
+            fresh <- fetched
+            let infos = Map.union fresh known
+            pure
+                StoreSnapshot
+                    { snapshotInfos = infos
+                    , snapshotRoots = roots
+                    , snapshotOutputs = outputs
+                    , snapshotAccounting = accountStore infos roots outputs
+                    }
+
+pathInfos :: (Nix :> es) => [Text] -> Eff es (Either Text (Map Text PathInfo))
+pathInfos paths = go paths
   where
     go [] = pure (Right Map.empty)
     go remaining = do
         let (chunk, rest) = splitAt pathInfoChunkSize remaining
-        (code, output, err) <- runNixCli (["--offline", "path-info", "--json"] ++ map T.unpack chunk)
+        (code, output, err) <- runNixCli (["--offline", "path-info", "--json", "--json-format", "1", "-r"] ++ map T.unpack chunk)
         case code of
-            ExitFailure _ -> pure (Left ("Cannot read store sizes: " <> T.strip (TE.decodeUtf8Lenient err)))
-            ExitSuccess -> case eitherDecodeStrict' output of
-                Left message -> pure (Left ("Cannot decode store sizes: " <> T.pack message))
-                Right infos -> do
-                    restSizes <- go rest
-                    pure $ Map.union (Map.mapMaybe (fmap pathNarSize) (infos :: Map Text (Maybe PathInfo))) <$> restSizes
+            ExitSuccess -> do
+                restOutcome <- go rest
+                pure $ Map.union <$> decodePathInfos output <*> restOutcome
+            ExitFailure _ -> do
+                singles <- mapM single chunk
+                restOutcome <- go rest
+                pure $ Map.union (Map.unions singles) <$> restOutcome
+    single path = do
+        (code, output, _) <- runNixCli ["--offline", "path-info", "--json", "--json-format", "1", "-r", T.unpack path]
+        pure $ case code of
+            ExitSuccess -> either (const Map.empty) id (decodePathInfos output)
+            ExitFailure _ -> Map.empty
+
+decodePathInfos :: ByteString -> Either Text (Map Text PathInfo)
+decodePathInfos output =
+    case eitherDecodeStrict' output of
+        Left message -> Left ("Cannot decode store sizes: " <> T.pack message)
+        Right (PathInfos infos) -> Right infos
 
 capacityUsage :: Bool -> IO (Maybe StorageCapacity)
 capacityUsage force = do
@@ -977,12 +1032,12 @@ evaluateCommit repoPath commit = do
         outcome <- applyHistoryEval ctx (stepEvaluationExpression [stepId])
         case outcome of
             Left (EvalUnavailable message) -> pure (Left (EvalUnavailable message))
-            Left (EvalError _) -> evaluateStepIds ctx rest (Map.insert stepId (CachedStep "" Nothing "derived") steps)
+            Left (EvalError _) -> evaluateStepIds ctx rest (Map.insert stepId (CachedStep "" Nothing) steps)
             Right output ->
                 case decodeStepEvaluations output of
                     Left failure -> pure (Left failure)
                     Right evaluated ->
-                        let step = Map.findWithDefault (CachedStep "" Nothing "derived") stepId evaluated
+                        let step = Map.findWithDefault (CachedStep "" Nothing) stepId evaluated
                          in evaluateStepIds ctx rest (Map.insert stepId step steps)
 
 decodeStepEvaluations :: ByteString -> Either EvalFailure (Map Int CachedStep)
@@ -1017,13 +1072,9 @@ stepEvaluationMapper =
     "(id:"
         ++ " let s = steps.${id};"
         ++ " path = builtins.tryEval (toString s.outPath);"
-        ++ " name = builtins.tryEval (s.def.name or (s.name or \"\"));"
-        ++ " uploaded = builtins.tryEval (s.def.args.uploaded.hash or null);"
-        ++ " downloaded = builtins.tryEval (s.def.args.downloaded.hash or null);"
-        ++ " kind = if uploaded.success && uploaded.value != null then \"upload\" else if downloaded.success && downloaded.value != null then \"download\" else \"derived\";"
+        ++ " name = builtins.tryEval (s.name or \"\");"
         ++ " in { id = builtins.fromJSON id;"
         ++ " name = if name.success && builtins.isString name.value then name.value else \"\";"
-        ++ " kind = kind;"
         ++ " path = if path.success then path.value else null; })"
 
 readEvaluations :: IO StepEvaluations

@@ -43,6 +43,8 @@ module Effects (
     unrootDerivationRoot,
     unrootDerivationRootsForJob,
     listDerivationRootJobs,
+    currentGcRootTargets,
+    derivationRootTargets,
     uniquePath,
     ingestDirectory,
     probeMimeType,
@@ -281,6 +283,25 @@ currentGcRootTargets = do
                 Right target -> do
                     let resolved = if isRelative target then directory </> target else target
                     pure [resolved]
+
+derivationRootTargets :: String -> IO [FilePath]
+derivationRootTargets jobName = do
+    directory <- (</> jobName) <$> derivationGcRootDirectory
+    exists <- doesDirectoryExist directory
+    if not exists
+        then pure []
+        else do
+            entries <- listDirectory directory
+            targets <- concat <$> forM entries (\entry -> targetOf directory entry)
+            pure (Set.toList (Set.fromList targets))
+  where
+    targetOf directory entry = do
+        linked <- try @IOException (getSymbolicLinkTarget (directory </> entry))
+        case linked of
+            Left _ -> pure []
+            Right target -> do
+                let resolved = if isRelative target then directory </> target else target
+                pure [resolved]
 
 unrootStorePath :: (IOE :> es) => FilePath -> Eff es ()
 unrootStorePath path = do

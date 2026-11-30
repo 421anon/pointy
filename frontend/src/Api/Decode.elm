@@ -1147,6 +1147,7 @@ storageRevision =
         |> required "committedAt" Iso8601.decoder
         |> required "local" Decode.int
         |> required "cold" Decode.int
+        |> required "frees" Decode.int
         |> required "state" (Decode.string |> Decode.andThen storageState)
         |> required "done" Decode.int
         |> required "total" Decode.int

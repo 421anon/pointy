@@ -37,7 +37,6 @@ import System.IO (IOMode (ReadWriteMode), SeekMode (SeekFromEnd), hFileSize, hSe
 data CachedStep = CachedStep
     { cachedStepName :: !Text
     , cachedStepPath :: !(Maybe Text)
-    , cachedStepKind :: !Text
     }
     deriving (Eq, Ord, Show)
 
@@ -96,10 +95,9 @@ encodeEvaluationRecords = runPut . mapM_ putRecord
 putRecord :: EvaluationRecord -> Put
 putRecord record = case record of
     InternedStep step -> do
-        putWord8 0
+        putWord8 2
         putText (cachedStepName step)
         maybe (putWord8 0) (\path -> putWord8 1 >> putText path) (cachedStepPath step)
-        putText (cachedStepKind step)
     EvaluatedCommit commit entries -> do
         putWord8 1
         putText commit
@@ -117,19 +115,26 @@ getRecord = do
     tag <- getWord8
     case tag of
         0 -> do
-            name <- getText
-            hasPath <- getWord8
-            path <- case hasPath of
-                0 -> pure Nothing
-                1 -> Just <$> getText
-                _ -> fail "invalid step path marker"
-            InternedStep . CachedStep name path <$> getText
+            step <- getStep
+            _ <- getText
+            pure (InternedStep step)
+        2 -> InternedStep <$> getStep
         1 -> do
             commit <- getText
             count <- fromIntegral <$> getWord32le
             entries <- VU.replicateM count ((,) <$> getInt32le <*> getInt32le)
             pure $! EvaluatedCommit commit entries
         _ -> fail "invalid record tag"
+
+getStep :: Get CachedStep
+getStep = do
+    name <- getText
+    hasPath <- getWord8
+    path <- case hasPath of
+        0 -> pure Nothing
+        1 -> Just <$> getText
+        _ -> fail "invalid step path marker"
+    pure (CachedStep name path)
 
 getText :: Get Text
 getText = do

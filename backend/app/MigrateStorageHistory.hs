@@ -24,7 +24,6 @@ instance FromJSON JsonStep where
             CachedStep
                 <$> fields .:? "name" .!= ""
                 <*> fields .:? "path"
-                <*> fields .: "kind"
 
 newtype JsonEvaluations = JsonEvaluations (Map Text (Map Text JsonStep))
 

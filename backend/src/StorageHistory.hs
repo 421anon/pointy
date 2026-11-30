@@ -5,8 +5,8 @@ module StorageHistory (
     ColdSummary (..),
     parseHistory,
     revisionsFromHistory,
-    directReadersOf,
     summarizeCold,
+    combineCold,
 ) where
 
 import ColdProvider (ColdFile (..), ColdFileState (..), ColdStatus (..))
@@ -14,11 +14,8 @@ import Data.Char (isDigit, isHexDigit)
 import Data.Int (Int32)
 import qualified Data.IntMap.Strict as IntMap
 import Data.List (sortOn)
-import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (mapMaybe)
-import Data.Set (Set)
-import qualified Data.Set as Set
+import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime)
@@ -30,7 +27,6 @@ import Text.Read (readMaybe)
 data RevisionSeed = RevisionSeed
     { seedStep :: Int
     , seedName :: Text
-    , seedKind :: Text
     , seedCommit :: Text
     , seedCommitTime :: UTCTime
     , seedPath :: Text
@@ -79,11 +75,11 @@ revisionsFromHistory evaluations history = sortOn seedOrder (Map.elems seeds)
                         , Map.insertWith
                             ( \later earlier ->
                                 if T.null (seedName earlier) && not (T.null (seedName later))
-                                    then earlier{seedName = seedName later, seedKind = seedKind later}
+                                    then earlier{seedName = seedName later}
                                     else earlier
                             )
                             path
-                            (RevisionSeed stepId (cachedStepName cached) (cachedStepKind cached) commit time path)
+                            (RevisionSeed stepId (cachedStepName cached) commit time path)
                             found
                         )
     seedOrder seed = (seedStep seed, seedCommitTime seed, seedPath seed)
@@ -104,9 +100,22 @@ changedSince previous entries = go 0 0
                         | before == after -> go (older + 1) (newer + 1)
                         | otherwise -> after : go (older + 1) (newer + 1)
 
-directReadersOf :: Map Int (Set Int) -> Int -> Set Int
-directReadersOf dependencies stepId =
-    Map.keysSet (Map.filter (Set.member stepId) dependencies)
+combineCold :: Integer -> [(Integer, ColdSummary)] -> ColdSummary
+combineCold ownBytes parts =
+    ColdSummary
+        { coldSummaryState = state
+        , coldSummaryLocal = max 0 (ownBytes - sum [size - coldSummaryLocal summary | (size, summary) <- parts])
+        , coldSummaryCold = sum (map coldSummaryCold summaries)
+        , coldSummaryDone = sum (map coldSummaryDone summaries)
+        , coldSummaryTotal = sum (map coldSummaryTotal summaries)
+        , coldSummaryError = listToMaybe (mapMaybe coldSummaryError summaries)
+        }
+  where
+    summaries = map snd parts
+    states = map coldSummaryState summaries
+    state = case filter (`elem` states) ["offloading", "onloading", "failed", "unknown", "cold"] of
+        first : _ -> first
+        [] -> "local"
 
 summarizeCold :: Integer -> Maybe ColdStatus -> ColdSummary
 summarizeCold narSize status = case status of
