@@ -31,7 +31,7 @@ import Interpreters.Fixture (newFixtureState, runFixture)
 import Handlers.Storage (HeadStep (..), RunningJob (..), deleteColdCopy, deleteSharedLocalPaths, deleteStorePaths, deletionPaths, headUploadPaths, pathOwners, runningRefusal, runningStepStates, uploadedPathUsedByOtherStep)
 import Interpreters.Production (holdArgs, settleJobArgs, settleUploadArgs, storeReleaseArgs)
 import Released (forgetHolds, forgetPendingReleases, forgetSettleJobs, forgetSettleUpload, isReleased, markReleased, pendingHolds, pendingReleases, pendingSettleJobs, pendingSettleUploads, releasedPaths, rememberHolds, rememberPendingReleases, rememberSettleJobs, rememberSettleUpload)
-import System.Directory (createDirectoryIfMissing, createFileLink, removePathForcibly)
+import System.Directory (createDirectoryIfMissing, createFileLink, doesPathExist, removePathForcibly)
 import System.Environment (setEnv)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Exit (ExitCode (..))
@@ -374,8 +374,9 @@ checkHoldExistingGcRoots home = do
     createDirectoryIfMissing True (directory ++ "/derivations")
     createFileLink target (directory ++ "/derivations/job-root")
     holds <- newIORef ([] :: [FilePath])
-    runEff $ runStoreReleaseTest holds True (Right ()) holdExistingGcRoots
-    assertEqual "startup holds each live GC root target once, skipping derivations and dangling links" [target] =<< readIORef holds
+    roots <- newIORef ([] :: [FilePath])
+    runEff $ runStoreReleaseTest holds True (Right ()) (runNixRootTest roots holdExistingGcRoots)
+    assertEqual "startup holds each valid GC root target once, skipping derivations links and invalid paths" [target] =<< readIORef holds
     removePathForcibly directory
 
 checkRootStorePathHold :: IO ()
@@ -406,6 +407,8 @@ runNixRootTest roots = interpret $ \_ operation -> case operation of
     RegisterGcRoot _ outPath -> do
         liftIO (modifyIORef' roots (++ [outPath]))
         pure (Right ())
+    PathValid path -> do
+        liftIO (doesPathExist path)
     _ -> error "unexpected nix operation"
 
 checkReleasedSet :: IO ()

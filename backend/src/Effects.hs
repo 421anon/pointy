@@ -68,7 +68,7 @@ module Effects (
 
 import ColdProvider (OffloadProgress)
 import Control.Exception (IOException, displayException, try)
-import Control.Monad (forM, forM_, unless, when)
+import Control.Monad (filterM, forM, forM_, unless, when)
 import Control.Monad.Except (ExceptT, mapExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
@@ -79,7 +79,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime)
 import qualified Data.Vector.Unboxed as VU
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesPathExist, getHomeDirectory, getSymbolicLinkTarget, listDirectory, removeFile, removePathForcibly)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getHomeDirectory, getSymbolicLinkTarget, listDirectory, removeFile, removePathForcibly)
 import System.Exit (ExitCode)
 import System.FilePath (isRelative, takeFileName, (</>))
 import System.IO (hClose, openTempFile)
@@ -243,12 +243,13 @@ runHolds paths = do
         Right () -> liftIO (Released.forgetHolds paths)
         Left message -> liftIO $ putStrLn $ "Could not hold " ++ unwords paths ++ ": " ++ T.unpack message
 
-holdExistingGcRoots :: (StoreRelease :> es, IOE :> es) => Eff es ()
+holdExistingGcRoots :: (StoreRelease :> es, Nix :> es, IOE :> es) => Eff es ()
 holdExistingGcRoots = do
     configured <- storeReleaseConfigured
     when configured $ do
         targets <- liftIO currentGcRootTargets
-        forM_ (chunksOf 500 targets) $ \batch -> holdStorePaths (map T.pack batch)
+        valid <- filterM pathValid targets
+        forM_ (chunksOf 500 valid) $ \batch -> holdStorePaths (map T.pack batch)
 
 currentGcRootTargets :: IO [FilePath]
 currentGcRootTargets = do
@@ -269,8 +270,7 @@ currentGcRootTargets = do
                 Left _ -> pure []
                 Right target -> do
                     let resolved = if isRelative target then directory </> target else target
-                    present <- doesPathExist resolved
-                    pure [resolved | present]
+                    pure [resolved]
 
 chunksOf :: Int -> [a] -> [[a]]
 chunksOf size xs
