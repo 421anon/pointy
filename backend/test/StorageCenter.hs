@@ -408,7 +408,7 @@ runNixRootTest roots = interpret $ \_ operation -> case operation of
         liftIO (modifyIORef' roots (++ [outPath]))
         pure (Right ())
     PathValid path -> do
-        liftIO (doesPathExist path)
+        liftIO (Right <$> doesPathExist path)
     _ -> error "unexpected nix operation"
 
 checkReleasedSet :: IO ()
