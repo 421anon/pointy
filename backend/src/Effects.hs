@@ -248,8 +248,13 @@ holdExistingGcRoots = do
     configured <- storeReleaseConfigured
     when configured $ do
         targets <- liftIO currentGcRootTargets
-        valid <- filterM pathValid targets
+        valid <- filterM holdable targets
         forM_ (chunksOf 500 valid) $ \batch -> holdStorePaths (map T.pack batch)
+  where
+    holdable path =
+        pathValidity path >>= \case
+            Right False -> pure False
+            _ -> pure True
 
 currentGcRootTargets :: IO [FilePath]
 currentGcRootTargets = do
