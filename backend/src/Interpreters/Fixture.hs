@@ -142,6 +142,7 @@ runStoreReleaseFixture = interpret $ \_ -> \case
     StoreReleaseConfigured -> pure False
     StoreReleasePaths _ -> pure (Right ())
     StoreReleaseHold _ -> pure (Right ())
+    StoreReleaseHoldStream _ -> pure (Right ())
     StoreReleaseSettleJobs _ -> pure (Right ())
     StoreReleaseSettleUpload _ -> pure (Right ())
 

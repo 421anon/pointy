@@ -366,17 +366,18 @@ checkHoldExistingGcRoots :: FilePath -> IO ()
 checkHoldExistingGcRoots home = do
     let directory = home ++ "/.local/state/pointy/gc-roots"
         target = home ++ "/rooted-output"
+        dangling = home ++ "/deleted-output"
     createDirectoryIfMissing True directory
     writeFile target ""
     createFileLink target (directory ++ "/root-one")
     createFileLink target (directory ++ "/root-two")
-    createFileLink (home ++ "/deleted-output") (directory ++ "/dangling")
+    createFileLink dangling (directory ++ "/dangling")
     createDirectoryIfMissing True (directory ++ "/derivations")
     createFileLink target (directory ++ "/derivations/job-root")
     holds <- newIORef ([] :: [FilePath])
-    roots <- newIORef ([] :: [FilePath])
-    runEff $ runStoreReleaseTest holds True (Right ()) (runNixRootTest roots holdExistingGcRoots)
-    assertEqual "startup holds each valid GC root target once, skipping derivations links and invalid paths" [target] =<< readIORef holds
+    runEff $ runStoreReleaseTest holds True (Right ()) holdExistingGcRoots
+    offered <- Set.fromList <$> readIORef holds
+    assertEqual "startup offers every GC root target once, skipping derivations links" (Set.fromList [target, dangling]) offered
     removePathForcibly directory
 
 checkRootStorePathHold :: IO ()
@@ -397,6 +398,9 @@ runStoreReleaseTest holds configured holdResult = interpret $ \_ operation -> ca
     StoreReleaseConfigured -> pure configured
     StoreReleasePaths _ -> pure (Right ())
     StoreReleaseHold paths -> do
+        liftIO (modifyIORef' holds (++ map T.unpack paths))
+        pure holdResult
+    StoreReleaseHoldStream paths -> do
         liftIO (modifyIORef' holds (++ map T.unpack paths))
         pure holdResult
     StoreReleaseSettleJobs _ -> pure (Right ())

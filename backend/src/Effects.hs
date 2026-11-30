@@ -68,7 +68,7 @@ module Effects (
 
 import ColdProvider (OffloadProgress)
 import Control.Exception (IOException, displayException, try)
-import Control.Monad (filterM, forM, forM_, unless, when)
+import Control.Monad (forM, forM_, unless, when)
 import Control.Monad.Except (ExceptT, mapExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
@@ -148,6 +148,7 @@ data StoreRelease :: Effect where
     StoreReleaseConfigured :: StoreRelease m Bool
     StoreReleasePaths :: [Text] -> StoreRelease m (Either Text ())
     StoreReleaseHold :: [Text] -> StoreRelease m (Either Text ())
+    StoreReleaseHoldStream :: [Text] -> StoreRelease m (Either Text ())
     StoreReleaseSettleJobs :: [String] -> StoreRelease m (Either Text ())
     StoreReleaseSettleUpload :: Text -> StoreRelease m (Either Text ())
 
@@ -238,23 +239,24 @@ holdStorePaths paths = do
 
 runHolds :: (StoreRelease :> es, IOE :> es) => [FilePath] -> Eff es ()
 runHolds paths = do
-    result <- send (StoreReleaseHold (map T.pack paths))
+    result <-
+        if length paths > 64
+            then send (StoreReleaseHoldStream (map T.pack paths))
+            else send (StoreReleaseHold (map T.pack paths))
     case result of
         Right () -> liftIO (Released.forgetHolds paths)
         Left message -> liftIO $ putStrLn $ "Could not hold " ++ unwords paths ++ ": " ++ T.unpack message
 
-holdExistingGcRoots :: (StoreRelease :> es, Nix :> es, IOE :> es) => Eff es ()
+holdExistingGcRoots :: (StoreRelease :> es, IOE :> es) => Eff es ()
 holdExistingGcRoots = do
     configured <- storeReleaseConfigured
     when configured $ do
         targets <- liftIO currentGcRootTargets
-        valid <- filterM holdable targets
-        forM_ (chunksOf 500 valid) $ \batch -> holdStorePaths (map T.pack batch)
-  where
-    holdable path =
-        pathValidity path >>= \case
-            Right False -> pure False
-            _ -> pure True
+        unless (null targets) $ do
+            result <- send (StoreReleaseHoldStream (map T.pack targets))
+            case result of
+                Right () -> pure ()
+                Left message -> liftIO $ putStrLn $ "Could not hold existing GC roots: " ++ T.unpack message
 
 currentGcRootTargets :: IO [FilePath]
 currentGcRootTargets = do
@@ -276,11 +278,6 @@ currentGcRootTargets = do
                 Right target -> do
                     let resolved = if isRelative target then directory </> target else target
                     pure [resolved]
-
-chunksOf :: Int -> [a] -> [[a]]
-chunksOf size xs
-    | null xs = []
-    | otherwise = let (batch, rest) = splitAt size xs in batch : chunksOf size rest
 
 unrootStorePath :: (IOE :> es) => FilePath -> Eff es ()
 unrootStorePath path = do

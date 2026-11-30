@@ -269,6 +269,11 @@ runStoreReleaseProduction = interpret $ \_ -> \case
         case command of
             Nothing -> pure (Left "store release is not configured")
             Just program -> runStoreRelease program (holdArgs paths)
+    StoreReleaseHoldStream paths -> liftIO $ do
+        command <- storeReleaseCommand
+        case command of
+            Nothing -> pure (Left "store release is not configured")
+            Just program -> runStoreReleaseInput program (holdArgs []) (T.unpack (T.unlines paths))
     StoreReleaseSettleJobs ids -> liftIO $ do
         command <- storeReleaseCommand
         case command of
@@ -300,9 +305,12 @@ settleUploadArgs :: Text -> [String]
 settleUploadArgs path = ["settle", "upload", T.unpack path]
 
 runStoreRelease :: FilePath -> [String] -> IO (Either Text ())
-runStoreRelease program args = do
+runStoreRelease program args = runStoreReleaseInput program args ""
+
+runStoreReleaseInput :: FilePath -> [String] -> String -> IO (Either Text ())
+runStoreReleaseInput program args input = do
     result <-
-        try (readProcessWithExitCode program args "") ::
+        try (readProcessWithExitCode program args input) ::
             IO (Either IOException (ExitCode, String, String))
     pure $ case result of
         Left err -> Left (T.pack (show err))
