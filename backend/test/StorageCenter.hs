@@ -375,9 +375,13 @@ checkHoldExistingGcRoots home = do
     createDirectoryIfMissing True (directory ++ "/derivations")
     createFileLink target (directory ++ "/derivations/job-root")
     holds <- newIORef ([] :: [FilePath])
-    runEff $ runStoreReleaseTest holds True (Right ()) holdExistingGcRoots
+    held <- runEff $ runStoreReleaseTest holds True (Right ()) holdExistingGcRoots
+    assertEqual "a delivered startup hold reports success" True held
     offered <- Set.fromList <$> readIORef holds
     assertEqual "startup offers every GC root target once, skipping derivations links" (Set.fromList [target, dangling]) offered
+    refused <- newIORef ([] :: [FilePath])
+    failed <- runEff $ runStoreReleaseTest refused True (Left "shared store down") holdExistingGcRoots
+    assertEqual "an undelivered startup hold reports failure so it is retried" False failed
     removePathForcibly directory
 
 checkRootStorePathHold :: IO ()

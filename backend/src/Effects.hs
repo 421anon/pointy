@@ -247,16 +247,19 @@ runHolds paths = do
         Right () -> liftIO (Released.forgetHolds paths)
         Left message -> liftIO $ putStrLn $ "Could not hold " ++ unwords paths ++ ": " ++ T.unpack message
 
-holdExistingGcRoots :: (StoreRelease :> es, IOE :> es) => Eff es ()
+holdExistingGcRoots :: (StoreRelease :> es, IOE :> es) => Eff es Bool
 holdExistingGcRoots = do
     configured <- storeReleaseConfigured
-    when configured $ do
-        targets <- liftIO currentGcRootTargets
-        unless (null targets) $ do
+    if not configured
+        then pure True
+        else do
+            targets <- liftIO currentGcRootTargets
             result <- send (StoreReleaseHoldStream (map T.pack targets))
             case result of
-                Right () -> pure ()
-                Left message -> liftIO $ putStrLn $ "Could not hold existing GC roots: " ++ T.unpack message
+                Right () -> pure True
+                Left message -> do
+                    liftIO $ putStrLn $ "Could not hold existing GC roots: " ++ T.unpack message
+                    pure False
 
 currentGcRootTargets :: IO [FilePath]
 currentGcRootTargets = do

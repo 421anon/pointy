@@ -11,6 +11,7 @@ import Control.Monad (forever)
 import Control.Monad.Except (runExceptT)
 import Effects (holdExistingGcRoots, retryPendingReleases, retryPendingSettles)
 import Handlers.RunStep (restoreJobsFromSlurm)
+import Handlers.Storage (withPathMutationLock)
 import Handlers.Statuses (restoreRunningStatuses)
 import Interpreters.Production (runProduction)
 import SlurmWatch (startSlurmWatch)
@@ -61,10 +62,7 @@ main = do
             putStrLn "Restoring running statuses..."
             runProduction restoreRunningStatuses
             putStrLn "Running statuses restored."
-        _ <- forkIO $ do
-            putStrLn "Holding existing GC roots in the shared store..."
-            runProduction holdExistingGcRoots
-            putStrLn "Existing GC roots held."
+        _ <- forkIO holdGcRootsUntilHeld
         _ <- forkIO $ forever $ do
             threadDelay settleRetryMicros
             runProduction retryPendingReleases
@@ -73,3 +71,13 @@ main = do
 
 settleRetryMicros :: Int
 settleRetryMicros = 60 * 1000000
+
+holdGcRootsUntilHeld :: IO ()
+holdGcRootsUntilHeld = do
+    putStrLn "Holding existing GC roots in the shared store..."
+    held <- withPathMutationLock (runProduction holdExistingGcRoots)
+    if held
+        then putStrLn "Existing GC roots held."
+        else do
+            threadDelay settleRetryMicros
+            holdGcRootsUntilHeld

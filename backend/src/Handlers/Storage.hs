@@ -22,6 +22,7 @@ module Handlers.Storage (
     runningStepStates,
     runStorageCenter,
     storageHandler,
+    withPathMutationLock,
     uploadedPathUsedByOtherStep,
 ) where
 
@@ -434,7 +435,10 @@ pathMutationSemaphore = unsafePerformIO (newQSem 1)
 
 withStorageMutationLock :: AppM a -> AppM a
 withStorageMutationLock action = ExceptT $ withEffToIO SeqUnlift $ \unlift ->
-    bracket_ (waitQSem pathMutationSemaphore) (signalQSem pathMutationSemaphore) (unlift (runExceptT action))
+    withPathMutationLock (unlift (runExceptT action))
+
+withPathMutationLock :: IO a -> IO a
+withPathMutationLock = bracket_ (waitQSem pathMutationSemaphore) (signalQSem pathMutationSemaphore)
 
 storeErrorLine :: Text -> Text
 storeErrorLine stderr =
