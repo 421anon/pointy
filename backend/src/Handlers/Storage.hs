@@ -904,8 +904,15 @@ stepOutputCapacity used capacity =
 
 revisionColdSummary :: Bool -> Map Text (Maybe ColdStatus) -> Map Text Text -> Map Text OffloadState -> Map Text PathInfo -> RevisionAccount -> ColdSummary
 revisionColdSummary coldConfigured statuses datasets offloads infos account =
-    combineCold (accountOwnBytes account) (map summarisePart (Map.toList grouped))
+    combineCold (max 0 (accountOwnBytes account - pointerBytes)) (map summarisePart (Map.toList grouped))
   where
+    pointerBytes =
+        sum
+            [ maybe 0 pathInfoSize (Map.lookup path infos)
+            | path <- accountRooted account
+            , Just dataset <- [Map.lookup path datasets]
+            , dataset /= path
+            ]
     grouped =
         Map.fromListWith mergePart
             [ (datasetOf path, (size, statusOf path, maybe [] pure (Map.lookup path offloads)))

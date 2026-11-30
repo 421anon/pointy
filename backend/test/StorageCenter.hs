@@ -418,27 +418,27 @@ checkUploadCold = do
         aliasOnly = account{accountRooted = [alias]}
     assertEqual
         "an upload's alias and store-ref dataset are counted once"
-        (ColdSummary "cold" 20 500 0 0 Nothing)
+        (ColdSummary "cold" 0 500 0 0 Nothing)
         (Storage.revisionColdSummary True colds sameDataset Map.empty infos account)
     assertEqual
         "an empty alias status does not hide the dataset status"
-        (ColdSummary "cold" 20 500 0 0 Nothing)
+        (ColdSummary "cold" 0 500 0 0 Nothing)
         (Storage.revisionColdSummary True emptyAliasColds sameDataset Map.empty infos reversedAccount)
     assertEqual
         "returned bytes of a shared dataset are counted once"
-        (ColdSummary "onloading" 420 100 400 500 Nothing)
+        (ColdSummary "onloading" 400 100 400 500 Nothing)
         (Storage.revisionColdSummary True onloadingColds sameDataset Map.empty infos account)
     assertEqual
         "one dataset's offload progress is not summed twice"
-        (ColdSummary "offloading" 520 0 250 500 Nothing)
+        (ColdSummary "offloading" 500 0 250 500 Nothing)
         (Storage.revisionColdSummary True idleColds sameDataset offloads infos account)
     assertEqual
         "distinct datasets under one upload still count separately"
         (ColdSummary "cold" 0 504 0 0 Nothing)
         (Storage.revisionColdSummary True separateColds separateDataset Map.empty infos account)
     assertEqual
-        "a dataset reached only through its alias charges just the alias warm"
-        (ColdSummary "cold" 20 500 0 0 Nothing)
+        "a dataset reached only through its alias charges nothing for the alias"
+        (ColdSummary "cold" 0 500 0 0 Nothing)
         (Storage.revisionColdSummary True colds sameDataset Map.empty infos aliasOnly)
 
 checkColdCopyDeletion :: IO ()
