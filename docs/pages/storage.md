@@ -20,6 +20,8 @@ Anything inside the canonical `scratchDirectory` can be wrapped, except the root
 
 Without the release command, ingested store paths get no GC root of their own; only a later successful run of the step roots its output. Until such a run happens, a garbage collection can remove the uploaded data. With the release command, the upload is rooted at ingest and deleted with the step revision while no other step at HEAD references it.
 
+When the release command is set, every path the backend roots is also claimed in the shared store: it runs `<command> hold <path>...` after registering the GC root for an output, a certificate, an extras output, or an upload. On startup, before new runs are served, it holds every live GC root target under `~/.local/state/pointy/gc-roots/` — skipping the `derivations/` subdirectory and dangling links, and sending at most 500 paths per command — so paths rooted before this hold existed are claimed too. A failed hold never fails the operation that rooted the path: the backend logs `Could not hold ...`, keeps the path in a durable pending hold journal under `~/.local/state/pointy/holds/`, and retries it after startup and every minute.
+
 ## Storage capacity
 
 The Storage panel has a warm and a cold tier. The warm tier holds step outputs on this server; its capacity is the filesystem at `services.pointy-backend.storageDiskPath` by default, or an account quota from `services.pointy-backend.storageCapacityCommand` (`POINTY_STORAGE_CAPACITY_COMMAND`). Pointy runs the command without arguments as its own user and reads one JSON object:

@@ -55,6 +55,7 @@ module Effects (
     coldStorageOffload,
     coldStorageDelete,
     storeReleaseConfigured,
+    holdExistingGcRoots,
     releaseDeletedStorePaths,
     releaseStorePaths,
     retryPendingReleases,
@@ -67,19 +68,20 @@ module Effects (
 
 import ColdProvider (OffloadProgress)
 import Control.Exception (IOException, displayException, try)
-import Control.Monad (forM_, unless, when)
+import Control.Monad (forM, forM_, unless, when)
 import Control.Monad.Except (ExceptT, mapExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Lazy as LBS
 import Data.Map.Strict (Map)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime)
 import qualified Data.Vector.Unboxed as VU
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getHomeDirectory, listDirectory, removeFile, removePathForcibly)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesPathExist, getHomeDirectory, getSymbolicLinkTarget, listDirectory, removeFile, removePathForcibly)
 import System.Exit (ExitCode)
-import System.FilePath (takeFileName, (</>))
+import System.FilePath (isRelative, takeFileName, (</>))
 import System.IO (hClose, openTempFile)
 import Effectful (Dispatch (Dynamic), DispatchOf, Eff, Effect, IOE, type (:>))
 import Effectful.Dispatch.Dynamic (send)
@@ -145,6 +147,7 @@ type instance DispatchOf ColdStorage = Dynamic
 data StoreRelease :: Effect where
     StoreReleaseConfigured :: StoreRelease m Bool
     StoreReleasePaths :: [Text] -> StoreRelease m (Either Text ())
+    StoreReleaseHold :: [Text] -> StoreRelease m (Either Text ())
     StoreReleaseSettleJobs :: [String] -> StoreRelease m (Either Text ())
     StoreReleaseSettleUpload :: Text -> StoreRelease m (Either Text ())
 
@@ -215,11 +218,64 @@ pathPresentValidity path = do
 registerGcRoot :: (Nix :> es) => FilePath -> FilePath -> Eff es (Either String ())
 registerGcRoot gcRootPath outPath = send (RegisterGcRoot gcRootPath outPath)
 
-rootStorePath :: (Nix :> es, IOE :> es) => FilePath -> Eff es (Either String ())
+rootStorePath :: (Nix :> es, StoreRelease :> es, IOE :> es) => FilePath -> Eff es (Either String ())
 rootStorePath path = do
     liftIO (Released.clearReleased [path])
     gcRootPath <- liftIO $ gcRootPathFor path
-    registerGcRoot gcRootPath path
+    result <- registerGcRoot gcRootPath path
+    case result of
+        Right () -> holdStorePaths [T.pack path]
+        Left _ -> pure ()
+    pure result
+
+holdStorePaths :: (StoreRelease :> es, IOE :> es) => [Text] -> Eff es ()
+holdStorePaths paths = do
+    configured <- storeReleaseConfigured
+    when (configured && not (null paths)) $ do
+        let names = map T.unpack paths
+        liftIO (Released.rememberHolds names)
+        runHolds names
+
+runHolds :: (StoreRelease :> es, IOE :> es) => [FilePath] -> Eff es ()
+runHolds paths = do
+    result <- send (StoreReleaseHold (map T.pack paths))
+    case result of
+        Right () -> liftIO (Released.forgetHolds paths)
+        Left message -> liftIO $ putStrLn $ "Could not hold " ++ unwords paths ++ ": " ++ T.unpack message
+
+holdExistingGcRoots :: (StoreRelease :> es, IOE :> es) => Eff es ()
+holdExistingGcRoots = do
+    configured <- storeReleaseConfigured
+    when configured $ do
+        targets <- liftIO currentGcRootTargets
+        forM_ (chunksOf 500 targets) $ \batch -> holdStorePaths (map T.pack batch)
+
+currentGcRootTargets :: IO [FilePath]
+currentGcRootTargets = do
+    directory <- gcRootDir
+    exists <- doesDirectoryExist directory
+    if not exists
+        then pure []
+        else do
+            entries <- listDirectory directory
+            targets <- concat <$> forM entries (targetOf directory)
+            pure (Set.toList (Set.fromList targets))
+  where
+    targetOf directory entry
+        | entry == "derivations" = pure []
+        | otherwise = do
+            linked <- try @IOException (getSymbolicLinkTarget (directory </> entry))
+            case linked of
+                Left _ -> pure []
+                Right target -> do
+                    let resolved = if isRelative target then directory </> target else target
+                    present <- doesPathExist resolved
+                    pure [resolved | present]
+
+chunksOf :: Int -> [a] -> [[a]]
+chunksOf size xs
+    | null xs = []
+    | otherwise = let (batch, rest) = splitAt size xs in batch : chunksOf size rest
 
 unrootStorePath :: (IOE :> es) => FilePath -> Eff es ()
 unrootStorePath path = do
@@ -361,6 +417,8 @@ retryPendingSettles = do
         unless (null jobs) (runSettleJobs jobs)
         uploads <- liftIO Released.pendingSettleUploads
         forM_ uploads $ \path -> runSettleUpload (T.pack path)
+        holds <- liftIO Released.pendingHolds
+        unless (null holds) (runHolds holds)
 
 releaseDeletedStorePaths :: (StoreRelease :> es, IOE :> es) => [Text] -> Eff es ()
 releaseDeletedStorePaths paths = do

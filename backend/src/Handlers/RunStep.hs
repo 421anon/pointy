@@ -44,7 +44,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Lazy as TL
 import qualified Data.Text.Lazy.Encoding as TLE
 import EffectRunner (runAppEffects)
-import Effects (App, AppM, Eval, Nix, coldStorageConfigured, listDerivationRootJobs, pathPresent, pathValid, rootDerivationForJob, rootStorePath, settleJobs, unrootDerivationRoot, unrootDerivationRootsForJob)
+import Effects (App, AppM, Eval, Nix, StoreRelease, coldStorageConfigured, listDerivationRootJobs, pathPresent, pathValid, rootDerivationForJob, rootStorePath, settleJobs, unrootDerivationRoot, unrootDerivationRootsForJob)
 import JobOutcome (jobOutcome, latestJobIdFor, outcomeMessage)
 import Effectful (Eff, IOE, (:>))
 import Effectful.Exception (finally, onException)
@@ -415,7 +415,7 @@ registerCertificationRoots ctx sid certificate = do
         Right outPath -> rootStorePathReporting (T.unpack outPath)
         Left _ -> return ()
 
-rootStorePathReporting :: (Nix :> es, IOE :> es) => FilePath -> Eff es ()
+rootStorePathReporting :: (Nix :> es, StoreRelease :> es, IOE :> es) => FilePath -> Eff es ()
 rootStorePathReporting path = do
     result <- rootStorePath path
     case result of

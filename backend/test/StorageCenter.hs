@@ -25,12 +25,13 @@ import Data.Time.Clock (UTCTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Effectful (Eff, IOE, liftIO, runEff, (:>))
 import Effectful.Dispatch.Dynamic (interpret)
-import Effects (ColdStorage (..), Nix (..), pathPresent, rootStorePath)
+import Effects (ColdStorage (..), Nix (..), StoreRelease (..), holdExistingGcRoots, pathPresent, retryPendingSettles, rootStorePath)
 import Fixture.Document (FixtureDocument (..))
 import Interpreters.Fixture (newFixtureState, runFixture)
 import Handlers.Storage (HeadStep (..), RunningJob (..), deleteColdCopy, deleteSharedLocalPaths, deleteStorePaths, deletionPaths, headUploadPaths, pathOwners, runningRefusal, runningStepStates, uploadedPathUsedByOtherStep)
-import Interpreters.Production (settleJobArgs, settleUploadArgs, storeReleaseArgs)
-import Released (forgetPendingReleases, forgetSettleJobs, forgetSettleUpload, isReleased, markReleased, pendingReleases, pendingSettleJobs, pendingSettleUploads, releasedPaths, rememberPendingReleases, rememberSettleJobs, rememberSettleUpload)
+import Interpreters.Production (holdArgs, settleJobArgs, settleUploadArgs, storeReleaseArgs)
+import Released (forgetHolds, forgetPendingReleases, forgetSettleJobs, forgetSettleUpload, isReleased, markReleased, pendingHolds, pendingReleases, pendingSettleJobs, pendingSettleUploads, releasedPaths, rememberHolds, rememberPendingReleases, rememberSettleJobs, rememberSettleUpload)
+import System.Directory (createDirectoryIfMissing, createFileLink, removePathForcibly)
 import System.Environment (setEnv)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Exit (ExitCode (..))
@@ -63,6 +64,9 @@ main = withSystemTempDirectory "storage-center-test" $ \home -> do
     checkUploadRoots
     checkStoreReleaseArgs
     checkSettleArgs
+    checkHoldRetry
+    checkHoldExistingGcRoots home
+    checkRootStorePathHold
     checkReleasedSet
 
 checkHistoryParsing :: IO ()
@@ -308,11 +312,15 @@ checkUploadRoots = do
     assertEqual "the deleting step's own reference does not keep the upload" False (uploadedPathUsedByOtherStep 1 "/nix/store/data" single)
 
 checkStoreReleaseArgs :: IO ()
-checkStoreReleaseArgs =
+checkStoreReleaseArgs = do
     assertEqual
         "the release command gets one release argument and then every path"
         ["release", "/nix/store/a", "/nix/store/b"]
         (storeReleaseArgs ["/nix/store/a", "/nix/store/b"])
+    assertEqual
+        "the hold command gets one hold argument and then every path"
+        ["hold", "/nix/store/a", "/nix/store/b"]
+        (holdArgs ["/nix/store/a", "/nix/store/b"])
 
 checkSettleArgs :: IO ()
 checkSettleArgs = do
@@ -336,6 +344,69 @@ checkSettleArgs = do
     assertEqual "failed releases persist in the pending release journal" ["/nix/store/data"] =<< pendingReleases
     forgetPendingReleases ["/nix/store/data"]
     assertEqual "successful releases leave the pending release journal" [] =<< pendingReleases
+
+checkHoldRetry :: IO ()
+checkHoldRetry = do
+    let held = "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-held"
+        kept = "/nix/store/ffffffffffffffffffffffffffffffff-kept"
+    rememberHolds [held]
+    holds <- newIORef ([] :: [FilePath])
+    runEff $ runStoreReleaseTest holds True (Right ()) retryPendingSettles
+    assertEqual "the retry loop holds paths left in the pending hold journal" [held] =<< readIORef holds
+    assertEqual "successful holds leave the pending hold journal" [] =<< pendingHolds
+    rememberHolds [kept]
+    failing <- newIORef ([] :: [FilePath])
+    runEff $ runStoreReleaseTest failing True (Left "shared store down") retryPendingSettles
+    assertEqual "a failed retry still sends the pending hold" [kept] =<< readIORef failing
+    assertEqual "failed holds stay in the pending hold journal" [kept] =<< pendingHolds
+    forgetHolds [kept]
+    assertEqual "forgetting a failed hold drops it" [] =<< pendingHolds
+
+checkHoldExistingGcRoots :: FilePath -> IO ()
+checkHoldExistingGcRoots home = do
+    let directory = home ++ "/.local/state/pointy/gc-roots"
+        target = home ++ "/rooted-output"
+    createDirectoryIfMissing True directory
+    writeFile target ""
+    createFileLink target (directory ++ "/root-one")
+    createFileLink target (directory ++ "/root-two")
+    createFileLink (home ++ "/deleted-output") (directory ++ "/dangling")
+    createDirectoryIfMissing True (directory ++ "/derivations")
+    createFileLink target (directory ++ "/derivations/job-root")
+    holds <- newIORef ([] :: [FilePath])
+    runEff $ runStoreReleaseTest holds True (Right ()) holdExistingGcRoots
+    assertEqual "startup holds each live GC root target once, skipping derivations and dangling links" [target] =<< readIORef holds
+    removePathForcibly directory
+
+checkRootStorePathHold :: IO ()
+checkRootStorePathHold = do
+    let path = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-rooted"
+    roots <- newIORef ([] :: [FilePath])
+    holds <- newIORef ([] :: [FilePath])
+    rooted <- runEff $ runStoreReleaseTest holds True (Right ()) (runNixRootTest roots (rootStorePath path))
+    assertEqual "rooting a store path registers its GC root" (Right ()) rooted
+    assertEqual "the registered GC root targets the store path" [path] =<< readIORef roots
+    assertEqual "a rooted store path is held in the shared store" [path] =<< readIORef holds
+    disabled <- newIORef ([] :: [FilePath])
+    _ <- runEff $ runStoreReleaseTest disabled False (Right ()) (runNixRootTest roots (rootStorePath (path ++ "-disabled")))
+    assertEqual "without the release command rooting sends no hold" [] =<< readIORef disabled
+
+runStoreReleaseTest :: (IOE :> es) => IORef [FilePath] -> Bool -> Either Text () -> Eff (StoreRelease : es) a -> Eff es a
+runStoreReleaseTest holds configured holdResult = interpret $ \_ operation -> case operation of
+    StoreReleaseConfigured -> pure configured
+    StoreReleasePaths _ -> pure (Right ())
+    StoreReleaseHold paths -> do
+        liftIO (modifyIORef' holds (++ map T.unpack paths))
+        pure holdResult
+    StoreReleaseSettleJobs _ -> pure (Right ())
+    StoreReleaseSettleUpload _ -> pure (Right ())
+
+runNixRootTest :: (IOE :> es) => IORef [FilePath] -> Eff (Nix : es) a -> Eff es a
+runNixRootTest roots = interpret $ \_ operation -> case operation of
+    RegisterGcRoot _ outPath -> do
+        liftIO (modifyIORef' roots (++ [outPath]))
+        pure (Right ())
+    _ -> error "unexpected nix operation"
 
 checkReleasedSet :: IO ()
 checkReleasedSet = do

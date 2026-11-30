@@ -2,15 +2,18 @@
 
 module Released (
     clearReleased,
+    forgetHolds,
     forgetPendingReleases,
     forgetSettleJobs,
     forgetSettleUpload,
     isReleased,
     markReleased,
+    pendingHolds,
     pendingReleases,
     pendingSettleJobs,
     pendingSettleUploads,
     releasedPaths,
+    rememberHolds,
     rememberPendingReleases,
     rememberSettleJobs,
     rememberSettleUpload,
@@ -36,6 +39,9 @@ settleDir = (</> "settles") <$> stateDir
 
 releaseJournalDir :: IO FilePath
 releaseJournalDir = (</> "releases") <$> stateDir
+
+holdJournalDir :: IO FilePath
+holdJournalDir = (</> "holds") <$> stateDir
 
 storePathOfName :: String -> FilePath
 storePathOfName name = "/nix/store/" ++ name
@@ -76,6 +82,18 @@ forgetPendingReleases paths = forgetEntries releaseJournalDir takeFileName paths
 pendingReleases :: IO [FilePath]
 pendingReleases = do
     directory <- releaseJournalDir
+    exists <- doesDirectoryExist directory
+    if not exists then pure [] else map storePathOfName . sort <$> listDirectory directory
+
+rememberHolds :: [FilePath] -> IO ()
+rememberHolds paths = rememberEntries holdJournalDir takeFileName paths
+
+forgetHolds :: [FilePath] -> IO ()
+forgetHolds paths = forgetEntries holdJournalDir takeFileName paths
+
+pendingHolds :: IO [FilePath]
+pendingHolds = do
+    directory <- holdJournalDir
     exists <- doesDirectoryExist directory
     if not exists then pure [] else map storePathOfName . sort <$> listDirectory directory
 

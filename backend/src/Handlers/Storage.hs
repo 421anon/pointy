@@ -54,7 +54,7 @@ import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
 import EffectRunner (runAppEffects)
 import Effectful (Eff, IOE, UnliftStrategy (SeqUnlift), liftIO, withEffToIO, (:>))
 import EvalOutput (evalOutputText)
-import Effects (AppEffects, AppM, ColdStorage, Eval, Nix, SlurmQuery (..), coldStorageConfigured, coldStorageDelete, coldStorageOffload, pathPresent, pathPresentValidity, pathValid, pathValidity, querySlurm, releaseDeletedStorePaths, rootStorePath, runNixCli, runNixStoreCli, storeReleaseConfigured, unrootStorePath)
+import Effects (AppEffects, AppM, ColdStorage, Eval, Nix, SlurmQuery (..), StoreRelease, coldStorageConfigured, coldStorageDelete, coldStorageOffload, pathPresent, pathPresentValidity, pathValid, pathValidity, querySlurm, releaseDeletedStorePaths, rootStorePath, runNixCli, runNixStoreCli, storeReleaseConfigured, unrootStorePath)
 import Handlers.Cold (clearRefusalsAndBroadcast, coldStatusFor, isOffloadingFile, mapColdProvider, onloadable, startOnload)
 import Handlers.RunStep (ExtrasTarget (..), getExtrasTarget, stepInputsNixDefs)
 import Handlers.StepOutput (resolveStepOutPath)
@@ -756,7 +756,7 @@ evalHeadSteps repoPath headHash = do
     output <- runNixEvalJsonApplyInRepo ctx headStepsExpression "#pointy.steps"
     either (throwError . ("Cannot decode step information: " ++)) (pure . Map.mapMaybe id) (eitherDecodeStrict' output :: Either String (Map Int (Maybe HeadStep)))
 
-backfillUploadRoots :: (Nix :> es, IOE :> es) => Map Int HeadStep -> Eff es ()
+backfillUploadRoots :: (Nix :> es, StoreRelease :> es, IOE :> es) => Map Int HeadStep -> Eff es ()
 backfillUploadRoots steps = do
     valid <- filterM (pathPresent . T.unpack) (headUploadPaths steps)
     mapM_ (rootUpload . T.unpack) valid

@@ -9,7 +9,7 @@ import Config (loadConfig, resolveConfigPath, warnMissingProviderKeys)
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Monad (forever)
 import Control.Monad.Except (runExceptT)
-import Effects (retryPendingReleases, retryPendingSettles)
+import Effects (holdExistingGcRoots, retryPendingReleases, retryPendingSettles)
 import Handlers.RunStep (restoreJobsFromSlurm)
 import Handlers.Statuses (restoreRunningStatuses)
 import Interpreters.Production (runProduction)
@@ -61,6 +61,10 @@ main = do
             putStrLn "Restoring running statuses..."
             runProduction restoreRunningStatuses
             putStrLn "Running statuses restored."
+        _ <- forkIO $ do
+            putStrLn "Holding existing GC roots in the shared store..."
+            runProduction holdExistingGcRoots
+            putStrLn "Existing GC roots held."
         _ <- forkIO $ forever $ do
             threadDelay settleRetryMicros
             runProduction retryPendingReleases

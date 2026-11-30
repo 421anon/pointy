@@ -7,7 +7,7 @@
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeOperators #-}
 
-module Interpreters.Production (runProduction, settleJobArgs, settleUploadArgs, storeReleaseArgs, submitArgs) where
+module Interpreters.Production (runProduction, holdArgs, settleJobArgs, settleUploadArgs, storeReleaseArgs, submitArgs) where
 
 import BuildRunner (shellCommand)
 import ColdProvider (OffloadProgress, parseOffloadProgress)
@@ -264,6 +264,11 @@ runStoreReleaseProduction = interpret $ \_ -> \case
         case command of
             Nothing -> pure (Left "store release is not configured")
             Just program -> runStoreRelease program (storeReleaseArgs paths)
+    StoreReleaseHold paths -> liftIO $ do
+        command <- storeReleaseCommand
+        case command of
+            Nothing -> pure (Left "store release is not configured")
+            Just program -> runStoreRelease program (holdArgs paths)
     StoreReleaseSettleJobs ids -> liftIO $ do
         command <- storeReleaseCommand
         case command of
@@ -284,6 +289,9 @@ storeReleaseCommand = do
 
 storeReleaseArgs :: [Text] -> [String]
 storeReleaseArgs paths = "release" : map T.unpack paths
+
+holdArgs :: [Text] -> [String]
+holdArgs paths = "hold" : map T.unpack paths
 
 settleJobArgs :: [String] -> [String]
 settleJobArgs ids = "settle" : "job" : ids
