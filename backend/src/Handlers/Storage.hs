@@ -836,25 +836,46 @@ loadStore cached roots outputs = case cached of
                     }
 
 pathInfos :: (Nix :> es) => [Text] -> Eff es (Either Text (Map Text PathInfo))
-pathInfos paths = go paths
+pathInfos paths = go Nothing paths
   where
-    go [] = pure (Right Map.empty)
-    go remaining = do
+    go _ [] = pure (Right Map.empty)
+    go valid remaining = do
         let (chunk, rest) = splitAt pathInfoChunkSize remaining
-        (code, output, err) <- runNixCli (["--offline", "path-info", "--json", "--json-format", "1", "-r"] ++ map T.unpack chunk)
+        (code, output, _) <- query chunk
         case code of
             ExitSuccess -> do
-                restOutcome <- go rest
+                restOutcome <- go valid rest
                 pure $ Map.union <$> decodePathInfos output <*> restOutcome
             ExitFailure _ -> do
-                singles <- mapM single chunk
-                restOutcome <- go rest
-                pure $ Map.union (Map.unions singles) <$> restOutcome
-    single path = do
-        (code, output, _) <- runNixCli ["--offline", "path-info", "--json", "--json-format", "1", "-r", T.unpack path]
-        pure $ case code of
-            ExitSuccess -> either (const Map.empty) id (decodePathInfos output)
-            ExitFailure _ -> Map.empty
+                validSet <- case valid of
+                    Just set -> pure set
+                    Nothing -> allValidPaths
+                let (keep, _) = partitionMembers validSet chunk
+                    rest' = filter (`Set.member` validSet) rest
+                kept <- case keep of
+                    [] -> pure (Right Map.empty)
+                    _ -> do
+                        (keepCode, keepOutput, keepError) <- query keep
+                        pure $ case keepCode of
+                            ExitSuccess -> decodePathInfos keepOutput
+                            ExitFailure _ -> Left ("Cannot read store sizes: " <> T.strip (TE.decodeUtf8Lenient keepError))
+                restOutcome <- go (Just validSet) rest'
+                pure $ Map.union <$> kept <*> restOutcome
+    query chunk = runNixCli (["--offline", "path-info", "--json", "--json-format", "1", "-r"] ++ map T.unpack chunk)
+
+partitionMembers :: Set Text -> [Text] -> ([Text], [Text])
+partitionMembers valid = foldr step ([], [])
+  where
+    step path (keep, dropInvalid)
+        | Set.member path valid = (path : keep, dropInvalid)
+        | otherwise = (keep, path : dropInvalid)
+
+allValidPaths :: (Nix :> es) => Eff es (Set Text)
+allValidPaths = do
+    (code, output, _) <- runNixCli ["--offline", "path-info", "--all"]
+    pure $ case code of
+        ExitSuccess -> Set.fromList (T.lines (TE.decodeUtf8Lenient output))
+        ExitFailure _ -> Set.empty
 
 decodePathInfos :: ByteString -> Either Text (Map Text PathInfo)
 decodePathInfos output =
