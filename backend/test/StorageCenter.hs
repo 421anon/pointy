@@ -415,6 +415,7 @@ checkUploadCold = do
                 [ (alias, Just (status [ColdFile "alias.bin" 4 Offloaded]))
                 , (payload, Just (status [ColdFile "payload.bin" 500 Offloaded]))
                 ]
+        aliasOnly = account{accountRooted = [alias]}
     assertEqual
         "an upload's alias and store-ref dataset are counted once"
         (ColdSummary "cold" 20 500 0 0 Nothing)
@@ -433,8 +434,12 @@ checkUploadCold = do
         (Storage.revisionColdSummary True idleColds sameDataset offloads infos account)
     assertEqual
         "distinct datasets under one upload still count separately"
-        (ColdSummary "cold" 16 504 0 0 Nothing)
+        (ColdSummary "cold" 0 504 0 0 Nothing)
         (Storage.revisionColdSummary True separateColds separateDataset Map.empty infos account)
+    assertEqual
+        "a dataset reached only through its alias charges just the alias warm"
+        (ColdSummary "cold" 20 500 0 0 Nothing)
+        (Storage.revisionColdSummary True colds sameDataset Map.empty infos aliasOnly)
 
 checkColdCopyDeletion :: IO ()
 checkColdCopyDeletion = do

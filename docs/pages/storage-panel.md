@@ -15,7 +15,7 @@ The panel header shows compact capacity meters next to the **Storage** title. Ho
 - **Warm storage** counts everything this notebook stores: step outputs, uploaded and downloaded files, certificates, and the tools those paths need. On a filesystem, the bar compares those bytes against them plus the filesystem's free space; on an account quota, it compares the quota's reported used bytes, or else the kept bytes, against the quota total, so freezing or deleting outputs frees quota immediately.
 - **Cold storage**, marked with a snowflake, appears only when your administrator configured a cold storage provider. When the provider reports available space across its storage boxes, the meter shows a capacity bar; otherwise it shows your cold bytes without a bar. Its tooltip explains freezing and rewarming.
 
-Space is measured from the NAR sizes Nix records for each path the notebook keeps. A row's size is what its output keeps beyond its inputs, so an upload row includes its uploaded files rather than the small link to them; paths shared with unrelated steps count on each row. **Checked** shows when Pointy last finished checking storage state.
+Space is measured from the NAR sizes Nix records for each path the notebook keeps. A row's size is what its output keeps beyond its inputs, so an upload row includes its uploaded files rather than the small link to them; paths shared with unrelated steps count on each row. A dataset that the provider reports entirely offloaded counts no warm bytes, whichever path of its revision resolves to it. **Checked** shows when Pointy last finished checking storage state.
 
 ## Steps and revisions
 

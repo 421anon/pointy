@@ -904,7 +904,7 @@ stepOutputCapacity used capacity =
 
 revisionColdSummary :: Bool -> Map Text (Maybe ColdStatus) -> Map Text Text -> Map Text OffloadState -> Map Text PathInfo -> RevisionAccount -> ColdSummary
 revisionColdSummary coldConfigured statuses datasets offloads infos account =
-    combineCold (accountOwnBytes account) (map summarisePart (Map.elems grouped))
+    combineCold (accountOwnBytes account) (map summarisePart (Map.toList grouped))
   where
     grouped =
         Map.fromListWith mergePart
@@ -925,10 +925,11 @@ revisionColdSummary coldConfigured statuses datasets offloads infos account =
     mergeStatus new old = case new of
         Just _ -> new
         Nothing -> old
-    summarisePart (size, status, states) =
-        let summary = summarise size status
-            accounted = summary{coldSummaryLocal = max 0 (size - coldSummaryCold summary)}
-         in (size, applyOffload accounted (groupOffload states))
+    summarisePart (dataset, (size, status, states)) =
+        let measured = case dataset of
+                Right path -> maybe size pathInfoSize (Map.lookup path infos)
+                Left _ -> size
+         in (measured, applyOffload (summarise measured status) (groupOffload states))
     summarise size status
         | coldConfigured = summarizeCold size status
         | otherwise = ColdSummary "local" size 0 0 0 Nothing
@@ -1005,7 +1006,7 @@ headStepsExpression =
     unlines
         [ "steps:"
         , "builtins.mapAttrs (id: s:"
-        , "  let name = builtins.tryEval (s.name or \"\");"
+        , "  let name = builtins.tryEval (s.def.name or (s.name or \"\"));"
         , "      output = builtins.tryEval s.outPath;"
         , "      certificate = builtins.tryEval ((s.certificate or s).outPath);"
         , "  in if output.success && certificate.success then {"
@@ -1295,7 +1296,7 @@ stepEvaluationMapper =
     "(id:"
         ++ " let s = steps.${id};"
         ++ " path = builtins.tryEval (toString s.outPath);"
-        ++ " name = builtins.tryEval (s.name or \"\");"
+        ++ " name = builtins.tryEval (s.def.name or (s.name or \"\"));"
         ++ " in { id = builtins.fromJSON id;"
         ++ " name = if name.success && builtins.isString name.value then name.value else \"\";"
         ++ " path = if path.success then path.value else null; })"
