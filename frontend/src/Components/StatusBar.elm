@@ -1264,22 +1264,44 @@ viewStorageWarmTier snapshot =
         local =
             max 0 snapshot.local
 
-        summary =
-            Model.formatStorageSize local
-                ++ " of step outputs on this server"
-                ++ (case snapshot.capacity of
-                        Just capacity ->
-                            " · " ++ capacityRemainderString capacity
+        quotaUsed =
+            snapshot.capacity
+                |> Maybe.andThen
+                    (\capacity ->
+                        if capacity.kind == Model.CapacityQuota then
+                            capacity.usedBytes
 
-                        Nothing ->
-                            ""
-                   )
+                        else
+                            Nothing
+                    )
+
+        shown =
+            Maybe.withDefault local quotaUsed
+
+        summary =
+            case snapshot.capacity of
+                Just capacity ->
+                    if capacity.kind == Model.CapacityQuota then
+                        Model.formatStorageSize shown
+                            ++ " of "
+                            ++ Model.formatStorageSize capacity.totalBytes
+                            ++ " account quota · "
+                            ++ Model.formatStorageSize capacity.availableBytes
+                            ++ " left"
+
+                    else
+                        Model.formatStorageSize local
+                            ++ " of step outputs on this server · "
+                            ++ capacityRemainderString capacity
+
+                Nothing ->
+                    Model.formatStorageSize local ++ " of step outputs on this server"
     in
     Html.div [ class "storage-panel__tier", title summary ]
-        (Html.strong [] [ Html.text (Model.formatStorageSize local) ]
+        (Html.strong [] [ Html.text (Model.formatStorageSize shown) ]
             :: (case snapshot.capacity of
                     Just capacity ->
-                        [ viewStorageCapacityBar False capacity local
+                        [ viewStorageCapacityBar False capacity shown
                         , Html.span [ class "storage-panel__remainder" ] [ Html.text (capacityRemainderShort capacity) ]
                         ]
 
@@ -1333,7 +1355,15 @@ viewStorageCapacityBar cold capacity used =
                 , attribute "role" "img"
                 , attribute "aria-label"
                     (Model.formatStorageSize used
-                        ++ (if cold then " cold" else " step outputs")
+                        ++ (if cold then
+                                " cold"
+
+                            else if capacity.kind == Model.CapacityQuota then
+                                " account quota"
+
+                            else
+                                " step outputs"
+                           )
                         ++ "; "
                         ++ (if capacity.kind == Model.CapacityQuota then capacityRemainderString capacity else Model.formatStorageSize capacity.availableBytes ++ " free")
                     )
