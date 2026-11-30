@@ -292,16 +292,10 @@ derivationRootTargets jobName = do
         then pure []
         else do
             entries <- listDirectory directory
-            targets <- concat <$> forM entries (\entry -> targetOf directory entry)
+            targets <- forM entries $ \entry -> do
+                target <- getSymbolicLinkTarget (directory </> entry)
+                pure $ if isRelative target then directory </> target else target
             pure (Set.toList (Set.fromList targets))
-  where
-    targetOf directory entry = do
-        linked <- try @IOException (getSymbolicLinkTarget (directory </> entry))
-        case linked of
-            Left _ -> pure []
-            Right target -> do
-                let resolved = if isRelative target then directory </> target else target
-                pure [resolved]
 
 unrootStorePath :: (IOE :> es) => FilePath -> Eff es ()
 unrootStorePath path = do

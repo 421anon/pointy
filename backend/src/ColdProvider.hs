@@ -6,10 +6,12 @@ module ColdProvider (
     ColdFileState (..),
     OffloadProgress (..),
     parseColdStatus,
+    ColdStatusReport (..),
     parseOffloadProgress,
 ) where
 
-import Data.Aeson (FromJSON (..), ToJSON (..), decodeStrict, object, withObject, (.:), (.:?), (.=))
+import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), decodeStrict, object, withObject, (.:), (.:?), (.=))
+import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.ByteString as BS
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -76,7 +78,17 @@ instance ToJSON ColdFile where
 instance FromJSON OffloadProgress where
     parseJSON = withObject "offload progress" $ \o -> OffloadProgress <$> o .: "done" <*> o .: "total"
 
-parseColdStatus :: BS.ByteString -> Maybe ColdStatus
+data ColdStatusReport = ColdStatusReport ColdStatus (Maybe Text)
+    deriving (Eq, Show)
+
+instance FromJSON ColdStatusReport where
+    parseJSON value = withObject "cold storage status" (\o -> do
+        status <- parseJSON value
+        pure $ ColdStatusReport status $ case KeyMap.lookup "dataset" o of
+            Just (String name) -> Just name
+            _ -> Nothing) value
+
+parseColdStatus :: BS.ByteString -> Maybe ColdStatusReport
 parseColdStatus = decodeStrict
 
 parseOffloadProgress :: BS.ByteString -> Maybe OffloadProgress

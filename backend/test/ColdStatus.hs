@@ -5,8 +5,14 @@ module Main (main) where
 import ColdRefusal (applyColdRefusals, clearColdRefusals, clearColdRefusalsForPath, recordColdRefusal)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
-import ColdProvider (ColdFile (..), ColdFileState (..), ColdStatus (..), parseColdStatus)
+import ColdProvider (ColdFile (..), ColdFileState (..), ColdStatus (..), ColdStatusReport (..))
+import qualified ColdProvider
 import Handlers.StepInputs (coldInputReaders, runReads)
+
+import qualified Data.ByteString as BS
+
+parseColdStatus :: BS.ByteString -> Maybe ColdStatus
+parseColdStatus bytes = (\(ColdStatusReport status _) -> status) <$> ColdProvider.parseColdStatus bytes
 
 main :: IO ()
 main = do
@@ -30,6 +36,11 @@ main = do
     assertEqual "a failure without its error is not a status" Nothing (parseColdStatus "{\"files\":[{\"path\":\"c.bam\",\"state\":\"failed\"}]}")
     assertEqual "an unknown state is not a status" Nothing (parseColdStatus "{\"files\":[{\"path\":\"a.csv\",\"state\":\"frozen\"}]}")
     assertEqual "output that is not JSON" Nothing (parseColdStatus "not json")
+    assertEqual
+        "a provider names the dataset an output resolves to"
+        (Just (ColdStatusReport (ColdStatus [] Nothing Nothing) (Just "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-store-ref")))
+        (ColdProvider.parseColdStatus "{\"files\":[],\"dataset\":\"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-store-ref\"}")
+    assertEqual "a non-string dataset does not discard status" (Just (ColdStatusReport (ColdStatus [] Nothing Nothing) Nothing)) (ColdProvider.parseColdStatus "{\"files\":[],\"dataset\":4}")
     checkColdInputReaders
     checkColdRefusals
     checkColdRefusalRetention

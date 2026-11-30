@@ -7,7 +7,7 @@ module Main (main) where
 
 import BuildLog (buildStepStore, rawStatusesBatched, validPaths)
 import BuildStatus (StepPaths (..), checkStatus)
-import ColdProvider (ColdFile (..), ColdFileState (..), ColdStatus (..))
+import ColdProvider (ColdFile (..), ColdFileState (..), ColdStatus (..), OffloadProgress (..))
 import Control.Monad.Except (runExceptT)
 import Data.Aeson (eitherDecode, encode, object, toJSON, (.=))
 import Data.ByteString (ByteString)
@@ -16,8 +16,6 @@ import Data.Either (isLeft)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (listToMaybe)
-import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -28,16 +26,18 @@ import Effectful.Dispatch.Dynamic (interpret)
 import Effects (ColdStorage (..), Nix (..), StoreRelease (..), holdExistingGcRoots, pathPresent, retryPendingSettles, rootStorePath)
 import Fixture.Document (FixtureDocument (..))
 import Interpreters.Fixture (newFixtureState, runFixture)
-import Handlers.Storage (HeadStep (..), RunningJob (..), deleteColdCopy, deleteStorePaths, runningRefusal, runningStepStates)
+import Handlers.Storage (HeadStep (..), RunningJob (..), deleteColdCopy, deleteStorePaths, runningRefusal, runningStepStates, stepInputClosures)
+import qualified Handlers.Storage as Storage
 import Interpreters.Production (holdArgs, settleJobArgs, settleUploadArgs, storeReleaseArgs)
+import qualified Released
 import Released (forgetHolds, forgetPendingReleases, forgetSettleJobs, forgetSettleUpload, isReleased, markReleased, pendingHolds, pendingReleases, pendingSettleJobs, pendingSettleUploads, releasedPaths, rememberHolds, rememberPendingReleases, rememberSettleJobs, rememberSettleUpload)
 import System.Directory (createDirectoryIfMissing, createFileLink, doesPathExist, removePathForcibly)
 import System.Environment (setEnv)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Exit (ExitCode (..))
-import BuildRunner (JobComment (..), encodeJobComment, parseSlurmJobLine)
+import BuildRunner (JobComment (..), buildKeyForOutPath, encodeJobComment, parseSlurmJobLine, unBuildKey)
 import StepEvaluations (CachedStep (..), EvaluationRecord, StepEvaluations, decodeEvaluationLog, emptyStepEvaluations, encodeEvaluationRecords, recordEvaluation)
-import StorageBus (StorageBlocker (..), StorageCapacity (..), StorageRevision (..), parseStorageCapacity, revisionMovable)
+import StorageBus (OffloadState (..), StorageBlocker (..), StorageCapacity (..), StorageRevision (..), parseStorageCapacity, revisionMovable)
 import StorageGraph (PathInfo (..), RevisionAccount (..), RevisionKind (..), StoreAccounting (..), accountStore)
 import StorageHistory (ColdSummary (..), RevisionSeed (..), parseHistory, revisionsFromHistory, summarizeCold)
 
@@ -49,10 +49,17 @@ main = withSystemTempDirectory "storage-center-test" $ \home -> do
     checkEvaluationLog
     checkHeadSteps
     checkStoreAccounting
+    checkNonOutputRootAccounting
+    checkStoreUnavailable
     checkBlockerShape
     checkRunningBlocker
+    checkRunningClosures home
     checkCold
+    checkUploadCold
     checkColdCopyDeletion
+    checkDeletionProtection
+    checkDeletionQueryFailure
+    checkUploadPreservation
     checkRevisionMovable
     checkCapacity
     checkCertificationRequiresOutput
@@ -65,6 +72,21 @@ main = withSystemTempDirectory "storage-center-test" $ \home -> do
     checkHoldExistingGcRoots home
     checkRootStorePathHold
     checkReleasedSet
+
+checkStoreUnavailable :: IO ()
+checkStoreUnavailable = do
+    result <- runEff $ interpret (\_ op -> case op of
+        RunNixCli ["--offline", "path-info", "--all"] -> pure (ExitFailure 1, "", "daemon disconnected")
+        RunNixCli _ -> pure (ExitFailure 1, "", "query failed")
+        _ -> error "unexpected nix operation") (Storage.pathInfos ["/nix/store/root"])
+    assertEqual "an unavailable store is not an empty closure" (Left "Cannot list valid store paths: daemon disconnected") result
+    partial <- runEff $ interpret (\_ op -> case op of
+        RunNixCli ["--offline", "path-info", "--all"] -> pure (ExitSuccess, "/nix/store/live\n", "")
+        RunNixCli args
+            | last args == "/nix/store/live" -> pure (ExitSuccess, "{\"/nix/store/live\":{\"narSize\":42}}", "")
+            | otherwise -> pure (ExitFailure 1, "", "invalid path")
+        _ -> error "unexpected nix operation") (Storage.pathInfos ["/nix/store/live", "/nix/store/gone"])
+    assertEqual "confirmed missing paths do not hide live roots" (Right (Map.singleton "/nix/store/live" (PathInfo 42 [] False))) partial
 
 checkHistoryParsing :: IO ()
 checkHistoryParsing = do
@@ -124,7 +146,10 @@ checkStoreAccounting = do
     assertEqual "only outputs get rows" 5 (Map.size (accountingRevisions accounting))
     assertEqual "a row owns what its inputs do not" 100 (accountOwnBytes (revisionOf o1))
     assertEqual "a path two unrelated steps reach is not freed by either" 100 (accountFreedBytes (revisionOf o1))
-    assertEqual "a shared base comes off both sides" 200 (accountFreedBytes (revisionOf o2))
+    assertEqual "an output another rooted output reaches frees nothing" 0 (accountFreedBytes (revisionOf o2))
+    assertEqual "the reached output still owns its whole closure" 900 (accountOwnBytes (revisionOf o2))
+    assertEqual "the reached output keeps its classification" Derived (accountKind (revisionOf o2))
+    assertEqual "the reached output keeps only its own root" [o2] (accountRooted (revisionOf o2))
     assertEqual "a diamond sibling frees only itself" 60 (accountFreedBytes (revisionOf o3))
     assertEqual "a row keeps only its own roots" [o1] (accountRooted (revisionOf o1))
     assertEqual "an uploaded file is charged to its step" 520 (accountOwnBytes (revisionOf upout))
@@ -159,6 +184,23 @@ checkStoreAccounting = do
     roots = Set.fromList [o1, o2, o3, cert, up, upout, dlout]
     outputs = Set.fromList [o1, o2, o3, upout, dlout]
 
+checkNonOutputRootAccounting :: IO ()
+checkNonOutputRootAccounting = do
+    let outer = storePath 'a' "output-certificate"
+        output = storePath 'b' "output"
+        payload = storePath 'c' "payload"
+        infos =
+            Map.fromList
+                [ (outer, PathInfo 10 [output] False)
+                , (output, PathInfo 100 [payload] False)
+                , (payload, PathInfo 50 [] False)
+                ]
+        accounting = accountStore infos (Set.fromList [outer, output, payload]) (Set.singleton output)
+        account = maybe (error "missing output account") id (Map.lookup output (accountingRevisions accounting))
+    assertEqual "a non-output root does not claim another output" 150 (accountFreedBytes account)
+    assertEqual "the output still owns its closure" 150 (accountOwnBytes account)
+    assertEqual "the non-output root stays out of the output's roots" [output, payload] (accountRooted account)
+
 storePath :: Char -> Text -> Text
 storePath fill name = "/nix/store/" <> T.replicate 32 (T.singleton fill) <> "-" <> name
 
@@ -181,43 +223,150 @@ checkRunningBlocker = do
                 , (2, HeadStep "reader" "/nix/store/reader-out" "/nix/store/reader-cert")
                 , (3, HeadStep "extras-reader" "/nix/store/other-out" "/nix/store/other-cert")
                 ]
+        certificateKey = (2, "/nix/store/reader-cert")
+        readerKey = (2, "/nix/store/reader-out")
         certificateOnly = RunningJob "RUNNING" "step" 2 "/nix/store/reader-cert"
-        certificateClosure = Map.singleton 2 (Set.fromList ["/nix/store/reader-cert", "/nix/store/owner-out"])
-        reading = Map.singleton 2 (Set.fromList ["/nix/store/reader-out", "/nix/store/owner-out"])
+        fullBuild = RunningJob "RUNNING" "step" 2 "/nix/store/reader-out"
+        certificateClosure = Map.singleton certificateKey (Just (Set.fromList ["/nix/store/reader-cert", "/nix/store/owner-out"]))
+        reading = Map.singleton readerKey (Just (Set.fromList ["/nix/store/reader-out", "/nix/store/owner-out"]))
+        bothJobs =
+            Map.fromList
+                [ (certificateKey, certificateOnly)
+                , (readerKey, fullBuild)
+                ]
+        bothClosures =
+            Map.fromList
+                [ (certificateKey, Just (Set.singleton "/nix/store/reader-cert"))
+                , (readerKey, Just (Set.fromList ["/nix/store/reader-out", "/nix/store/owner-out"]))
+                ]
+        ownerOnly = Map.singleton readerKey (Just (Set.singleton "/nix/store/owner-out"))
+        unknownInputs = Just (StorageBlockerError "Cannot tell which inputs step 2 (reader) reads. Try again when its job roots are readable.")
     assertEqual
         "a certificate build blocks the output it reads"
         (Just (StorageBlockerStep 2 "reader" "running"))
-        (runningRefusal headSteps (Map.singleton 2 certificateOnly) certificateClosure "/nix/store/owner-out")
+        (runningRefusal headSteps (Map.singleton certificateKey certificateOnly) certificateClosure "/nix/store/owner-out")
     assertEqual
         "a full build of the reader blocks the output"
         (Just (StorageBlockerStep 2 "reader" "running"))
-        (runningRefusal headSteps (Map.singleton 2 (RunningJob "RUNNING" "step" 2 "/nix/store/reader-out")) reading "/nix/store/owner-out")
+        (runningRefusal headSteps (Map.singleton readerKey fullBuild) reading "/nix/store/owner-out")
     assertEqual
         "an extras build blocks the output it reads"
         (Just (StorageBlockerStep 3 "extras-reader" "queued"))
         ( runningRefusal
             headSteps
-            (Map.singleton 3 (RunningJob "PENDING" "extras" 3 "/nix/store/other-cert"))
-            (Map.singleton 3 (Set.fromList ["/nix/store/other-cert", "/nix/store/owner-out"]))
+            (Map.singleton (3, "/nix/store/other-cert") (RunningJob "PENDING" "extras" 3 "/nix/store/other-cert"))
+            (Map.singleton (3, "/nix/store/other-cert") (Just (Set.fromList ["/nix/store/other-cert", "/nix/store/owner-out"])))
             "/nix/store/owner-out"
         )
     assertEqual
         "an unrelated run does not block the output"
         Nothing
-        (runningRefusal headSteps (Map.singleton 2 certificateOnly) (Map.singleton 2 (Set.singleton "/nix/store/reader-cert")) "/nix/store/owner-out")
+        (runningRefusal headSteps (Map.singleton certificateKey certificateOnly) (Map.singleton certificateKey (Just (Set.singleton "/nix/store/reader-cert"))) "/nix/store/owner-out")
     assertEqual
         "the owner's own certificate run still blocks its output"
         (Just (StorageBlockerStep 1 "owner" "running"))
         ( runningRefusal
             headSteps
-            (Map.singleton 1 (RunningJob "RUNNING" "step" 1 "/nix/store/owner-cert"))
-            (Map.singleton 1 (Set.fromList ["/nix/store/owner-cert", "/nix/store/owner-out"]))
+            (Map.singleton (1, "/nix/store/owner-cert") (RunningJob "RUNNING" "step" 1 "/nix/store/owner-cert"))
+            (Map.singleton (1, "/nix/store/owner-cert") (Just (Set.fromList ["/nix/store/owner-cert", "/nix/store/owner-out"])))
             "/nix/store/owner-out"
         )
     assertEqual
-        "a squeue line keeps the step's job kind and certificate path"
-        (Just (Map.singleton 2 certificateOnly))
-        (runningStepStates <$> traverse parseSlurmJobLine ["42|pointy-nix-build-abc|" ++ encodeJobComment (JobComment "step" 2 "c0ffee" "/nix/store/reader-cert") ++ "|RUNNING|1:00|None"])
+        "both jobs of one step keep their own inputs"
+        (Just (StorageBlockerStep 2 "reader" "running"))
+        (runningRefusal headSteps bothJobs bothClosures "/nix/store/owner-out")
+    assertEqual
+        "a job's own output is protected even when its closure omits it"
+        (Just (StorageBlockerStep 2 "reader" "running"))
+        (runningRefusal headSteps (Map.singleton readerKey fullBuild) ownerOnly "/nix/store/reader-out")
+    assertEqual
+        "unknown job inputs fail closed"
+        unknownInputs
+        (runningRefusal headSteps (Map.singleton certificateKey certificateOnly) (Map.singleton certificateKey Nothing) "/nix/store/owner-out")
+    assertEqual
+        "a missing inputs closure fails closed"
+        unknownInputs
+        (runningRefusal headSteps (Map.singleton certificateKey certificateOnly) Map.empty "/nix/store/owner-out")
+    assertEqual
+        "an empty inputs closure fails closed"
+        unknownInputs
+        (runningRefusal headSteps (Map.singleton certificateKey certificateOnly) (Map.singleton certificateKey (Just Set.empty)) "/nix/store/owner-out")
+    assertEqual
+        "a job's own output is still named when its inputs are unknown"
+        (Just (StorageBlockerStep 2 "reader" "running"))
+        (runningRefusal headSteps (Map.singleton certificateKey certificateOnly) (Map.singleton certificateKey Nothing) "/nix/store/reader-cert")
+    assertEqual
+        "a running job is named over a queued job of the same step"
+        (Just (StorageBlockerStep 2 "reader" "running"))
+        ( runningRefusal
+            headSteps
+            ( Map.fromList
+                [ (certificateKey, RunningJob "PENDING" "step" 2 "/nix/store/reader-cert")
+                , (readerKey, fullBuild)
+                ]
+            )
+            ( Map.fromList
+                [ (certificateKey, Just (Set.fromList ["/nix/store/reader-cert", "/nix/store/owner-out"]))
+                , (readerKey, Just (Set.fromList ["/nix/store/reader-out", "/nix/store/owner-out"]))
+                ]
+            )
+            "/nix/store/owner-out"
+        )
+    assertEqual
+        "squeue keeps both jobs of one step"
+        ( Just
+            ( Map.fromList
+                [ (certificateKey, certificateOnly)
+                , (readerKey, fullBuild)
+                ]
+            )
+        )
+        ( runningStepStates
+            <$> traverse
+                parseSlurmJobLine
+                [ "42|pointy-nix-build-abc|" ++ encodeJobComment (JobComment "step" 2 "c0ffee" "/nix/store/reader-cert") ++ "|RUNNING|1:00|None"
+                , "43|pointy-nix-build-def|" ++ encodeJobComment (JobComment "step" 2 "c0ffee" "/nix/store/reader-out") ++ "|RUNNING|1:00|None"
+                ]
+        )
+    assertEqual
+        "a queued duplicate does not hide a running job"
+        (Just (Map.singleton certificateKey certificateOnly))
+        ( runningStepStates
+            <$> traverse
+                parseSlurmJobLine
+                [ "42|pointy-nix-build-abc|" ++ encodeJobComment (JobComment "step" 2 "c0ffee" "/nix/store/reader-cert") ++ "|RUNNING|1:00|None"
+                , "43|pointy-nix-build-abc|" ++ encodeJobComment (JobComment "step" 2 "c0ffee" "/nix/store/reader-cert") ++ "|PENDING|1:00|None"
+                ]
+        )
+
+checkRunningClosures :: FilePath -> IO ()
+checkRunningClosures home = do
+    let outPath = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-running-out"
+        key = (2, outPath)
+        job = RunningJob "RUNNING" "step" 2 outPath
+        states = Map.singleton key job
+        roots = home ++ "/.local/state/pointy/gc-roots/derivations/" ++ unBuildKey (buildKeyForOutPath outPath)
+        drv = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-running.drv"
+        owner = "/nix/store/cccccccccccccccccccccccccccccccc-owner-out"
+    missing <- runEff $ runNixClosureTest (error "missing job roots must not query Nix") (stepInputClosures states)
+    assertEqual "job inputs are unknown without derivation roots" (Map.singleton key Nothing) missing
+    createDirectoryIfMissing True roots
+    createFileLink drv (roots ++ "/root-one")
+    failed <- runEff $ runNixClosureTest (ExitFailure 1, "", "cannot query") (stepInputClosures states)
+    assertEqual "a failed closure query leaves job inputs unknown" (Map.singleton key Nothing) failed
+    partial <- runEff $ runNixClosureTest (ExitSuccess, LBS.toStrict (LBS.pack (owner ++ "\n")), "") (stepInputClosures states)
+    assertEqual "a closure query that omits the job root leaves inputs unknown" (Map.singleton key Nothing) partial
+    known <- runEff $ runNixClosureTest (ExitSuccess, LBS.toStrict (LBS.pack (drv ++ "\n" ++ owner ++ "\n")), "") (stepInputClosures states)
+    assertEqual
+        "a readable job root yields its input closure"
+        (Map.singleton key (Just (Set.fromList [T.pack drv, T.pack owner])))
+        known
+    removePathForcibly (home ++ "/.local/state/pointy/gc-roots/derivations")
+
+runNixClosureTest :: (IOE :> es) => (ExitCode, ByteString, ByteString) -> Eff (Nix : es) a -> Eff es a
+runNixClosureTest result = interpret $ \_ operation -> case operation of
+    RunNixStoreCli _ -> pure result
+    _ -> error "unexpected nix operation"
 
 checkCold :: IO ()
 checkCold = do
@@ -233,6 +382,59 @@ checkCold = do
         (summarizeCold 1000 (Just (ColdStatus [file "a.bin" 300 Offloaded, file "b.bin" 500 (OnloadFailed "box down")] Nothing Nothing)))
   where
     file path size state = ColdFile path size state
+
+checkUploadCold :: IO ()
+checkUploadCold = do
+    let alias = storePath 'a' "up-out"
+        payload = storePath 'b' "store-ref"
+        infos =
+            Map.fromList
+                [ (alias, PathInfo 20 [payload] False)
+                , (payload, PathInfo 500 [] True)
+                ]
+        accounting = accountStore infos (Set.fromList [alias, payload]) (Set.singleton alias)
+        account = maybe (error "missing upload account") id (Map.lookup alias (accountingRevisions accounting))
+        sameDataset = Map.fromList [(alias, payload), (payload, payload)]
+        status files = ColdStatus files Nothing Nothing
+        coldStatus = status [ColdFile "data.bin" 500 Offloaded]
+        colds = Map.fromList [(alias, Just coldStatus), (payload, Just coldStatus)]
+        onloadingStatus = status [ColdFile "data.bin" 500 (Onloading 400 500)]
+        onloadingColds = Map.fromList [(alias, Just onloadingStatus), (payload, Just onloadingStatus)]
+        idleStatus = status []
+        idleColds = Map.fromList [(alias, Just idleStatus), (payload, Just idleStatus)]
+        emptyAliasColds = Map.fromList [(alias, Just idleStatus), (payload, Just coldStatus)]
+        reversedAccount = account{accountRooted = reverse (accountRooted account)}
+        offloads =
+            Map.fromList
+                [ (alias, OffloadRunning (OffloadProgress 0 500))
+                , (payload, OffloadRunning (OffloadProgress 250 500))
+                ]
+        separateDataset = Map.fromList [(alias, alias), (payload, payload)]
+        separateColds =
+            Map.fromList
+                [ (alias, Just (status [ColdFile "alias.bin" 4 Offloaded]))
+                , (payload, Just (status [ColdFile "payload.bin" 500 Offloaded]))
+                ]
+    assertEqual
+        "an upload's alias and store-ref dataset are counted once"
+        (ColdSummary "cold" 20 500 0 0 Nothing)
+        (Storage.revisionColdSummary True colds sameDataset Map.empty infos account)
+    assertEqual
+        "an empty alias status does not hide the dataset status"
+        (ColdSummary "cold" 20 500 0 0 Nothing)
+        (Storage.revisionColdSummary True emptyAliasColds sameDataset Map.empty infos reversedAccount)
+    assertEqual
+        "returned bytes of a shared dataset are counted once"
+        (ColdSummary "onloading" 420 100 400 500 Nothing)
+        (Storage.revisionColdSummary True onloadingColds sameDataset Map.empty infos account)
+    assertEqual
+        "one dataset's offload progress is not summed twice"
+        (ColdSummary "offloading" 520 0 250 500 Nothing)
+        (Storage.revisionColdSummary True idleColds sameDataset offloads infos account)
+    assertEqual
+        "distinct datasets under one upload still count separately"
+        (ColdSummary "cold" 16 504 0 0 Nothing)
+        (Storage.revisionColdSummary True separateColds separateDataset Map.empty infos account)
 
 checkColdCopyDeletion :: IO ()
 checkColdCopyDeletion = do
@@ -314,6 +516,261 @@ runNixTest calls validity = interpret $ \_ operation -> case operation of
             Right valid -> Right valid
             Left message -> Left (LBS.pack message)
     _ -> error "unexpected nix operation"
+
+checkDeletionProtection :: IO ()
+checkDeletionProtection = do
+    let out = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-delete-out"
+        cert = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-delete-cert"
+    nixTrace <- newIORef []
+    coldTrace <- newIORef []
+    released <- newIORef []
+    shared <-
+        runDeletion
+            True
+            True
+            nixTrace
+            coldTrace
+            released
+            (const (Right True))
+            (const (Right ()))
+            coldReject
+            coldReject
+            [out, cert, out]
+    assertEqual "a shared delete succeeds" (Right ()) shared
+    assertEqual "a shared delete never contacts the cold provider" [] =<< readIORef coldTrace
+    assertEqual
+        "a shared delete removes the output before its secondary paths"
+        [("delete", out), ("delete", cert)]
+        =<< readIORef nixTrace
+    assertEqual "a shared delete releases every deleted path" [out, cert] =<< readIORef released
+    Released.clearReleased [out, cert]
+
+    let refusedOut = "/nix/store/dddddddddddddddddddddddddddddddd-refused-out"
+        refusedCert = "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-refused-cert"
+    refusedTrace <- newIORef []
+    refusedCold <- newIORef []
+    refusedReleased <- newIORef []
+    refused <-
+        runDeletion
+            True
+            True
+            refusedTrace
+            refusedCold
+            refusedReleased
+            (const (Right False))
+            (const (Right ()))
+            coldReject
+            coldReject
+            [refusedOut, refusedCert]
+    assertEqual "a refused shared output fails the delete" (Left ()) refused
+    assertEqual
+        "a refused output stops before deleting its secondary paths"
+        [("delete", refusedOut), ("root", refusedOut), ("root", refusedCert)]
+        =<< readIORef refusedTrace
+    assertEqual "a refused shared output makes no cold calls" [] =<< readIORef refusedCold
+    assertEqual "a refused shared output releases nothing" [] =<< readIORef refusedReleased
+    assertEqual "a refused shared output is not marked released" False =<< isReleased refusedOut
+
+    let localOut = "/nix/store/ffffffffffffffffffffffffffffffff-local-out"
+        localCert = "/nix/store/11111111111111111111111111111111-local-cert"
+        localExtras = "/nix/store/22222222222222222222222222222222-local-extras"
+    localNixTrace <- newIORef []
+    localColdTrace <- newIORef []
+    localReleased <- newIORef []
+    localRefused <-
+        runDeletion
+            False
+            True
+            localNixTrace
+            localColdTrace
+            localReleased
+            (\path -> Right (path /= localOut))
+            (const (Right ()))
+            (\path ->
+                if path == T.pack localExtras
+                    then Right (LBS.toStrict (encode (ColdStatus [ColdFile "big.bin" 10 Offloaded] Nothing Nothing)))
+                    else coldReady path)
+            (const (Right ()))
+            [localOut, localCert, localExtras]
+    assertEqual "a refused local output fails the delete" (Left ()) localRefused
+    assertEqual
+        "a refused local output deletes only its own cold copy"
+        [("status", T.pack localOut), ("delete", T.pack localOut)]
+        =<< readIORef localColdTrace
+    assertEqual
+        "a refused local output keeps its secondary paths"
+        [("delete", localOut), ("root", localOut), ("root", localCert), ("root", localExtras)]
+        =<< readIORef localNixTrace
+    assertEqual "a refused local output releases nothing" [] =<< readIORef localReleased
+
+    let keptOut = "/nix/store/33333333333333333333333333333333-kept-out"
+        keptCert = "/nix/store/44444444444444444444444444444444-kept-cert"
+        keptExtras = "/nix/store/55555555555555555555555555555555-kept-extras"
+    keptNixTrace <- newIORef []
+    keptColdTrace <- newIORef []
+    keptReleased <- newIORef []
+    kept <-
+        runDeletion
+            False
+            True
+            keptNixTrace
+            keptColdTrace
+            keptReleased
+            (\path -> Right (path /= keptExtras))
+            (const (Right ()))
+            coldReady
+            (const (Right ()))
+            [keptOut, keptCert, keptExtras]
+    assertEqual "a deleted output still succeeds when an extra is refused" (Right ()) kept
+    assertEqual
+        "secondary cold copies are removed only after the output is deleted"
+        [ ("status", T.pack keptOut)
+        , ("delete", T.pack keptOut)
+        , ("status", T.pack keptCert)
+        , ("delete", T.pack keptCert)
+        , ("status", T.pack keptExtras)
+        , ("delete", T.pack keptExtras)
+        ]
+        =<< readIORef keptColdTrace
+    assertEqual
+        "a refused extra is re-rooted after the output is deleted"
+        [("delete", keptOut), ("delete", keptCert), ("delete", keptExtras), ("root", keptExtras)]
+        =<< readIORef keptNixTrace
+    assertEqual "a local delete releases nothing" [] =<< readIORef keptReleased
+  where
+    coldReady _ = Right (LBS.toStrict (encode (ColdStatus [] Nothing Nothing)))
+    coldReject _ = Left "deleting from shared storage is disabled on Pointy Cloud"
+
+runDeletion ::
+    Bool ->
+    Bool ->
+    IORef [(String, FilePath)] ->
+    IORef [(String, Text)] ->
+    IORef [FilePath] ->
+    (FilePath -> Either String Bool) ->
+    (FilePath -> Either String ()) ->
+    (Text -> Either Text ByteString) ->
+    (Text -> Either Text ()) ->
+    [FilePath] ->
+    IO (Either () ())
+runDeletion shared coldConfigured nixTrace coldTrace released deletable rootable coldStatus coldDelete paths =
+    either (const (Left ())) Right
+        <$> runEff
+            ( runDeletionRelease released True
+                ( runDeletionCold coldTrace coldConfigured coldStatus coldDelete
+                    ( runDeletionNix nixTrace deletable rootable
+                        (runExceptT (Storage.deleteRevisionPaths shared paths))
+                    )
+                )
+            )
+
+runDeletionNix :: (IOE :> es) => IORef [(String, FilePath)] -> (FilePath -> Either String Bool) -> (FilePath -> Either String ()) -> Eff (Nix : es) a -> Eff es a
+runDeletionNix trace deletable rootable = interpret $ \_ operation -> case operation of
+    RunNixStoreCli ["--delete", path] -> do
+        liftIO (modifyIORef' trace (++ [("delete", path)]))
+        pure $ case deletable path of
+            Right True -> (ExitSuccess, "", "")
+            _ -> (ExitFailure 1, "", "error: this path is still alive")
+    RunNixCli args -> do
+        liftIO (modifyIORef' trace (++ [("nix", unwords args)]))
+        pure (ExitFailure 1, "", "unexpected store query")
+    PathValid path -> do
+        liftIO (modifyIORef' trace (++ [("valid", path)]))
+        pure (Right True)
+    RegisterGcRoot _ path -> do
+        liftIO (modifyIORef' trace (++ [("root", path)]))
+        pure (rootable path)
+    _ -> error "unexpected nix operation"
+
+runDeletionCold :: (IOE :> es) => IORef [(String, Text)] -> Bool -> (Text -> Either Text ByteString) -> (Text -> Either Text ()) -> Eff (ColdStorage : es) a -> Eff es a
+runDeletionCold trace configured coldStatus coldDelete = interpret $ \_ operation -> case operation of
+    ColdStorageConfigured -> pure configured
+    ColdStorageStatus path -> do
+        liftIO (modifyIORef' trace (++ [("status", path)]))
+        pure (coldStatus path)
+    ColdStorageDelete path -> do
+        liftIO (modifyIORef' trace (++ [("delete", path)]))
+        pure (coldDelete path)
+    ColdStorageOnload _ _ -> pure (Right ())
+    ColdStorageOffload _ _ -> pure (Right ())
+
+runDeletionRelease :: (IOE :> es) => IORef [FilePath] -> Bool -> Eff (StoreRelease : es) a -> Eff es a
+runDeletionRelease released configured = interpret $ \_ operation -> case operation of
+    StoreReleaseConfigured -> pure configured
+    StoreReleasePaths paths -> do
+        liftIO (modifyIORef' released (++ map T.unpack paths))
+        pure (Right ())
+    StoreReleaseHold _ -> pure (Right ())
+    StoreReleaseHoldStream _ -> pure (Right ())
+    StoreReleaseSettleJobs _ -> pure (Right ())
+    StoreReleaseSettleUpload _ -> pure (Right ())
+
+checkDeletionQueryFailure :: IO ()
+checkDeletionQueryFailure = do
+    result <-
+        runEff $
+            interpret
+                ( \_ operation -> case operation of
+                    PathValid _ -> pure (Left "the store is unreachable")
+                    _ -> error "a deletion must not mutate when validity is unknown"
+                )
+                (runExceptT (Storage.validDeletionPaths ["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-query-out"]))
+    assertEqual "an unreadable store validity refuses the delete" True (isLeft result)
+
+checkUploadPreservation :: IO ()
+checkUploadPreservation = do
+    let upload = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-store-ref"
+        other = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-other-out"
+        hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        otherHash = "sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+        hashes = Map.singleton upload hash
+        twoSteps =
+            Map.fromList
+                [ (1, Storage.HeadUpload True (Just hash))
+                , (2, Storage.HeadUpload True (Just otherHash))
+                ]
+        sharedSteps = Map.insert 2 (Storage.HeadUpload True (Just hash)) twoSteps
+        ownStep = Map.singleton 1 (Storage.HeadUpload True (Just hash))
+    assertEqual
+        "an unbuilt step sharing the upload hash keeps the payload"
+        (Set.singleton upload)
+        (Storage.uploadPathsStillUsed Nothing sharedSteps hashes [upload])
+    assertEqual
+        "a head revision of the deleted step still keeps the payload"
+        (Set.singleton upload)
+        (Storage.uploadPathsStillUsed Nothing ownStep hashes [upload])
+    assertEqual
+        "deleting the head revision drops only its own reference"
+        Set.empty
+        (Storage.uploadPathsStillUsed (Just 1) ownStep hashes [upload])
+    assertEqual
+        "a different hash frees the payload"
+        Set.empty
+        (Storage.uploadPathsStillUsed Nothing (Map.singleton 2 (Storage.HeadUpload True (Just otherHash))) hashes [upload])
+    assertEqual
+        "an unreadable head upload keeps every payload"
+        (Set.singleton upload)
+        (Storage.uploadPathsStillUsed Nothing (Map.insert 2 (Storage.HeadUpload False Nothing) twoSteps) hashes [upload])
+    assertEqual
+        "a missing store hash keeps the payload"
+        (Set.singleton upload)
+        (Storage.uploadPathsStillUsed Nothing sharedSteps Map.empty [upload])
+    assertEqual
+        "a non-SRI head hash keeps the payload"
+        (Set.singleton upload)
+        (Storage.uploadPathsStillUsed Nothing (Map.singleton 1 (Storage.HeadUpload True (Just "sha256:abcd"))) hashes [upload])
+    assertEqual
+        "a non-SRI store hash keeps the payload"
+        (Set.singleton upload)
+        (Storage.uploadPathsStillUsed Nothing sharedSteps (Map.singleton upload "sha256:abcd") [upload])
+    assertEqual
+        "a non-upload path is never protected"
+        Set.empty
+        (Storage.uploadPathsStillUsed Nothing sharedSteps hashes [other])
+    assertEqual
+        "deletion drops protected uploads and alias duplicates"
+        [other]
+        (Storage.deletableRevisionPaths [other, upload, other] (Set.singleton upload))
 
 checkStoreReleaseArgs :: IO ()
 checkStoreReleaseArgs = do
@@ -518,8 +975,8 @@ checkRevisionBlockScope = do
                 , (4, HeadStep "also-owner" "/nix/store/shared" "/nix/store/also-owner-cert")
                 , (5, HeadStep "unrelated" "/nix/store/other" "/nix/store/unrelated-cert")
                 ]
-        running = Map.singleton 1 (RunningJob "RUNNING" "step" 1 "/nix/store/shared")
-        closures = Map.singleton 1 (Set.fromList ["/nix/store/shared", "/nix/store/shared-input"])
+        running = Map.singleton (1, "/nix/store/shared") (RunningJob "RUNNING" "step" 1 "/nix/store/shared")
+        closures = Map.singleton (1, "/nix/store/shared") (Just (Set.fromList ["/nix/store/shared", "/nix/store/shared-input"]))
     assertEqual
         "a historical revision that no running job reads is not blocked"
         Nothing

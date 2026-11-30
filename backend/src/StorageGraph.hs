@@ -74,7 +74,7 @@ accountStore infos rootPaths outputPaths =
     keptOutputs = IntSet.intersection (idsOf outputPaths) kept
     subordinate = IntSet.difference (IntSet.intersection roots (closureOf graph keptOutputs)) keptOutputs
     sources = IntSet.difference roots subordinate
-    owners = foldl' (claimFrom graph sources) IntMap.empty (IntSet.toList sources)
+    owners = foldl' (claimFrom graph sources keptOutputs) IntMap.empty (IntSet.toList sources)
     ownedBy output path = IntMap.lookup path owners == Just (OwnedBy output)
     account output =
         let reached = closureOf graph (IntSet.singleton output)
@@ -121,8 +121,8 @@ closureOf graph = go IntSet.empty . IntSet.toList
         | IntSet.member path seen = go seen rest
         | otherwise = go (IntSet.insert path seen) (IntSet.toList (graphReferences graph V.! path) ++ rest)
 
-claimFrom :: Graph -> IntSet -> IntMap Owner -> Int -> IntMap Owner
-claimFrom graph sources start source = go start [source]
+claimFrom :: Graph -> IntSet -> IntSet -> IntMap Owner -> Int -> IntMap Owner
+claimFrom graph sources outputs start source = go start [source]
   where
     go owners [] = owners
     go owners (path : rest) = case IntMap.lookup path owners of
@@ -131,7 +131,11 @@ claimFrom graph sources start source = go start [source]
             | owner == source -> go owners rest
             | otherwise -> go (IntMap.insert path Shared owners) (children path ++ rest)
         Just Shared -> go owners rest
-    children path = IntSet.toList (IntSet.filter (`IntSet.notMember` sources) (graphReferences graph V.! path))
+    children path = IntSet.toList (IntSet.filter enter (graphReferences graph V.! path))
+    enter path
+        | IntSet.notMember path sources = True
+        | IntSet.member source outputs && IntSet.member path outputs = True
+        | otherwise = False
 
 bytesOf :: Graph -> IntSet -> Integer
 bytesOf graph = IntSet.foldl' (\total path -> total + graphSizes graph V.! path) 0

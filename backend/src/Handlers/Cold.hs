@@ -15,7 +15,7 @@ module Handlers.Cold (
     startOnload,
 ) where
 
-import ColdProvider (ColdFile (..), ColdFileState (..), ColdStatus (..), parseColdStatus)
+import ColdProvider (ColdFile (..), ColdFileState (..), ColdStatus (..), ColdStatusReport (..), parseColdStatus)
 import ColdRefusal (clearColdRefusalsForPath)
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.Async (mapConcurrently)
@@ -71,9 +71,12 @@ coldStatusFor outPath = do
     if not configured
         then pure (Just (ColdStatus [] Nothing Nothing))
         else do
-            status <- either (const Nothing) parseColdStatus <$> coldStorageStatus outPath
+            raw <- coldStorageStatus outPath
+            let (status, dataset) = case either (const Nothing) parseColdStatus raw of
+                    Just (ColdStatusReport cold name) -> (Just cold, name)
+                    Nothing -> (Nothing, Nothing)
             liftIO $ do
-                recordColdStatus outPath status
+                recordColdStatus outPath dataset status
                 case status of
                     Just cold | null (coldStatusFiles cold) -> clearRefusalsAndBroadcast outPath
                     _ -> pure ()

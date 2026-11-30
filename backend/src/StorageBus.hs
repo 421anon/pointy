@@ -19,6 +19,7 @@ module StorageBus (
     recordColdStatus,
     clearOffloadError,
     knownColdStatuses,
+    knownColdDatasets,
     knownColdCapacity,
     beginOffload,
     recordOffloadProgress,
@@ -244,6 +245,10 @@ trackedVar = unsafePerformIO (newTVarIO Set.empty)
 coldVar :: TVar (Map Text (Maybe ColdStatus))
 coldVar = unsafePerformIO (newTVarIO Map.empty)
 
+{-# NOINLINE coldDatasetsVar #-}
+coldDatasetsVar :: TVar (Map Text Text)
+coldDatasetsVar = unsafePerformIO (newTVarIO Map.empty)
+
 {-# NOINLINE coldCapacityVar #-}
 coldCapacityVar :: TVar (Maybe StorageCapacity)
 coldCapacityVar = unsafePerformIO (newTVarIO Nothing)
@@ -285,13 +290,16 @@ trackPaths :: Set Text -> IO ()
 trackPaths paths = atomically $ do
     writeTVar trackedVar paths
     modifyTVar' coldVar (`Map.restrictKeys` paths)
+    modifyTVar' coldDatasetsVar (`Map.restrictKeys` paths)
 
-recordColdStatus :: Text -> Maybe ColdStatus -> IO ()
-recordColdStatus path status = atomically $ do
+recordColdStatus :: Text -> Maybe Text -> Maybe ColdStatus -> IO ()
+recordColdStatus path dataset status = atomically $ do
     tracked <- Set.member path <$> readTVar trackedVar
     known <- Map.lookup path <$> readTVar coldVar
+    knownDataset <- Map.lookup path <$> readTVar coldDatasetsVar
     previousCapacity <- readTVar coldCapacityVar
-    let nextCapacity = case status of
+    let changed = tracked && (known /= Just status || knownDataset /= dataset)
+        nextCapacity = case status of
             Just cold
                 | Just available <- coldStatusAvailableBytes cold
                 , available >= 0 ->
@@ -309,10 +317,13 @@ recordColdStatus path status = atomically $ do
             Just cold -> any (not . isOffloadingState . coldFileState) (coldStatusFiles cold)
             Nothing -> False
     when capacityChanged $ writeTVar coldCapacityVar nextCapacity
-    when (tracked && known /= Just status) $
+    when changed $ do
         modifyTVar' coldVar (Map.insert path status)
+        case dataset of
+            Just value -> modifyTVar' coldDatasetsVar (Map.insert path value)
+            Nothing -> modifyTVar' coldDatasetsVar (Map.delete path)
     clearedOffload <- if alreadyCold then clearOffloadFailedSTM path else pure False
-    when (capacityChanged || clearedOffload || (tracked && known /= Just status)) $
+    when (capacityChanged || clearedOffload || changed) $
         invalidateSTM mempty{invalidView = True}
 
 isOffloadingState :: ColdFileState -> Bool
@@ -336,6 +347,9 @@ clearOffloadError path = atomically $ do
 
 knownColdStatuses :: IO (Map Text (Maybe ColdStatus))
 knownColdStatuses = readTVarIO coldVar
+
+knownColdDatasets :: IO (Map Text Text)
+knownColdDatasets = readTVarIO coldDatasetsVar
 
 knownColdCapacity :: IO (Maybe StorageCapacity)
 knownColdCapacity = readTVarIO coldCapacityVar

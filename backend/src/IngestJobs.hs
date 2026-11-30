@@ -23,6 +23,7 @@ import Effectful (Eff, IOE, liftIO, (:>))
 import qualified Effectful.Exception as Effectful
 import Effects (AppEffects, Eval, ingestDirectory, releaseDeletedStorePaths, rootStorePath, settleUpload, storeReleaseConfigured)
 import ProjectFiles (rewriteNixFile, stepFilePath)
+import Handlers.Storage (withStorageMutationLockEff)
 import Handlers.StepReview (ensureStepsUnreviewed)
 import Ingest (IngestResult (..), storeRefName)
 import qualified IngestBus
@@ -78,16 +79,19 @@ ingest ident request = do
         Right ingested -> do
             landed <- liftIO (newIORef False)
             written <-
-                Effectful.try $
-                    withWriteRepoTransaction $ \context -> do
-                        snapshot <- ExceptT $ snapshotWriteRepo context
-                        ensureStepsUnreviewed snapshot [ingestRequestStepId request]
-                        updateStepNixFile context (ingestRequestStepId request) (ingestNarHash ingested)
-                        _ <- commitRepoChanges context (ingestRequestMessage request)
-                        liftIO (writeIORef landed True)
-                        pushRepoChanges context
-            committedLocally <- liftIO (readIORef landed)
-            settleIngested committedLocally (ingestStorePath ingested)
+                withStorageMutationLockEff $ do
+                    outcome <-
+                        Effectful.try $
+                            withWriteRepoTransaction $ \context -> do
+                                snapshot <- ExceptT $ snapshotWriteRepo context
+                                ensureStepsUnreviewed snapshot [ingestRequestStepId request]
+                                updateStepNixFile context (ingestRequestStepId request) (ingestNarHash ingested)
+                                _ <- commitRepoChanges context (ingestRequestMessage request)
+                                liftIO (writeIORef landed True)
+                                pushRepoChanges context
+                    committedLocally <- liftIO (readIORef landed)
+                    settleIngested committedLocally (ingestStorePath ingested)
+                    pure outcome
             pure $ case written of
                 Left (err :: SomeException) -> Left (IngestFailure (displayException err) (Just ingested))
                 Right (Left message) -> Left (IngestFailure message (Just ingested))
