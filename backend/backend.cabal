@@ -199,9 +199,11 @@ executable pointy-fixture-server
     , backend
     , base
     , bytestring
+    , containers
     , directory
     , filepath
     , text
+    , unix
 
   hs-source-dirs:   app
   default-language: Haskell2010

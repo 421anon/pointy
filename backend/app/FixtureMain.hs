@@ -7,10 +7,12 @@ import Agent.Runner (resetAgentSessions)
 import App (runServer)
 import Config (loadConfig)
 import Control.Exception (SomeException, try)
-import Control.Monad (when)
+import Control.Monad (forM_, when)
 import Data.Aeson (encode)
 import qualified Data.ByteString.Lazy as LBS
-import Data.Maybe (isJust)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (isJust, mapMaybe)
+import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import Fixture.Document (FixtureAgent (..), FixtureDocument (..), loadDocument)
@@ -20,8 +22,9 @@ import Processes (cli)
 import System.Directory (createDirectoryIfMissing, getPermissions, removeDirectoryRecursive, removeFile, setCurrentDirectory, setOwnerExecutable, setPermissions)
 import System.Environment (getArgs, getExecutablePath, setEnv)
 import System.Exit (ExitCode (..), exitFailure)
-import System.FilePath (takeDirectory, (</>))
+import System.FilePath (takeDirectory, takeFileName, (</>))
 import System.IO (BufferMode (..), hSetBuffering, stdout)
+import System.Posix.Files (createSymbolicLink)
 import UserRepo (ensureUserRepo)
 
 data Options = Options
@@ -79,6 +82,7 @@ run options = do
     removePath (home </> "user-repo.git")
     removePath (home </> "user-repo.lock")
     removePath (home </> ".local" </> "state" </> "pointy")
+    writeGcRoots document home
     cloneRepo (optionRepoSource options) origin
     writeConfig
         configPath
@@ -100,6 +104,7 @@ run options = do
             resetAgentSessions
             removePath origin
             removePath (home </> ".local" </> "state" </> "pointy")
+            writeGcRoots document home
             cloneRepo (optionRepoSource options) origin
             removePath (home </> "user-repo.git")
             removePath (home </> "user-repo.lock")
@@ -186,6 +191,19 @@ readBranchHead repo branch = do
     case outcome of
         (ExitSuccess, out, _) -> pure (T.unpack (T.strip (T.pack out)))
         (ExitFailure code, _, err) -> error ("git rev-parse failed (exit " ++ show code ++ "): " ++ err)
+
+writeGcRoots :: FixtureDocument -> FilePath -> IO ()
+writeGcRoots document home = do
+    let directory = home </> ".local" </> "state" </> "pointy" </> "gc-roots"
+    createDirectoryIfMissing True directory
+    forM_ (Set.toList (Set.fromList fixtureRootPaths)) $ \path ->
+        createSymbolicLink (T.unpack path) (directory </> takeFileName (T.unpack path))
+  where
+    fixtureRootPaths =
+        map T.pack (documentValidPaths document)
+            ++ Map.elems (documentOutPaths document)
+            ++ Map.elems (documentPriorOutPaths document)
+            ++ mapMaybe id (Map.elems (documentExtrasOutPaths document))
 
 writeCapacityCommand :: FilePath -> IO ()
 writeCapacityCommand path = do

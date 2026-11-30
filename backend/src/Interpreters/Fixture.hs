@@ -33,6 +33,7 @@ import qualified Data.ByteString.Lazy as LBS
 import Data.List (intercalate, sortOn, stripPrefix)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust, mapMaybe)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -266,6 +267,10 @@ answerNix document args = case args of
     ["path-info", "--derivation", path] -> pure $ case derivationAnswer document path of
         Just drv -> (ExitSuccess, bytes (drv ++ "\n"), BS.empty)
         Nothing -> (ExitFailure 1, BS.empty, bytes ("fixture: no derivation recorded for " ++ path))
+    ("--offline" : "path-info" : "--json" : "--json-format" : "1" : "-r" : paths) | not (null paths) ->
+        closureAnswer document paths
+    ["--offline", "path-info", "--all"] ->
+        pure (ExitSuccess, bytes (unlines (documentValidPaths document)), BS.empty)
     ("path-info" : "--offline" : "--json" : paths) | not (null paths) ->
         pathInfoAnswer document paths
     ("--offline" : "path-info" : "--json" : paths) | not (null paths) ->
@@ -300,7 +305,14 @@ derivationBuilt document drv = case derivationOutputs document drv of
     outputs -> and <$> mapM (fixturePathValid document) outputs
 
 fixturePathValid :: FixtureDocument -> FilePath -> IO Bool
-fixturePathValid document path = (|| path `elem` documentValidPaths document) <$> doesPathExist path
+fixturePathValid document path =
+    (||) (T.pack path `elem` servedPaths) <$> doesPathExist path
+  where
+    servedPaths =
+        map T.pack (documentValidPaths document)
+            ++ Map.elems (documentOutPaths document)
+            ++ Map.elems (documentPriorOutPaths document)
+            ++ mapMaybe id (Map.elems (documentExtrasOutPaths document))
 
 derivationShowJson :: FixtureDocument -> [FilePath] -> String
 derivationShowJson document paths =
@@ -326,6 +338,39 @@ pathInfoAnswer document paths
     | otherwise = do
         validity <- traverse (fixturePathValid document) paths
         pure (ExitSuccess, bytes (pathInfoJson document (zip paths validity)), BS.empty)
+
+closureAnswer :: FixtureDocument -> [FilePath] -> IO (ExitCode, BS.ByteString, BS.ByteString)
+closureAnswer document paths
+    | any (not . isStorePath) paths = pure invalid
+    | otherwise = do
+        validity <- traverse (fixturePathValid document) paths
+        if and validity
+            then pure (ExitSuccess, bytes (closureJson document paths), BS.empty)
+            else pure invalid
+  where
+    invalid = (ExitFailure 1, BS.empty, bytes "error: path is not in the Nix store")
+
+closureJson :: FixtureDocument -> [FilePath] -> String
+closureJson document paths =
+    T.unpack . TE.decodeUtf8 . LBS.toStrict . A.encode $
+        object
+            [ Key.fromText (T.pack path)
+                .= object
+                    [ "narHash" .= pseudoHash path
+                    , "narSize" .= narSizeFor document path
+                    , "references" .= Map.findWithDefault [] path (documentReferences document)
+                    , "valid" .= True
+                    ]
+            | path <- closureOf document paths
+            ]
+
+closureOf :: FixtureDocument -> [FilePath] -> [FilePath]
+closureOf document = Set.toList . go Set.empty
+  where
+    go seen [] = seen
+    go seen (path : rest)
+        | Set.member path seen = go seen rest
+        | otherwise = go (Set.insert path seen) (Map.findWithDefault [] path (documentReferences document) ++ rest)
 
 pathInfoJson :: FixtureDocument -> [(FilePath, Bool)] -> String
 pathInfoJson document entries =

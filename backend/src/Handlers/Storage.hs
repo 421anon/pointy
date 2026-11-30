@@ -602,6 +602,7 @@ refresh work running = do
         if invalidHead work || isNothing (cachedHead previous)
             then refreshHistory repoPath previous
             else pure previous
+    liftIO $ atomically $ writeTVar cachesVar caches
     evaluations <- liftIO readEvaluations
     released <- liftIO Released.releasedPaths
     let relevant = cachedRelevant caches
