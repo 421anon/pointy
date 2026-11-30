@@ -1119,6 +1119,7 @@ storageCapacity =
         |> required "kind" (Decode.string |> Decode.andThen storageCapacityKind)
         |> required "label" Decode.string
         |> required "totalBytes" Decode.int
+        |> optional "usedBytes" (maybe Decode.int) Nothing
         |> required "availableBytes" Decode.int
 
 

@@ -44,12 +44,12 @@ import qualified Data.Text as T
 import qualified Data.Text.Lazy as TL
 import qualified Data.Text.Lazy.Encoding as TLE
 import EffectRunner (runAppEffects)
-import Effects (App, AppM, Eval, Nix, coldStorageConfigured, listDerivationRootJobs, pathValid, rootDerivationForJob, rootStorePath, unrootDerivationRoot, unrootDerivationRootsForJob)
+import Effects (App, AppM, Eval, Nix, coldStorageConfigured, listDerivationRootJobs, pathPresent, pathValid, rootDerivationForJob, rootStorePath, settleJobs, unrootDerivationRoot, unrootDerivationRootsForJob)
+import JobOutcome (jobOutcome, latestJobIdFor, outcomeMessage)
 import Effectful (Eff, IOE, (:>))
 import Effectful.Exception (finally, onException)
 import Handlers.Cold (coldFilesFor, mapColdProvider)
 import Handlers.Statuses (broadcastFailedStepForProjects, broadcastKnownStepStatus, broadcastSingleStepForProjects, broadcastStatusForStepProjects, broadcastStepCertificateAtMovedHead, trackBuild)
-import JobOutcome (jobOutcome, outcomeMessage)
 import Servant (NoContent (..), err404, err500, errBody)
 import StepLog (StepBuild, StepLogView, stepLogView, stepLogWithoutLog)
 import System.Exit (ExitCode (..))
@@ -191,8 +191,8 @@ submitGraph :: App es => IO Bool -> ReadRepoContext -> Map.Map Int [Int] -> [Int
 submitGraph halted ctx graph stepIds = do
     targets <- resolveStepTargets ctx stepIds
     built <- validPaths (Set.toList (Set.fromList [path | Right target <- Map.elems targets, path <- [stepTargetPath target, stepTargetOutput target]]))
-    let isCertified certificate output = maybe ((&&) <$> isBuilt certificate <*> pathValid output) (return . Set.isSubsetOf (Set.fromList [certificate, output])) built
-        isOutputBuilt output = maybe (pathValid output) (return . Set.member output) built
+    let isCertified certificate output = maybe ((&&) <$> isBuilt certificate <*> pathPresent output) (return . Set.isSubsetOf (Set.fromList [certificate, output])) built
+        isOutputBuilt output = maybe (pathPresent output) (return . Set.member output) built
         submitOne outcomes (sid, target) = do
             stop <- liftIO halted
             if stop
@@ -385,7 +385,7 @@ finishStep ctx (sid, outcome) = case outcome of
                 [] -> pure ()
             broadcastKnownStepStatus sid targetCommitText ("running", Nothing)
             finally (waitForCompletion buildKey jobIds) (unrootDerivationRoot root)
-        certified <- isBuilt certificate >>= \valid -> if valid then restoredOutputValid ctx sid else pure False
+        certified <- pathValid certificate >>= \valid -> if valid then restoredOutputValid ctx sid else pure False
         if certified
             then do
                 registerCertificationRoots ctx sid certificate
@@ -396,6 +396,7 @@ finishStep ctx (sid, outcome) = case outcome of
                 broadcastFailedStepForProjects sid targetCommitText
         broadcastStepCertificateAtMovedHead sid targetCommitText
         when certified $ buildExtras ctx sid
+        settleJobs (map unJobId jobIds)
     NotSubmitted err -> do
         liftIO $ putStrLn $ "buildStep error: " ++ err
         broadcastKnownStepStatus sid targetCommitText ("failure", Just (T.pack err))
@@ -455,9 +456,11 @@ buildExtras ctx eid = do
                                     (unrootDerivationRoot rootPath)
                         case exitCode of
                             ExitSuccess -> do
-                                nowBuilt <- lift $ isBuilt extrasPath
+                                nowBuilt <- lift $ pathValid extrasPath
                                 if nowBuilt then lift $ rootStorePathReporting extrasPath else return ()
                             ExitFailure _ -> return ()
+                        jobId <- liftIO $ latestJobIdFor (unBuildKey buildKey)
+                        forM_ jobId $ \jid -> lift $ settleJobs [jid]
     case result of
         Left err -> liftIO $ putStrLn $ "buildExtras error for step " ++ show eid ++ ": " ++ err
         Right _ -> return ()
@@ -576,8 +579,8 @@ topoOrder graph = go Set.empty [] (Map.keys graph)
         (ready, blocked) = partition (all (`Set.member` done) . depsOf) pending
         depsOf sid = Map.findWithDefault [] sid graph
 
-isBuilt :: (Nix :> es) => FilePath -> Eff es Bool
-isBuilt = pathValid
+isBuilt :: (Nix :> es, IOE :> es) => FilePath -> Eff es Bool
+isBuilt = pathPresent
 
 stopStepSync :: App es => Int -> Maybe T.Text -> Eff es ()
 stopStepSync eid commit = do
@@ -687,6 +690,7 @@ watchRestoredExtrasJob :: App es => String -> String -> JobId -> Eff es ()
 watchRestoredExtrasJob jobName state jobId = do
     when (isRunningState state) $ waitForCompletion (BuildKey jobName) [jobId]
     unrootDerivationRootsForJob jobName
+    settleJobs [unJobId jobId]
 
 watchRestoredJob :: App es => ReadRepoContext -> JobComment -> SlurmJob -> Eff es ()
 watchRestoredJob ctx comment job = do
@@ -700,7 +704,7 @@ watchRestoredJob ctx comment job = do
             broadcastKnownStepStatus stepId commitText ("running", Nothing)
             finally (waitForCompletion buildKey [slurmJobId job]) (unrootDerivationRootsForJob jobName)
         else unrootDerivationRootsForJob jobName
-    certified <- isBuilt certificate >>= \valid -> if valid then restoredOutputValid ctx stepId else pure False
+    certified <- pathValid certificate >>= \valid -> if valid then restoredOutputValid ctx stepId else pure False
     if certified
         then do
             registerCertificationRoots ctx stepId certificate
@@ -710,9 +714,10 @@ watchRestoredJob ctx comment job = do
             broadcastFailedStepForProjects stepId commitText
     broadcastStepCertificateAtMovedHead stepId commitText
     when certified $ buildExtras ctx stepId
+    settleJobs [unJobId (slurmJobId job)]
 
-restoredOutputValid :: App es => ReadRepoContext -> Int -> Eff es Bool
-restoredOutputValid ctx stepId = runExceptT (getStepOutPath ctx stepId) >>= either (const (pure False)) (isBuilt . T.unpack)
+restoredOutputValid :: (Eval :> es, Nix :> es, IOE :> es) => ReadRepoContext -> Int -> Eff es Bool
+restoredOutputValid ctx stepId = runExceptT (getStepOutPath ctx stepId) >>= either (const (pure False)) (pathValid . T.unpack)
 
 isPointyJob :: String -> Bool
 isPointyJob name = "pointy-nix-build-" `isPrefixOf` name

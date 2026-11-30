@@ -114,7 +114,7 @@ data StorageCapacity = StorageCapacity
     { capacityKind :: Text
     , capacityLabel :: Text
     , capacityTotalBytes :: Integer
-    , capacityUsedBytes :: Integer
+    , capacityUsedBytes :: Maybe Integer
     , capacityAvailableBytes :: Integer
     }
     deriving (Eq, Show)
@@ -125,7 +125,7 @@ instance ToJSON StorageCapacity where
             [ "kind" .= capacityKind capacity
             , "label" .= capacityLabel capacity
             , "totalBytes" .= capacityTotalBytes capacity
-            , "usedBytes" .= capacityUsedBytes capacity
+            , "usedBytes" .= maybe (max 0 (capacityTotalBytes capacity - capacityAvailableBytes capacity)) id (capacityUsedBytes capacity)
             , "availableBytes" .= capacityAvailableBytes capacity
             ]
 
@@ -139,15 +139,18 @@ instance FromJSON StorageCapacity where
         available <- fields .:? "availableBytes" :: Parser (Maybe Integer)
         (usedBytes, availableBytes) <- case kind of
             "quota" -> case (used, available) of
-                (Nothing, Nothing) -> pure (0, totalBytes)
-                _ -> fail "a quota reports only totalBytes; Pointy measures its step-output usage"
+                (Nothing, Nothing) -> pure (Nothing, totalBytes)
+                (Just value, Nothing) ->
+                    let usedValue = max 0 value
+                     in pure (Just usedValue, max 0 (totalBytes - usedValue))
+                _ -> fail "a quota reports only totalBytes and optionally usedBytes"
             _ -> case (used, available) of
                 (Just value, Nothing) ->
                     let usedValue = max 0 value
-                     in pure (usedValue, max 0 (totalBytes - usedValue))
+                     in pure (Just usedValue, max 0 (totalBytes - usedValue))
                 (Nothing, Just value) ->
                     let availableValue = max 0 (min totalBytes value)
-                     in pure (totalBytes - availableValue, availableValue)
+                     in pure (Just (totalBytes - availableValue), availableValue)
                 _ -> fail "a filesystem requires exactly one of usedBytes and availableBytes"
         label <- fields .:? "label" .!= (if kind == "filesystem" then "disk" else "quota")
         pure
@@ -295,7 +298,7 @@ recordColdStatus path status = atomically $ do
                             { capacityKind = "filesystem"
                             , capacityLabel = "cold storage"
                             , capacityTotalBytes = fromMaybe 0 (coldStatusCapacityBytes cold)
-                            , capacityUsedBytes = 0
+                            , capacityUsedBytes = Just 0
                             , capacityAvailableBytes = available
                             }
             _ -> previousCapacity

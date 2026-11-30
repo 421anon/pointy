@@ -54,13 +54,14 @@ import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
 import EffectRunner (runAppEffects)
 import Effectful (Eff, IOE, UnliftStrategy (SeqUnlift), liftIO, withEffToIO, (:>))
 import EvalOutput (evalOutputText)
-import Effects (AppEffects, AppM, ColdStorage, Eval, Nix, SlurmQuery (..), coldStorageConfigured, coldStorageDelete, coldStorageOffload, pathValid, pathValidity, querySlurm, releaseStorePaths, rootStorePath, runNixCli, runNixStoreCli, storeReleaseConfigured, unrootStorePath)
+import Effects (AppEffects, AppM, ColdStorage, Eval, Nix, SlurmQuery (..), coldStorageConfigured, coldStorageDelete, coldStorageOffload, pathPresent, pathPresentValidity, pathValid, pathValidity, querySlurm, releaseDeletedStorePaths, rootStorePath, runNixCli, runNixStoreCli, storeReleaseConfigured, unrootStorePath)
 import Handlers.Cold (clearRefusalsAndBroadcast, coldStatusFor, isOffloadingFile, mapColdProvider, onloadable, startOnload)
 import Handlers.RunStep (ExtrasTarget (..), getExtrasTarget, stepInputsNixDefs)
 import Handlers.StepOutput (resolveStepOutPath)
 import NixEvaluator (EvalFailure (..), historyEvaluatorWorkers)
 import NixStore (rootedPath)
 import Processes (cli)
+import qualified Released
 import Servant (NoContent (..), ServerError (..), err400, err409, err500, err502, err503)
 import StepEvaluations (CachedStep (..), StepEvaluations, appendEvaluationRecords, evaluatedCommit, loadStepEvaluations, recordEvaluation)
 import StorageBus (ColdRecheck (..), Invalidation (..), OffloadState (..), StorageBlocker (..), StorageCapacity (..), StorageRevision (..), StorageView (..), beginOffload, clearOffloadError, currentView, endOffload, invalidate, knownColdCapacity, knownColdStatuses, offloadStates, parseStorageCapacity, publishView, recordOffloadProgress, recheckCold, revisionMovable, takeInvalidation, trackPaths, viewInputsChanged)
@@ -249,7 +250,7 @@ deleteRevisionHandler stepId mCommit = do
         certificate <- certificateForPath stepId mCommit outPath
         let path = T.unpack outPath
             certificatePath = T.unpack certificate
-        validity <- lift (pathValidity path)
+        validity <- lift (pathPresentValidity path)
         case validity of
             Left err -> throwError err503{errBody = LBS.fromStrict (TE.encodeUtf8 ("Cannot check whether the output exists: " <> TE.decodeUtf8Lenient (LBS.toStrict err)))}
             Right False -> pure ()
@@ -301,10 +302,8 @@ deleteSharedRevision stepId mCommit path certificatePath mExtrasPath = do
                 Just upload
                     | upload `notElem` releaseRoots -> restoreUploadRoot upload
                 _ -> pure ()
-            released <- lift (releaseStorePaths (map T.pack (nub releaseRoots)))
-            case released of
-                Left message -> throwError err502{errBody = LBS.fromStrict (TE.encodeUtf8 ("Could not release the output from the shared store: " <> message))}
-                Right () -> pure ()
+            liftIO (Released.markReleased releaseRoots)
+            lift (releaseDeletedStorePaths (map T.pack (nub releaseRoots)))
 
 deleteSharedLocalPaths :: Nix :> es => [FilePath] -> Maybe FilePath -> Eff es (Either Text [FilePath])
 deleteSharedLocalPaths baseRoots uploadPath = do
@@ -588,11 +587,12 @@ refresh work running = do
             then refreshHistory repoPath previous
             else pure previous
     evaluations <- liftIO readEvaluations
+    released <- liftIO Released.releasedPaths
     let relevant = cachedRelevant caches
         seeds = revisionsFromHistory evaluations relevant
         scannedCount = length [() | (commit, _) <- relevant, evaluatedCommit commit evaluations]
         pending = [commit | (commit, _) <- relevant, not (evaluatedCommit commit evaluations)]
-        seedPaths = Set.fromList (map seedPath seeds)
+        seedPaths = Set.fromList (map seedPath seeds) `Set.difference` Set.map T.pack released
         unknown = Set.filter (unknownSize (invalidOutputs work) (cachedSizes caches)) seedPaths
     liftIO (startScan repoPath pending)
     sizeOutcome <- pathSizes (Set.toList unknown)
@@ -688,10 +688,13 @@ stepOutputCapacity used capacity =
         ( \reported ->
             if capacityKind reported == "quota"
                 then
-                    reported
-                        { capacityUsedBytes = used
-                        , capacityAvailableBytes = max 0 (capacityTotalBytes reported - used)
-                        }
+                    case capacityUsedBytes reported of
+                        Just reportedUsed -> reported{capacityAvailableBytes = max 0 (capacityTotalBytes reported - reportedUsed)}
+                        Nothing ->
+                            reported
+                                { capacityUsedBytes = Just used
+                                , capacityAvailableBytes = max 0 (capacityTotalBytes reported - used)
+                                }
                 else reported
         )
         capacity
@@ -755,7 +758,7 @@ evalHeadSteps repoPath headHash = do
 
 backfillUploadRoots :: (Nix :> es, IOE :> es) => Map Int HeadStep -> Eff es ()
 backfillUploadRoots steps = do
-    valid <- filterM (pathValid . T.unpack) (headUploadPaths steps)
+    valid <- filterM (pathPresent . T.unpack) (headUploadPaths steps)
     mapM_ (rootUpload . T.unpack) valid
   where
     rootUpload path = do
@@ -845,7 +848,7 @@ filesystemCapacity = do
                                     { capacityKind = "filesystem"
                                     , capacityLabel = "disk"
                                     , capacityTotalBytes = totalBytes
-                                    , capacityUsedBytes = totalBytes - clamped
+                                    , capacityUsedBytes = Just (totalBytes - clamped)
                                     , capacityAvailableBytes = clamped
                                     }
                 _ -> Nothing

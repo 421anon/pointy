@@ -25,11 +25,14 @@ import Data.Time.Clock (UTCTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Effectful (Eff, IOE, liftIO, runEff, (:>))
 import Effectful.Dispatch.Dynamic (interpret)
-import Effects (ColdStorage (..), Nix (..))
+import Effects (ColdStorage (..), Nix (..), pathPresent, rootStorePath)
 import Fixture.Document (FixtureDocument (..))
 import Interpreters.Fixture (newFixtureState, runFixture)
 import Handlers.Storage (HeadStep (..), RunningJob (..), deleteColdCopy, deleteSharedLocalPaths, deleteStorePaths, deletionPaths, headUploadPaths, pathOwners, runningRefusal, runningStepStates, uploadedPathUsedByOtherStep)
-import Interpreters.Production (storeReleaseArgs)
+import Interpreters.Production (settleJobArgs, settleUploadArgs, storeReleaseArgs)
+import Released (forgetPendingReleases, forgetSettleJobs, forgetSettleUpload, isReleased, markReleased, pendingReleases, pendingSettleJobs, pendingSettleUploads, releasedPaths, rememberPendingReleases, rememberSettleJobs, rememberSettleUpload)
+import System.Environment (setEnv)
+import System.IO.Temp (withSystemTempDirectory)
 import System.Exit (ExitCode (..))
 import BuildRunner (JobComment (..), encodeJobComment, parseSlurmJobLine)
 import StepEvaluations (CachedStep (..), EvaluationRecord, StepEvaluations, decodeEvaluationLog, emptyStepEvaluations, encodeEvaluationRecords, recordEvaluation)
@@ -37,7 +40,8 @@ import StorageBus (StorageBlocker (..), StorageCapacity (..), StorageRevision (.
 import StorageHistory (ColdSummary (..), RevisionSeed (..), directReadersOf, parseHistory, revisionsFromHistory, summarizeCold)
 
 main :: IO ()
-main = do
+main = withSystemTempDirectory "storage-center-test" $ \home -> do
+    setEnv "HOME" home
     checkHistoryParsing
     checkRevisions
     checkEvaluationLog
@@ -58,6 +62,8 @@ main = do
     checkSharedDeleteBestEffort
     checkUploadRoots
     checkStoreReleaseArgs
+    checkSettleArgs
+    checkReleasedSet
 
 checkHistoryParsing :: IO ()
 checkHistoryParsing = do
@@ -308,6 +314,44 @@ checkStoreReleaseArgs =
         ["release", "/nix/store/a", "/nix/store/b"]
         (storeReleaseArgs ["/nix/store/a", "/nix/store/b"])
 
+checkSettleArgs :: IO ()
+checkSettleArgs = do
+    assertEqual
+        "the settle command names the job kind and every Slurm job id"
+        ["settle", "job", "41", "42"]
+        (settleJobArgs ["41", "42"])
+    assertEqual
+        "an upload settle names the upload kind and the store path"
+        ["settle", "upload", "/nix/store/data"]
+        (settleUploadArgs "/nix/store/data")
+    rememberSettleJobs ["41", "42"]
+    assertEqual "pending job settles persist" ["41", "42"] =<< pendingSettleJobs
+    forgetSettleJobs ["41", "42"]
+    assertEqual "settled jobs leave the pending queue" [] =<< pendingSettleJobs
+    rememberSettleUpload "/nix/store/data"
+    assertEqual "pending upload settles persist" ["/nix/store/data"] =<< pendingSettleUploads
+    forgetSettleUpload "/nix/store/data"
+    assertEqual "settled uploads leave the pending queue" [] =<< pendingSettleUploads
+    rememberPendingReleases ["/nix/store/data"]
+    assertEqual "failed releases persist in the pending release journal" ["/nix/store/data"] =<< pendingReleases
+    forgetPendingReleases ["/nix/store/data"]
+    assertEqual "successful releases leave the pending release journal" [] =<< pendingReleases
+
+checkReleasedSet :: IO ()
+checkReleasedSet = do
+    let path = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-present"
+    markReleased [path]
+    assertEqual "a released path is recorded under the state directory" (Set.singleton path) =<< releasedPaths
+    assertEqual "a released deletion marker alone is not retried as a release" [] =<< pendingReleases
+    assertEqual "a released path is reported released" True =<< isReleased path
+    document <- either fail pure (eitherDecode (LBS.pack "{\"valid\":[\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-present\"]}") :: Either String FixtureDocument)
+    state <- newFixtureState document
+    assertEqual "a valid but released path is not present for the account" False =<< runFixture state (pathPresent path)
+    assertEqual "a valid but released path is not in a validity batch" (Just Set.empty) =<< runFixture state (validPaths [path])
+    assertEqual "rooting clears the released entry" (Right ()) =<< runFixture state (rootStorePath path)
+    assertEqual "a rooted path is no longer released" False =<< isReleased path
+    assertEqual "a rooted path is present again" True =<< runFixture state (pathPresent path)
+
 checkRevisionMovable :: IO ()
 checkRevisionMovable = do
     assertEqual "a local revision is movable" True (revisionMovable (revision 1 "Name" 1 10 0 "local" Nothing))
@@ -335,26 +379,27 @@ checkRevisionMovable = do
 checkCapacity :: IO ()
 checkCapacity = do
     assertEqual
-        "a quota usage is rejected so Pointy can use step-output bytes"
-        True
-        (isLeft (parseStorageCapacity (LBS.pack "{\"kind\":\"quota\",\"totalBytes\":1000,\"usedBytes\":400}")))
+        "a quota may report used bytes"
+        (Right (StorageCapacity "quota" "quota" 1000 (Just 400) 600))
+        (parseStorageCapacity (LBS.pack "{\"kind\":\"quota\",\"totalBytes\":1000,\"usedBytes\":400}"))
     assertEqual
         "available bytes derive used bytes and a filesystem defaults to a disk label"
-        (Right (StorageCapacity "filesystem" "disk" 1000 250 750))
+        (Right (StorageCapacity "filesystem" "disk" 1000 (Just 250) 750))
         (parseStorageCapacity (LBS.pack "{\"totalBytes\":1000,\"availableBytes\":750,\"kind\":\"filesystem\"}"))
     assertEqual
         "a provider label names the capacity"
-        (Right (StorageCapacity "quota" "account quota" 1000 0 1000))
+        (Right (StorageCapacity "quota" "account quota" 1000 Nothing 1000))
         (parseStorageCapacity (LBS.pack "{\"kind\":\"quota\",\"totalBytes\":1000,\"label\":\"account quota\"}"))
     assertEqual
         "available bytes clamp below zero"
-        (Right (StorageCapacity "filesystem" "disk" 1000 1000 0))
+        (Right (StorageCapacity "filesystem" "disk" 1000 (Just 1000) 0))
         (parseStorageCapacity (LBS.pack "{\"kind\":\"filesystem\",\"totalBytes\":1000,\"availableBytes\":-5}"))
     assertEqual "both byte counts are rejected" True (isLeft (parseStorageCapacity (LBS.pack "{\"kind\":\"filesystem\",\"totalBytes\":1000,\"usedBytes\":400,\"availableBytes\":600}")))
     assertEqual
         "a quota may report only its total"
-        (Right (StorageCapacity "quota" "quota" 1000 0 1000))
+        (Right (StorageCapacity "quota" "quota" 1000 Nothing 1000))
         (parseStorageCapacity (LBS.pack "{\"kind\":\"quota\",\"totalBytes\":1000}"))
+    assertEqual "a quota does not report available bytes" True (isLeft (parseStorageCapacity (LBS.pack "{\"kind\":\"quota\",\"totalBytes\":1000,\"availableBytes\":600}")))
     assertEqual "a filesystem still needs a byte count" True (isLeft (parseStorageCapacity (LBS.pack "{\"kind\":\"filesystem\",\"totalBytes\":1000}")))
     assertEqual "a missing kind is rejected" True (isLeft (parseStorageCapacity (LBS.pack "{\"totalBytes\":1000,\"usedBytes\":400}")))
     assertEqual "a non-positive total is rejected" True (isLeft (parseStorageCapacity (LBS.pack "{\"kind\":\"quota\",\"totalBytes\":0,\"usedBytes\":0}")))

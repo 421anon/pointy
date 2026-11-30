@@ -6,8 +6,10 @@ import Agent.Git (sweepStaleRunningSessions)
 import Agent.Sandbox (prepareAgentCgroup)
 import App (runServerWithDrain)
 import Config (loadConfig, resolveConfigPath, warnMissingProviderKeys)
-import Control.Concurrent (forkIO)
+import Control.Concurrent (forkIO, threadDelay)
+import Control.Monad (forever)
 import Control.Monad.Except (runExceptT)
+import Effects (retryPendingReleases, retryPendingSettles)
 import Handlers.RunStep (restoreJobsFromSlurm)
 import Handlers.Statuses (restoreRunningStatuses)
 import Interpreters.Production (runProduction)
@@ -52,7 +54,18 @@ main = do
             putStrLn "Restoring slurm jobs..."
             runProduction restoreJobsFromSlurm
             putStrLn "Slurm jobs restored."
+            putStrLn "Retrying pending shared-store releases..."
+            runProduction retryPendingReleases
+            runProduction retryPendingSettles
+            putStrLn "Pending shared-store operations retried."
             putStrLn "Restoring running statuses..."
             runProduction restoreRunningStatuses
             putStrLn "Running statuses restored."
+        _ <- forkIO $ forever $ do
+            threadDelay settleRetryMicros
+            runProduction retryPendingReleases
+            runProduction retryPendingSettles
         pure ()
+
+settleRetryMicros :: Int
+settleRetryMicros = 60 * 1000000

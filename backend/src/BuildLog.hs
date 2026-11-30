@@ -24,7 +24,7 @@ import Bisect (bisectBatch)
 import Control.Concurrent.Async (mapConcurrently)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Exception (IOException, try)
-import Control.Monad (forM_, guard, join, unless, when, (>=>))
+import Control.Monad (forM_, join, unless, when, (>=>))
 import Control.Monad.Except (runExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (FromJSON (..), Object, Value (Null, Object), eitherDecodeStrict, withObject, (.:), (.:?), (.!=))
@@ -43,7 +43,8 @@ import Data.Text (Text, pack, unpack)
 import qualified Data.Text.Encoding as TE
 import Effectful (Eff, IOE, Limit (Unlimited), Persistence (Persistent), UnliftStrategy (ConcUnlift), (:>), withEffToIO)
 import Effectful.Exception (bracket_)
-import Effects (LogStamp (..), Nix, localLogStamp, pathValid, runNixStoreCli)
+import Effects (LogStamp (..), Nix, localLogStamp, pathPresent, runNixStoreCli)
+import qualified Released
 import System.Directory (createDirectoryIfMissing, doesFileExist, renameFile)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
@@ -337,20 +338,24 @@ data StepStore = StepStore
 isStorePath :: FilePath -> Bool
 isStorePath path = "/nix/store/" `isPrefixOf` path
 
-validPaths :: (Nix :> es) => [FilePath] -> Eff es (Maybe (Set FilePath))
+validPaths :: (Nix :> es, IOE :> es) => [FilePath] -> Eff es (Maybe (Set FilePath))
 validPaths paths
     | null storePaths = return (Just Set.empty)
     | otherwise = do
         result <- runExceptT $ runNix (["path-info", "--offline", "--json"] ++ storePaths)
-        return $ case result of
+        case result of
             Right output -> parsedValidity output
-            Left _ -> Nothing
+            Left _ -> return Nothing
   where
     storePaths = filter isStorePath paths
-    parsedValidity output = do
-        validity <- decodeValidity output
-        guard (Set.fromList (map pack storePaths) `Set.isSubsetOf` Map.keysSet validity)
-        return $ Set.fromList (map unpack (Map.keys (Map.filter (/= Null) validity)))
+    parsedValidity output =
+        case decodeValidity output of
+            Nothing -> return Nothing
+            Just entries
+                | not (Set.fromList (map pack storePaths) `Set.isSubsetOf` Map.keysSet entries) -> return Nothing
+                | otherwise -> do
+                    released <- liftIO Released.releasedPaths
+                    return $ Just (Set.fromList (map unpack (Map.keys (Map.filter (/= Null) entries))) `Set.difference` released)
 
 decodeValidity :: ByteString -> Maybe (Map Text Value)
 decodeValidity = either (const Nothing) Just . eitherDecodeStrict
@@ -372,7 +377,7 @@ buildStepStore certificates outputs = do
     cache <- liftIO $ newIORef nodes
     return StepStore{ssDrvOf = drvOf, ssBuilt = built, ssOutputs = outputs, ssCache = cache}
 
-rawStatusesBatched :: (Nix :> es) => StepStore -> (Text -> Bool) -> Map Int Text -> Eff es (Map Int (Text, Maybe Text))
+rawStatusesBatched :: (Nix :> es, IOE :> es) => StepStore -> (Text -> Bool) -> Map Int Text -> Eff es (Map Int (Text, Maybe Text))
 rawStatusesBatched store isRunning = Map.traverseWithKey classify
   where
     classify sid certificate = do
@@ -390,9 +395,9 @@ rawStatusesBatched store isRunning = Map.traverseWithKey classify
         | otherwise = case ssBuilt store of
             Just valid -> pure (Set.member certificate valid && maybe True (`Set.member` valid) (Map.lookup sid (ssOutputs store)))
             Nothing -> do
-                certificateValid <- pathValid certificate
+                certificateValid <- pathPresent certificate
                 case Map.lookup sid (ssOutputs store) of
-                    Just output | output /= certificate -> (certificateValid &&) <$> pathValid output
+                    Just output | output /= certificate -> (certificateValid &&) <$> pathPresent output
                     _ -> pure certificateValid
 
 resolveStatusesBatched :: (Nix :> es, IOE :> es) => StepStore -> Map Int (Text, Maybe Text) -> Eff es (Map Int (Text, Maybe Text))
@@ -486,11 +491,11 @@ walkQueue plan level seen queue = go seen [] queue
                             )
                             rest
 
-outputsAllInvalid :: (Nix :> es) => DrvNode -> Eff es Bool
+outputsAllInvalid :: (Nix :> es, IOE :> es) => DrvNode -> Eff es Bool
 outputsAllInvalid node = case dnOutputs node of
     [] -> return False
     [_] -> return True
-    outputs -> and <$> mapM (fmap not . pathValid) outputs
+    outputs -> and <$> mapM (fmap not . pathPresent) outputs
 
 cachedLog :: (Nix :> es, IOE :> es) => (FilePath -> Eff es (Maybe ByteString)) -> IORef (Map FilePath (Maybe ByteString)) -> FilePath -> Eff es (Maybe ByteString)
 cachedLog fetch cacheRef drv = do

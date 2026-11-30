@@ -33,7 +33,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Effectful (Eff, IOE, (:>))
 import EffectRunner (runAppEffects)
-import Effects (AppM, Nix, probeMimeType)
+import Effects (AppM, Nix, pathPresent, probeMimeType)
 import GHC.Generics (Generic)
 import Handlers.Cold (coldFilesFor, refuseColdFile, refuseOffloadedIn, requireColdFiles)
 import Handlers.RunStep (buildExtras)
@@ -75,12 +75,19 @@ data DirEntry = DirEntry
 stepListHandler :: Int -> Maybe Text -> Maybe FilePath -> AppM [DirEntry]
 stepListHandler stepId mCommit mRel = do
     outPath <- resolveStepOutPath stepId mCommit
+    requirePresent outPath
     coldFiles <- lift (coldFilesFor outPath)
     listHandler coldFiles outPath mRel
+
+requirePresent :: Text -> AppM ()
+requirePresent outPath = do
+    present <- lift (pathPresent (T.unpack outPath))
+    unless present $ throwError err404
 
 stepDownloadHandler :: Int -> Maybe Text -> FilePath -> AppM (Headers '[Header "Content-Disposition" Text, Header "Content-Length" Integer] (S.SourceT IO BS.ByteString))
 stepDownloadHandler stepId mCommit rel = do
     outPath <- resolveStepOutPath stepId mCommit
+    requirePresent outPath
     refuseColdFile outPath rel
     downloadHandler outPath rel
 
@@ -95,6 +102,8 @@ stepRawHandler :: Int -> Maybe Text -> [String] -> Tagged AppM Application
 stepRawHandler stepId mCommit segments = Tagged $ \request respond -> do
     resolution <- runAppEffects $ runExceptT $ do
         outPath <- resolveStepOutPath stepId mCommit
+        present <- lift (pathPresent (T.unpack outPath))
+        unless present $ throwError err404
         refuseColdFile outPath (joinPath segments)
         pure outPath
     case resolution of
@@ -362,8 +371,9 @@ stepExtrasHandler stepId mCommit mDirPath = do
                     throwError err500{errBody = TLE.encodeUtf8 (TL.pack ("Failed to decode extras outPath: " ++ err))}
                 Right Nothing ->
                     return Nothing
-                Right (Just path) ->
-                    return (Just path)
+                Right (Just path) -> do
+                    present <- lift (pathPresent path)
+                    return (if present then Just path else Nothing)
     case extrasPath of
         Nothing -> return (DynamicJson "{}")
         Just extrasPath_ -> do
@@ -439,6 +449,7 @@ stepSeekHandler :: Int -> Maybe Text -> FilePath -> Maybe Int -> Maybe Int -> In
 stepSeekHandler stepId mCommit rel line byteOffset bytes = do
     offset <- parseSeekOffset line byteOffset bytes
     outPath <- resolveStepOutPath stepId mCommit
+    requirePresent outPath
     refuseColdFile outPath rel
     seekHandler outPath rel offset bytes
 

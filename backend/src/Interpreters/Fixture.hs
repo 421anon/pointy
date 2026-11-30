@@ -141,6 +141,8 @@ runStoreReleaseFixture :: (IOE :> es) => Eff (StoreRelease : es) a -> Eff es a
 runStoreReleaseFixture = interpret $ \_ -> \case
     StoreReleaseConfigured -> pure False
     StoreReleasePaths _ -> pure (Right ())
+    StoreReleaseSettleJobs _ -> pure (Right ())
+    StoreReleaseSettleUpload _ -> pure (Right ())
 
 jsonBytes :: A.Value -> BS.ByteString
 jsonBytes = LBS.toStrict . A.encode

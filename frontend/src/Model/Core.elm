@@ -216,6 +216,7 @@ type alias StorageCapacity =
     { kind : StorageCapacityKind
     , label : String
     , totalBytes : Int
+    , usedBytes : Maybe Int
     , availableBytes : Int
     }
 
@@ -309,9 +310,9 @@ storageStepKey stepId =
 storageCapacityFraction : Int -> Maybe StorageCapacity -> Maybe Int
 storageCapacityFraction used capacity =
     let
-        fraction total =
+        fraction usedBytes total =
             if total > 0 then
-                Just (clamp 0 100 (used * 100 // total))
+                Just (clamp 0 100 (usedBytes * 100 // total))
 
             else
                 Nothing
@@ -320,10 +321,10 @@ storageCapacityFraction used capacity =
         Just cap ->
             case cap.kind of
                 CapacityQuota ->
-                    fraction cap.totalBytes
+                    fraction (Maybe.withDefault used cap.usedBytes) cap.totalBytes
 
                 CapacityFilesystem ->
-                    fraction (used + cap.availableBytes)
+                    fraction (used + cap.availableBytes) cap.totalBytes
 
         Nothing ->
             Nothing

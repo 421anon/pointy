@@ -32,6 +32,8 @@ module Effects (
     runNixCli,
     runNixStoreCli,
     localLogStamp,
+    pathPresent,
+    pathPresentValidity,
     pathValid,
     pathValidity,
     registerGcRoot,
@@ -53,19 +55,26 @@ module Effects (
     coldStorageOffload,
     coldStorageDelete,
     storeReleaseConfigured,
+    releaseDeletedStorePaths,
     releaseStorePaths,
+    retryPendingReleases,
+    retryPendingSettles,
+    settleJobs,
+    settleUpload,
     embedTexts,
     judgeCandidates,
 ) where
 
 import ColdProvider (OffloadProgress)
 import Control.Exception (IOException, displayException, try)
+import Control.Monad (forM_, unless, when)
 import Control.Monad.Except (ExceptT, mapExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Lazy as LBS
 import Data.Map.Strict (Map)
 import Data.Text (Text)
+import qualified Data.Text as T
 import Data.Time.Clock (UTCTime)
 import qualified Data.Vector.Unboxed as VU
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getHomeDirectory, listDirectory, removeFile, removePathForcibly)
@@ -77,6 +86,7 @@ import Effectful.Dispatch.Dynamic (send)
 import Ingest (IngestResult)
 import NixEvaluator (EvalFailure, RepoSource)
 import ProviderHttp (JudgeTask)
+import qualified Released
 import Servant.Server (ServerError)
 import Servant.Server.Internal.Handler (Handler (..))
 
@@ -135,6 +145,8 @@ type instance DispatchOf ColdStorage = Dynamic
 data StoreRelease :: Effect where
     StoreReleaseConfigured :: StoreRelease m Bool
     StoreReleasePaths :: [Text] -> StoreRelease m (Either Text ())
+    StoreReleaseSettleJobs :: [String] -> StoreRelease m (Either Text ())
+    StoreReleaseSettleUpload :: Text -> StoreRelease m (Either Text ())
 
 type instance DispatchOf StoreRelease = Dynamic
 
@@ -190,11 +202,22 @@ pathValid path = send (PathValid path) >>= either (const (pure False)) pure
 pathValidity :: (Nix :> es) => FilePath -> Eff es (Either LBS.ByteString Bool)
 pathValidity = send . PathValid
 
+pathPresent :: (Nix :> es, IOE :> es) => FilePath -> Eff es Bool
+pathPresent path = do
+    released <- liftIO (Released.isReleased path)
+    if released then pure False else pathValid path
+
+pathPresentValidity :: (Nix :> es, IOE :> es) => FilePath -> Eff es (Either LBS.ByteString Bool)
+pathPresentValidity path = do
+    released <- liftIO (Released.isReleased path)
+    if released then pure (Right False) else pathValidity path
+
 registerGcRoot :: (Nix :> es) => FilePath -> FilePath -> Eff es (Either String ())
 registerGcRoot gcRootPath outPath = send (RegisterGcRoot gcRootPath outPath)
 
 rootStorePath :: (Nix :> es, IOE :> es) => FilePath -> Eff es (Either String ())
 rootStorePath path = do
+    liftIO (Released.clearReleased [path])
     gcRootPath <- liftIO $ gcRootPathFor path
     registerGcRoot gcRootPath path
 
@@ -301,6 +324,65 @@ storeReleaseConfigured = send StoreReleaseConfigured
 
 releaseStorePaths :: (StoreRelease :> es) => [Text] -> Eff es (Either Text ())
 releaseStorePaths = send . StoreReleasePaths
+
+settleJobs :: (StoreRelease :> es, IOE :> es) => [String] -> Eff es ()
+settleJobs ids = do
+    configured <- storeReleaseConfigured
+    when (configured && not (null ids)) $ do
+        liftIO (Released.rememberSettleJobs ids)
+        runSettleJobs ids
+
+settleUpload :: (StoreRelease :> es, IOE :> es) => Text -> Eff es ()
+settleUpload path = do
+    configured <- storeReleaseConfigured
+    when configured $ do
+        liftIO (Released.rememberSettleUpload (T.unpack path))
+        runSettleUpload path
+
+runSettleJobs :: (StoreRelease :> es, IOE :> es) => [String] -> Eff es ()
+runSettleJobs ids = do
+    result <- send (StoreReleaseSettleJobs ids)
+    case result of
+        Right () -> liftIO (Released.forgetSettleJobs ids)
+        Left message -> liftIO $ putStrLn $ "Could not settle Slurm job(s) " ++ unwords ids ++ ": " ++ T.unpack message
+
+runSettleUpload :: (StoreRelease :> es, IOE :> es) => Text -> Eff es ()
+runSettleUpload path = do
+    result <- send (StoreReleaseSettleUpload path)
+    case result of
+        Right () -> liftIO (Released.forgetSettleUpload (T.unpack path))
+        Left message -> liftIO $ putStrLn $ "Could not settle the upload " ++ T.unpack path ++ ": " ++ T.unpack message
+
+retryPendingSettles :: (StoreRelease :> es, IOE :> es) => Eff es ()
+retryPendingSettles = do
+    configured <- storeReleaseConfigured
+    when configured $ do
+        jobs <- liftIO Released.pendingSettleJobs
+        unless (null jobs) (runSettleJobs jobs)
+        uploads <- liftIO Released.pendingSettleUploads
+        forM_ uploads $ \path -> runSettleUpload (T.pack path)
+
+releaseDeletedStorePaths :: (StoreRelease :> es, IOE :> es) => [Text] -> Eff es ()
+releaseDeletedStorePaths paths = do
+    configured <- storeReleaseConfigured
+    when configured $ do
+        let names = map T.unpack paths
+        liftIO (Released.rememberPendingReleases names)
+        result <- releaseStorePaths paths
+        case result of
+            Right () -> liftIO (Released.forgetPendingReleases names)
+            Left message -> liftIO $ putStrLn ("Could not release the output from the shared store: " ++ T.unpack message)
+
+retryPendingReleases :: (StoreRelease :> es, IOE :> es) => Eff es ()
+retryPendingReleases = do
+    configured <- storeReleaseConfigured
+    when configured $ do
+        paths <- liftIO Released.pendingReleases
+        unless (null paths) $ do
+            result <- releaseStorePaths (map T.pack paths)
+            case result of
+                Right () -> liftIO (Released.forgetPendingReleases paths)
+                Left message -> liftIO $ putStrLn ("Could not re-send the released store paths: " ++ T.unpack message)
 
 embedTexts :: (Inference :> es) => [Text] -> Eff es (Either String [VU.Vector Float])
 embedTexts = send . Embed

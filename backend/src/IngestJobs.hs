@@ -20,7 +20,7 @@ import Data.Text (Text)
 import EffectRunner (runAppEffects)
 import Effectful (Eff, IOE, liftIO, (:>))
 import qualified Effectful.Exception as Effectful
-import Effects (AppEffects, Eval, ingestDirectory, rootStorePath, storeReleaseConfigured)
+import Effects (AppEffects, Eval, ingestDirectory, rootStorePath, settleUpload, storeReleaseConfigured)
 import ProjectFiles (rewriteNixFile, stepFilePath)
 import Handlers.StepReview (ensureStepsUnreviewed)
 import Ingest (IngestResult (..), storeRefName)
@@ -94,7 +94,7 @@ ingest ident request = do
                         rooted <- rootStorePath (ingestStorePath ingested')
                         case rooted of
                             Left message -> liftIO $ putStrLn ("Could not register a GC root for " ++ ingestStorePath ingested' ++ ": " ++ message)
-                            Right () -> pure ()
+                            Right () -> settleUpload (T.pack (ingestStorePath ingested'))
                     pure (Right ingested')
 
 discardStaging :: IngestRequest -> IO ()

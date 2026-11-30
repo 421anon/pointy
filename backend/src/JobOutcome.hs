@@ -4,6 +4,7 @@ module JobOutcome (
     JobOutcome (..),
     TerminalState (..),
     jobOutcome,
+    latestJobIdFor,
     outcomeFromSlurmState,
     outcomeMessage,
     recordSubmittedJob,
@@ -77,6 +78,11 @@ jobOutcome :: String -> IO (Maybe JobOutcome)
 jobOutcome jobName = do
     known <- readTVarIO latestJobs
     pure (outcomeFromSlurmState =<< latestJobState =<< Map.lookup jobName known)
+
+latestJobIdFor :: String -> IO (Maybe String)
+latestJobIdFor jobName = do
+    known <- readTVarIO latestJobs
+    pure (show . latestJobId <$> Map.lookup jobName known)
 
 numericJobId :: String -> Maybe Integer
 numericJobId jobId

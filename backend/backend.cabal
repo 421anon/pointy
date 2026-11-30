@@ -86,6 +86,7 @@ library
     ProviderHttp
     ProjectFiles
     ProjectTree
+    Released
     SingleFlightCache
     Search.ChatCorpus
     Search.StepCorpus
@@ -646,8 +647,10 @@ test-suite storage-center
     , base
     , bytestring
     , containers
+    , directory
     , effectful
     , mtl
+    , temporary
     , text
     , time
 

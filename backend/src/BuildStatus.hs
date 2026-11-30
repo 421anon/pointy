@@ -23,7 +23,7 @@ import qualified Data.Map as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
 import Effectful (Eff, IOE, (:>))
-import Effects (Nix, Slurm, pathValid)
+import Effects (Nix, Slurm, pathPresent)
 import JobOutcome (jobOutcome, outcomeMessage)
 
 data StepPaths = StepPaths
@@ -38,10 +38,10 @@ stepStatusNames = ["not-started", "running", "success", "failure", "inputs-cold"
 instance FromJSON StepPaths where
     parseJSON = withObject "StepPaths" $ \o -> StepPaths <$> o .: "certificate" <*> o .: "output"
 
-checkStatus :: (Nix :> es, Slurm :> es) => StepPaths -> Eff es (Text, Maybe Text)
+checkStatus :: (Nix :> es, Slurm :> es, IOE :> es) => StepPaths -> Eff es (Text, Maybe Text)
 checkStatus paths = do
-    certificateValid <- pathValid (stepCertificate paths)
-    outputValid <- if certificateValid && stepOutput paths /= stepCertificate paths then pathValid (stepOutput paths) else pure certificateValid
+    certificateValid <- pathPresent (stepCertificate paths)
+    outputValid <- if certificateValid && stepOutput paths /= stepCertificate paths then pathPresent (stepOutput paths) else pure certificateValid
     if certificateValid && outputValid
         then return ("success", Nothing)
         else do
@@ -76,10 +76,10 @@ resolveStepStatus (Just certificate) entry@(sid, (state, _))
                     Nothing -> entry
     | otherwise = return entry
 
-markBuiltOutputs :: (Nix :> es) => Map Int StepPaths -> Map Int (Text, Maybe Text) -> Eff es (Map Int (Text, Maybe Text))
+markBuiltOutputs :: (Nix :> es, IOE :> es) => Map Int StepPaths -> Map Int (Text, Maybe Text) -> Eff es (Map Int (Text, Maybe Text))
 markBuiltOutputs paths statuses = do
     known <- validPaths (Map.elems candidates)
-    let isBuilt output = maybe (pathValid output) (pure . Set.member output) known
+    let isBuilt output = maybe (pathPresent output) (pure . Set.member output) known
     built <- Map.filter id <$> traverse isBuilt candidates
     return $ Map.union (Map.map markBuilt (Map.intersection statuses built)) statuses
   where

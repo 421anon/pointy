@@ -45,7 +45,7 @@ import qualified Data.Set as Set
 import EffectRunner (runAppEffects)
 import Effectful (Eff, IOE, Limit (Unlimited), Persistence (Persistent), UnliftStrategy (ConcUnlift), (:>), withEffToIO)
 import Effectful.Exception (bracket_, catch, try)
-import Effects (App, AppEffects, Nix, pathValid)
+import Effects (App, AppEffects, Nix, pathPresent)
 import UserRepo (ReadRepoContext (..), userRepoPath, withReadRepoTransaction)
 
 resolveStatusesAtCommitWithCertificates :: (Nix :> es, IOE :> es) => Map Int Text -> Map Int (Text, Maybe Text) -> Eff es (Map Int (Text, Maybe Text))
@@ -241,7 +241,7 @@ trackRunningBuilds targetCommit projects = do
         then return ()
         else do
             candidates <- Map.unions <$> mapM (buildingCertificates targetCommit runningKeys) projects
-            uncertified <- filterM (fmap not . pathValid . unpack . snd) (Map.toList candidates)
+            uncertified <- filterM (fmap not . pathPresent . unpack . snd) (Map.toList candidates)
             liftIO $
                 forM_ uncertified $ \(sid, certificate) ->
                     forkReporting ("Restored build watch for step " ++ show sid) $ do
