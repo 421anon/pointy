@@ -394,9 +394,9 @@ finishStep ctx (sid, outcome) = case outcome of
             else do
                 mirrorBuildLog certificate
                 broadcastFailedStepForProjects sid targetCommitText
+        settleJobs (map unJobId jobIds)
         broadcastStepCertificateAtMovedHead sid targetCommitText
         when certified $ buildExtras ctx sid
-        settleJobs (map unJobId jobIds)
     NotSubmitted err -> do
         liftIO $ putStrLn $ "buildStep error: " ++ err
         broadcastKnownStepStatus sid targetCommitText ("failure", Just (T.pack err))
@@ -712,9 +712,9 @@ watchRestoredJob ctx comment job = do
         else do
             mirrorBuildLog certificate
             broadcastFailedStepForProjects stepId commitText
+    settleJobs [unJobId (slurmJobId job)]
     broadcastStepCertificateAtMovedHead stepId commitText
     when certified $ buildExtras ctx stepId
-    settleJobs [unJobId (slurmJobId job)]
 
 restoredOutputValid :: (Eval :> es, Nix :> es, IOE :> es) => ReadRepoContext -> Int -> Eff es Bool
 restoredOutputValid ctx stepId = runExceptT (getStepOutPath ctx stepId) >>= either (const (pure False)) (pathValid . T.unpack)
