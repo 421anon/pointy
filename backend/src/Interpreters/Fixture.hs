@@ -270,7 +270,7 @@ answerNix document args = case args of
     ("--offline" : "path-info" : "--json" : "--json-format" : "1" : "-r" : paths) | not (null paths) ->
         closureAnswer document paths
     ["--offline", "path-info", "--all"] ->
-        pure (ExitSuccess, bytes (unlines (documentValidPaths document)), BS.empty)
+        pure (ExitSuccess, bytes (unlines (fixtureServedPaths document)), BS.empty)
     ("path-info" : "--offline" : "--json" : paths) | not (null paths) ->
         pathInfoAnswer document paths
     ("--offline" : "path-info" : "--json" : paths) | not (null paths) ->
@@ -305,14 +305,22 @@ derivationBuilt document drv = case derivationOutputs document drv of
     outputs -> and <$> mapM (fixturePathValid document) outputs
 
 fixturePathValid :: FixtureDocument -> FilePath -> IO Bool
-fixturePathValid document path =
-    (||) (T.pack path `elem` servedPaths) <$> doesPathExist path
-  where
-    servedPaths =
-        map T.pack (documentValidPaths document)
-            ++ Map.elems (documentOutPaths document)
-            ++ Map.elems (documentPriorOutPaths document)
-            ++ mapMaybe id (Map.elems (documentExtrasOutPaths document))
+fixturePathValid document path = (|| path `elem` documentValidPaths document) <$> doesPathExist path
+
+fixtureServedPaths :: FixtureDocument -> [FilePath]
+fixtureServedPaths document =
+    documentValidPaths document
+        ++ map T.unpack (Map.elems (documentOutPaths document))
+        ++ map T.unpack (Map.elems (documentPriorOutPaths document))
+        ++ map T.unpack (mapMaybe id (Map.elems (documentExtrasOutPaths document)))
+
+fixtureServedPath :: FixtureDocument -> FilePath -> Bool
+fixtureServedPath document path = path `elem` fixtureServedPaths document
+
+closureValid :: FixtureDocument -> [FilePath] -> IO Bool
+closureValid document paths = do
+    existing <- traverse (doesPathExist) paths
+    pure $ and (zipWith (\path exists -> exists || fixtureServedPath document path) paths existing)
 
 derivationShowJson :: FixtureDocument -> [FilePath] -> String
 derivationShowJson document paths =
@@ -343,8 +351,8 @@ closureAnswer :: FixtureDocument -> [FilePath] -> IO (ExitCode, BS.ByteString, B
 closureAnswer document paths
     | any (not . isStorePath) paths = pure invalid
     | otherwise = do
-        validity <- traverse (fixturePathValid document) paths
-        if and validity
+        validity <- closureValid document paths
+        if validity
             then pure (ExitSuccess, bytes (closureJson document paths), BS.empty)
             else pure invalid
   where
