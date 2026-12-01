@@ -644,8 +644,8 @@ viewNewMenu model proj =
             , wrapperClass = "listing-new-menu"
             , triggerAttrs =
                 [ Html.Attributes.class "icon-btn listing-new-button"
-                , Html.Attributes.title "New folder or step"
-                , Html.Attributes.attribute "aria-label" "New folder or step"
+                , Html.Attributes.title "New"
+                , Html.Attributes.attribute "aria-label" "New"
                 ]
             , triggerContent = [ icon True "add" ]
             , content = newFolderAction :: primaryItems ++ [ otherSubmenu ]

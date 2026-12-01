@@ -677,7 +677,7 @@ viewDirectoryItemWithPath model specName mRecordId mDirCtx isLocked directoryPat
                                     (\url ->
                                         Html.a
                                             [ class "dir-item-icon-btn"
-                                            , Html.Attributes.title "Open in full-window view"
+                                            , Html.Attributes.title "View external"
                                             , href url
                                             , target "_blank"
                                             , rel "noopener noreferrer"

@@ -1130,7 +1130,7 @@ viewStorageControl model =
         , classList [ ( "status-bar__control--active", Model.getStorageOpen model ) ]
         , type_ "button"
         , Events.onClick Actions.toggleStoragePanel
-        , title label
+        , title "Storage"
         , attribute "aria-label" label
         , attribute "aria-controls" Actions.storagePanelId
         , attribute "aria-expanded" (boolText (Model.getStorageOpen model))

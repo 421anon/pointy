@@ -261,7 +261,7 @@ viewAlsoInButton popoverId model mCurrentParentId ref =
             , wrapperClass = "listing-menu-details"
             , triggerAttrs =
                 [ class "icon-btn"
-                , Html.Attributes.title "Also in other folders"
+                , Html.Attributes.title "Also in"
                 ]
             , triggerContent = [ iconCustom True "account_tree" [] ]
             , content = links
