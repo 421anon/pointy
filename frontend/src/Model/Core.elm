@@ -251,6 +251,7 @@ type alias StorageRevision =
     { step : Int
     , name : String
     , currentName : Maybe String
+    , current : Bool
     , revision : String
     , kind : StorageKind
     , committedAt : Time.Posix

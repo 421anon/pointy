@@ -77,6 +77,7 @@ data StorageRevision = StorageRevision
     { revisionStep :: Int
     , revisionName :: Text
     , revisionCurrentName :: Maybe Text
+    , revisionCurrent :: Bool
     , revisionKind :: Text
     , revisionCommit :: Text
     , revisionCommittedAt :: UTCTime
@@ -97,6 +98,7 @@ instance ToJSON StorageRevision where
             [ "step" .= revisionStep revision
             , "name" .= revisionName revision
             , "currentName" .= revisionCurrentName revision
+            , "current" .= revisionCurrent revision
             , "kind" .= revisionKind revision
             , "revision" .= revisionCommit revision
             , "committedAt" .= revisionCommittedAt revision

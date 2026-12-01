@@ -1057,6 +1057,20 @@ nonEmptyDetail detail =
         Just detail
 
 
+warmUsedBytes : StorageView -> Int
+warmUsedBytes snapshot =
+    snapshot.capacity
+        |> Maybe.andThen
+            (\capacity ->
+                if capacity.kind == Model.CapacityQuota then
+                    capacity.usedBytes
+
+                else
+                    Nothing
+            )
+        |> Maybe.withDefault (max 0 snapshot.local)
+
+
 viewStorageControl : Model -> Html (Flow Model ())
 viewStorageControl model =
     let
@@ -1066,13 +1080,22 @@ viewStorageControl model =
         meter =
             Maybe.andThen storageMeter current
 
+        isQuota snapshot =
+            Maybe.map (.kind >> (==) Model.CapacityQuota) snapshot.capacity
+                |> Maybe.withDefault False
+
         label =
             Maybe.withDefault "Storage" <|
                 Maybe.map
                     (\snapshot ->
                         "Storage · "
-                            ++ Model.formatStorageSize snapshot.local
-                            ++ " kept by this notebook"
+                            ++ Model.formatStorageSize (warmUsedBytes snapshot)
+                            ++ (if isQuota snapshot then
+                                    " account quota used"
+
+                                else
+                                    " kept by this notebook"
+                               )
                             ++ (Maybe.map (\capacity -> " · " ++ capacityRemainderString capacity) snapshot.capacity
                                     |> Maybe.withDefault ""
                                )
@@ -1093,7 +1116,7 @@ viewStorageControl model =
         [ iconCustom False "hard_drive" [ attribute "aria-hidden" "true" ]
         , Html.viewMaybe
             (\size -> Html.span [ class "status-bar__storage-size" ] [ Html.text size ])
-            (Maybe.map (Model.formatStorageSize << .local) current)
+            (Maybe.map (Model.formatStorageSize << warmUsedBytes) current)
         , Html.viewMaybe
             (\gauge ->
                 Html.span
@@ -1115,7 +1138,7 @@ type alias StorageMeter =
 
 storageMeter : StorageView -> Maybe StorageMeter
 storageMeter snapshot =
-    Model.storageCapacityFraction (max 0 snapshot.local) snapshot.capacity
+    Model.storageCapacityFraction (warmUsedBytes snapshot) snapshot.capacity
         |> Maybe.map (\usedPercent -> { usedPercent = usedPercent, low = usedPercent >= 90 })
 
 
@@ -1353,8 +1376,8 @@ viewStorageHelp coldConfigured =
         , class "storage-panel__help"
         ]
         (Html.p []
-            [ Html.strong [] [ Html.text "Warm / Quota: " ]
-            , Html.text "Everything this notebook keeps locally (step outputs, uploads, downloads, certificates, and tools). Row sizes count outputs beyond inputs; paths shared across steps show on each row, and \"frees\" notes what deleting that revision alone reclaims."
+            [ Html.strong [] [ Html.text "Quota / Warm: " ]
+            , Html.text "Account quota counts active warm datasets, or local notebook usage on a filesystem. Row sizes count outputs beyond inputs; paths shared across steps show on each row, and \"frees\" notes what deleting that revision alone reclaims."
             ]
             :: (if coldConfigured then
                     [ Html.p []
@@ -1530,22 +1553,8 @@ viewStorageUsage snapshot =
 viewStorageWarmTier : StorageView -> Html msg
 viewStorageWarmTier snapshot =
     let
-        local =
-            max 0 snapshot.local
-
-        quotaUsed =
-            snapshot.capacity
-                |> Maybe.andThen
-                    (\capacity ->
-                        if capacity.kind == Model.CapacityQuota then
-                            capacity.usedBytes
-
-                        else
-                            Nothing
-                    )
-
         shown =
-            Maybe.withDefault local quotaUsed
+            warmUsedBytes snapshot
 
         isQuota =
             Maybe.map (.kind >> (==) Model.CapacityQuota) snapshot.capacity
@@ -1570,12 +1579,12 @@ viewStorageWarmTier snapshot =
                             ++ " left"
 
                     else
-                        Model.formatStorageSize local
+                        Model.formatStorageSize shown
                             ++ " kept by this notebook · "
                             ++ capacityRemainderString capacity
 
                 Nothing ->
-                    Model.formatStorageSize local ++ " kept by this notebook"
+                    Model.formatStorageSize shown ++ " kept by this notebook"
     in
     Html.div [ class "storage-panel__tier", title summary ]
         ([ Html.span [ class "storage-panel__tier-label" ] [ Html.text tierLabel ]
@@ -1589,14 +1598,6 @@ viewStorageWarmTier snapshot =
 
                     Nothing ->
                         []
-               )
-            ++ (if isQuota && shown /= local then
-                    [ Html.span [ class "storage-panel__tier-note" ]
-                        [ Html.text ("(" ++ Model.formatStorageSize local ++ " notebook)") ]
-                    ]
-
-                else
-                    []
                )
         )
 
@@ -2074,10 +2075,10 @@ viewStorageGroup model coldConfigured stepRoutes expandedSteps group =
             , attribute "role" "list"
             ]
             (if expanded then
-                List.indexedMap
-                    (\index revision ->
+                List.map
+                    (\revision ->
                         ( Model.storageRevisionKey revision
-                        , viewStorageRow model coldConfigured stepRoutes group.name (index == 0 && group.totalRevisionCount > 1 && not group.removed) revision
+                        , viewStorageRow model coldConfigured stepRoutes group.name revision
                         )
                     )
                     group.revisions
@@ -2342,14 +2343,25 @@ storageKindLabel kind =
             "Upload"
 
 
-viewStorageRow : Model -> Bool -> Dict Int Route.Route -> String -> Bool -> StorageRevision -> Html (Flow Model ())
-viewStorageRow model coldConfigured stepRoutes parentName isLatest revision =
+viewStorageRow : Model -> Bool -> Dict Int Route.Route -> String -> StorageRevision -> Html (Flow Model ())
+viewStorageRow model coldConfigured stepRoutes parentName revision =
     let
         blockedId =
             "storage-blocked-" ++ String.fromInt revision.step ++ "-" ++ revision.revision
 
         shownTotal =
             revision.local + revision.cold
+
+        revisionRoute =
+            case Maybe.map .page (Dict.get revision.step stepRoutes) of
+                Just (Route.Project params) ->
+                    Route.fromPage (Route.Project { params | mCommit = Just revision.revision })
+
+                _ ->
+                    Route.fromPage (Route.projectPage [] (Just revision.revision))
+
+        shortRevision =
+            String.left 7 revision.revision
 
         stateBadge =
             case revision.state of
@@ -2380,22 +2392,25 @@ viewStorageRow model coldConfigured stepRoutes parentName isLatest revision =
         ]
         ([ Html.div [ class "storage-panel__revision-main" ]
             [ Html.div [ class "storage-panel__name-row" ]
-                ([ Html.span
-                    [ class "step-review-revision storage-panel__revision"
-                    , title ("Revision " ++ revision.revision ++ ", committed " ++ Iso8601.fromTime revision.committedAt)
+                ([ Html.a
+                    [ href (Route.toString revisionRoute)
+                    , class "step-review-revision storage-panel__revision"
+                    , title ("Open revision " ++ shortRevision ++ ", committed " ++ Iso8601.fromTime revision.committedAt)
+                    , attribute "aria-label" ("Open revision " ++ shortRevision)
+                    , Events.onClick Actions.closeStoragePanel
                     ]
-                    [ Html.span [ class "step-review-revision-hash" ] [ Html.text (String.left 7 revision.revision) ] ]
+                    [ Html.span [ class "step-review-revision-hash" ] [ Html.text shortRevision ] ]
                  , Html.span
                     [ class "storage-panel__revision-step storage-panel__kind"
                     , title ("Output kind: " ++ storageKindLabel revision.kind)
                     ]
                     [ Html.text (storageKindLabel revision.kind) ]
-                 , Html.viewIf isLatest <|
+                 , Html.viewIf revision.current <|
                     Html.span
                         [ class "storage-panel__badge storage-panel__badge--info"
-                        , title "Newest built revision for this step"
+                        , title "Current output of this step at the branch head"
                         ]
-                        [ Html.text "Latest" ]
+                        [ Html.text "Current" ]
                  ]
                     ++ (case stateBadge of
                             Just ( badgeClass, label ) ->
@@ -2405,7 +2420,11 @@ viewStorageRow model coldConfigured stepRoutes parentName isLatest revision =
                                 []
                        )
                     ++ [ Html.viewIf (revision.name /= parentName) <|
-                            Html.span [ class "storage-panel__revision-step", title revision.name ] [ Html.text revision.name ]
+                            Html.span
+                                [ class "storage-panel__revision-step"
+                                , title ("Historical step name at this commit: " ++ revision.name)
+                                ]
+                                [ Html.text ("was \"" ++ revision.name ++ "\"") ]
                        , Html.span [ class "storage-panel__age" ]
                             [ Html.text (Time.Distance.inWords revision.committedAt (Model.getNow model)) ]
                        ]

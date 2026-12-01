@@ -1142,6 +1142,7 @@ storageRevision =
         |> required "step" Decode.int
         |> required "name" Decode.string
         |> optional "currentName" (Decode.nullable Decode.string) Nothing
+        |> optional "current" Decode.bool False
         |> required "revision" Decode.string
         |> required "kind" (Decode.string |> Decode.andThen storageKind)
         |> required "committedAt" Iso8601.decoder

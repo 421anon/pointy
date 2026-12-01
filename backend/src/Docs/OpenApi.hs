@@ -341,6 +341,7 @@ instance ToSchema StorageRevision where
                 [ ("step", integerField)
                 , ("name", stringField)
                 , ("currentName", nullableField OpenApiString)
+                , ("current", boolField)
                 , ("kind", Inline (mempty & type_ ?~ OpenApiString & enum_ ?~ ["derived", "download", "upload"]))
                 , ("revision", stringField)
                 , ("committedAt", stringField)

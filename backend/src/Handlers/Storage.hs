@@ -826,7 +826,20 @@ refresh work running = do
             ]
         steps = either (const Map.empty) id (cachedHeadSteps caches)
         revisionsWithSeeds =
-            [ (seed, accountRooted account, storageRevision coldConfigured colds datasets offloads (blockedFor (accountRooted account)) (headStepName <$> Map.lookup (seedStep seed) steps) seed infos account)
+            [ ( seed
+              , accountRooted account
+              , storageRevision
+                    coldConfigured
+                    colds
+                    datasets
+                    offloads
+                    (blockedFor (accountRooted account))
+                    (headStepName <$> Map.lookup (seedStep seed) steps)
+                    ((headStepOutput <$> Map.lookup (seedStep seed) steps) == Just (seedPath seed))
+                    seed
+                    infos
+                    account
+              )
             | seed <- seeds
             , Just account <- [Map.lookup (seedPath seed) (accountingRevisions accounting)]
             ]
@@ -954,11 +967,12 @@ revisionColdSummary coldConfigured statuses datasets offloads infos account =
         summary{coldSummaryError = Just ("Freezing failed: " <> message)}
     applyOffload summary Nothing = summary
 
-storageRevision :: Bool -> Map Text (Maybe ColdStatus) -> Map Text Text -> Map Text OffloadState -> Maybe StorageBlocker -> Maybe Text -> RevisionSeed -> Map Text PathInfo -> RevisionAccount -> StorageRevision
-storageRevision coldConfigured statuses datasets offloads blocked currentName seed infos account =
+storageRevision :: Bool -> Map Text (Maybe ColdStatus) -> Map Text Text -> Map Text OffloadState -> Maybe StorageBlocker -> Maybe Text -> Bool -> RevisionSeed -> Map Text PathInfo -> RevisionAccount -> StorageRevision
+storageRevision coldConfigured statuses datasets offloads blocked currentName isCurrent seed infos account =
     StorageRevision
         { revisionStep = seedStep seed
         , revisionCurrentName = currentName
+        , revisionCurrent = isCurrent
         , revisionName = if T.null (seedName seed) then "Step " <> T.pack (show (seedStep seed)) else seedName seed
         , revisionKind = kindLabel (accountKind account)
         , revisionCommit = seedCommit seed

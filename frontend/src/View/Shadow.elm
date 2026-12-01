@@ -189,7 +189,7 @@ viewReviewIndicator model spec stepId mReviewedAt reviewed =
                 [ iconCustom False "open_in_new" [ Html.Attributes.attribute "aria-hidden" "true" ] ]
 
         reviewedRevision =
-            viewReviewedRevision model mReviewedAt reviewed.revision
+            viewReviewedRevision model stepId mReviewedAt reviewed.revision
 
         comparisonControls =
             if ApiData.toMaybe reviewed.comparison == Just Model.DifferentContent then
@@ -248,23 +248,50 @@ viewBuildViewedLink model spec stepId =
             ]
 
 
-viewReviewedRevision : Model -> Maybe Posix -> String -> Html (Flow Model ())
-viewReviewedRevision model mReviewedAt reviewedRevision =
+viewReviewedRevision : Model -> Int -> Maybe Posix -> String -> Html (Flow Model ())
+viewReviewedRevision model stepId mReviewedAt reviewedRevision =
     let
         shortRevision =
             String.left 7 reviewedRevision
 
         explanation =
             reviewedAtExplanation model mReviewedAt shortRevision
+
+        mPermalink =
+            try (Route.page << Lenses.projectRoute << Lenses.projectPath) (Model.getRoute model)
+                |> Maybe.map
+                    (\path ->
+                        Route.fromPage
+                            (Route.Project
+                                { projectPath = path
+                                , mHighlight = Just { id = stepId, target = Route.Output, path = [], range = Nothing }
+                                , mCommit = Just reviewedRevision
+                                , mCompare = Nothing
+                                }
+                            )
+                    )
     in
-    Html.span
-        [ Html.Attributes.class "step-review-revision"
-        , Html.Attributes.title explanation
-        , Html.Attributes.attribute "aria-label" explanation
-        ]
-        [ Html.span [ Html.Attributes.class "step-review-revision-hash" ]
-            [ Html.text shortRevision ]
-        ]
+    case mPermalink of
+        Just targetRoute ->
+            Html.a
+                [ Route.href targetRoute
+                , Html.Attributes.class "step-review-revision"
+                , Html.Attributes.title ("Open revision " ++ shortRevision ++ ". " ++ explanation)
+                , Html.Attributes.attribute "aria-label" ("Open revision " ++ shortRevision ++ ". " ++ explanation)
+                ]
+                [ Html.span [ Html.Attributes.class "step-review-revision-hash" ]
+                    [ Html.text shortRevision ]
+                ]
+
+        Nothing ->
+            Html.span
+                [ Html.Attributes.class "step-review-revision"
+                , Html.Attributes.title explanation
+                , Html.Attributes.attribute "aria-label" explanation
+                ]
+                [ Html.span [ Html.Attributes.class "step-review-revision-hash" ]
+                    [ Html.text shortRevision ]
+                ]
 
 
 reviewedAtExplanation : Model -> Maybe Posix -> String -> String

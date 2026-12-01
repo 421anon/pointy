@@ -2235,6 +2235,20 @@ $delimited-grid-row-height: 28px;
   cursor: help;
 }
 
+a.step-review-revision {
+  cursor: pointer;
+
+  &:hover,
+  &:focus-visible {
+    color: var(--state-info);
+  }
+
+  &:hover .step-review-revision-hash,
+  &:focus-visible .step-review-revision-hash {
+    text-decoration-style: solid;
+  }
+}
+
 .step-review-revision-hash {
   font-family: monospace;
   text-decoration: underline dashed;
@@ -5049,8 +5063,7 @@ body:has(dialog[open]) {
   color: var(--state-cold);
 }
 
-.storage-panel__remainder,
-.storage-panel__tier-note {
+.storage-panel__remainder {
   font-size: var(--font-size-sm);
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;

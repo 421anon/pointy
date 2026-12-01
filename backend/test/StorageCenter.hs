@@ -912,6 +912,7 @@ checkRevisionMovable = do
             { revisionStep = stepId
             , revisionName = name
             , revisionCurrentName = Just name
+            , revisionCurrent = False
             , revisionKind = "derived"
             , revisionCommit = commit seconds
             , revisionCommittedAt = time seconds

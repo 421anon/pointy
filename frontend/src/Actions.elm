@@ -6094,11 +6094,35 @@ storageViewWithoutRevision stepId revision =
 
                 freedLocal =
                     List.sum (List.map (\item -> min item.local item.frees) removed)
+
+                updatedCapacity =
+                    Maybe.map
+                        (\capacity ->
+                            if capacity.kind == Model.CapacityQuota then
+                                case capacity.usedBytes of
+                                    Just used ->
+                                        let
+                                            nextUsed =
+                                                max 0 (used - freedLocal)
+                                        in
+                                        { capacity
+                                            | usedBytes = Just nextUsed
+                                            , availableBytes = max 0 (capacity.totalBytes - nextUsed)
+                                        }
+
+                                    Nothing ->
+                                        capacity
+
+                            else
+                                capacity
+                        )
+                        view.capacity
             in
             { view
                 | revisions = remaining
                 , local = max 0 (view.local - freedLocal)
                 , cold = List.sum (List.map .cold remaining)
+                , capacity = updatedCapacity
                 , revisionCount = List.length remaining
             }
         )
