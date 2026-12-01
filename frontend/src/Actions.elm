@@ -5875,6 +5875,7 @@ toggleStatusBar =
         |> Flow.seq (Flow.setAll statusBarScrollTop 0)
         |> Flow.seq (Flow.setAll storageOpen False)
         |> Flow.seq (Flow.setAll storageDeleteArmed Set.empty)
+        |> Flow.seq (Flow.setAll storageHelpOpen False)
 
 
 storagePanelId : String
@@ -5916,11 +5917,76 @@ closeStoragePanel =
                 if Model.getStorageOpen model then
                     Flow.setAll storageOpen False
                         |> Flow.seq (Flow.setAll storageDeleteArmed Set.empty)
+                        |> Flow.seq (Flow.setAll storageHelpOpen False)
                         |> Flow.seq (Flow.attemptTask (Dom.focus storageTriggerId))
 
                 else
                     Flow.pure ()
             )
+
+
+escapeStoragePanel : Flow Model ()
+escapeStoragePanel =
+    Flow.get
+        |> Flow.andThen
+            (\model ->
+                if not (Set.isEmpty (Model.getStorageDeleteArmed model)) then
+                    Flow.setAll storageDeleteArmed Set.empty
+
+                else if Model.getStorageHelpOpen model then
+                    Flow.setAll storageHelpOpen False
+
+                else
+                    closeStoragePanel
+            )
+
+
+refreshStorage : Flow Model ()
+refreshStorage =
+    loadStorage
+
+
+setStorageQuery : String -> Flow Model ()
+setStorageQuery =
+    Flow.setAll storageQuery
+
+
+setStorageSort : Model.StorageSort -> Flow Model ()
+setStorageSort =
+    Flow.setAll storageSort
+
+
+setStorageFilter : Model.StorageFilter -> Flow Model ()
+setStorageFilter =
+    Flow.setAll storageFilter
+
+
+clearStorageFilters : Flow Model ()
+clearStorageFilters =
+    Flow.setAll storageQuery ""
+        |> Flow.seq (Flow.setAll storageFilter Model.FilterStorageAll)
+
+
+toggleStorageHelp : Flow Model ()
+toggleStorageHelp =
+    Flow.over storageHelpOpen not
+
+
+disarmStorageDelete : Model.StorageRevision -> Flow Model ()
+disarmStorageDelete revision =
+    Flow.over storageDeleteArmed (Set.remove (Model.storageRevisionKey revision))
+
+
+toggleAllStorageSteps : List Int -> Flow Model ()
+toggleAllStorageSteps visibleStepIds =
+    Flow.over storageExpandedSteps
+        (\expanded ->
+            if List.all (\stepId -> Set.member stepId expanded) visibleStepIds then
+                List.foldl Set.remove expanded visibleStepIds
+
+            else
+                List.foldl Set.insert expanded visibleStepIds
+        )
 
 
 loadStorage : Flow Model ()
@@ -6021,14 +6087,17 @@ storageViewWithoutRevision stepId revision =
     ApiData.map
         (\view ->
             let
-                remaining =
-                    List.filter
-                        (\candidate -> candidate.step /= stepId || candidate.revision /= revision)
+                ( removed, remaining ) =
+                    List.partition
+                        (\candidate -> candidate.step == stepId && candidate.revision == revision)
                         view.revisions
+
+                freedLocal =
+                    List.sum (List.map (\item -> min item.local item.frees) removed)
             in
             { view
                 | revisions = remaining
-                , local = List.sum (List.map .local remaining)
+                , local = max 0 (view.local - freedLocal)
                 , cold = List.sum (List.map .cold remaining)
                 , revisionCount = List.length remaining
             }

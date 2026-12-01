@@ -6,7 +6,7 @@ import Api.ApiData as ApiData exposing (ApiData)
 import Dict exposing (Dict)
 import Flow exposing (Flow)
 import Html exposing (Html)
-import Html.Attributes exposing (action, attribute, autofocus, class, classList, disabled, href, id, method, rel, style, target, title, type_)
+import Html.Attributes exposing (action, attribute, autofocus, class, classList, disabled, href, id, method, placeholder, rel, selected, style, target, title, type_, value)
 import Html.Events as Events
 import Html.Extra as Html
 import Html.Keyed
@@ -14,7 +14,7 @@ import Html.Lazy
 import Iso8601
 import Json.Decode as Decode
 import List.Extra as List
-import Model.Core as Model exposing (BackendConnection(..), ClusterStatus(..), Model, StorageBlocker(..), StorageCapacity, StorageKind(..), StorageRevision, StorageState(..), StorageView, TrayState(..), TrayStep)
+import Model.Core as Model exposing (BackendConnection(..), ClusterStatus(..), Model, StorageBlocker(..), StorageCapacity, StorageFilter(..), StorageKind(..), StorageRevision, StorageSort(..), StorageState(..), StorageView, TrayState(..), TrayStep)
 import Model.Lenses exposing (loadedProjects, route, toastHistory)
 import Model.Lib exposing (canonicalNamePath, canonicalPathNames, rootProjectName)
 import Route
@@ -1121,6 +1121,21 @@ storageMeter snapshot =
 
 viewStoragePanel : Model -> Html (Flow Model ())
 viewStoragePanel model =
+    let
+        snapshotMaybe =
+            ApiData.toMaybe (Model.getStorageView model)
+
+        refreshing =
+            case Model.getStorageView model of
+                ApiData.Loading _ ->
+                    True
+
+                _ ->
+                    False
+
+        helpOpen =
+            Model.getStorageHelpOpen model
+    in
     Html.section
         [ class "status-bar__panel storage-panel"
         , id Actions.storagePanelId
@@ -1132,7 +1147,6 @@ viewStoragePanel model =
         [ Html.div [ class "storage-panel__header" ]
             [ iconCustom False "hard_drive" [ attribute "aria-hidden" "true" ]
             , Html.strong [ id "storage-panel-title" ] [ Html.text "Storage" ]
-            , Html.viewMaybe viewStorageUsage (ApiData.toMaybe (Model.getStorageView model))
             , Html.span [ class "storage-panel__updated" ]
                 [ Html.viewMaybe
                     (\snapshot ->
@@ -1142,17 +1156,41 @@ viewStoragePanel model =
                             ]
                             [ Html.text ("Checked " ++ Time.Distance.inWords snapshot.updatedAt (Model.getNow model)) ]
                     )
-                    (ApiData.toMaybe (Model.getStorageView model))
+                    snapshotMaybe
                 ]
-            , Html.button
-                [ class "icon-btn"
-                , type_ "button"
-                , Events.onClick Actions.toggleStoragePanel
-                , title "Close storage"
-                , attribute "aria-label" "Close storage"
+            , Html.div [ class "storage-panel__header-actions" ]
+                [ Html.button
+                    [ class "icon-btn storage-panel__header-btn"
+                    , classList [ ( "storage-panel__refresh--spinning", refreshing ) ]
+                    , type_ "button"
+                    , disabled refreshing
+                    , Events.onClick Actions.refreshStorage
+                    , title "Refresh storage usage"
+                    , attribute "aria-label" "Refresh storage usage"
+                    ]
+                    [ iconCustom False "refresh" [ attribute "aria-hidden" "true" ] ]
+                , Html.button
+                    [ class "icon-btn storage-panel__header-btn"
+                    , classList [ ( "storage-panel__header-btn--active", helpOpen ) ]
+                    , type_ "button"
+                    , Events.onClick Actions.toggleStorageHelp
+                    , title "How storage space is measured"
+                    , attribute "aria-label" "How storage space is measured"
+                    , attribute "aria-expanded" (boolText helpOpen)
+                    , attribute "aria-controls" "storage-panel-help"
+                    ]
+                    [ iconCustom False "info" [ attribute "aria-hidden" "true" ] ]
+                , Html.button
+                    [ class "icon-btn storage-panel__header-btn"
+                    , type_ "button"
+                    , Events.onClick Actions.closeStoragePanel
+                    , title "Close storage"
+                    , attribute "aria-label" "Close storage"
+                    ]
+                    [ iconCustom False "close" [ attribute "aria-hidden" "true" ] ]
                 ]
-                [ iconCustom False "close" [ attribute "aria-hidden" "true" ] ]
             ]
+        , Html.viewMaybe viewStorageUsage snapshotMaybe
         , case Model.getStorageView model of
             ApiData.Success snapshot ->
                 viewStorageContent model snapshot
@@ -1177,7 +1215,7 @@ storagePanelEscapeDecoder =
         |> Decode.andThen
             (\key ->
                 if key == "Escape" then
-                    Decode.succeed ( Actions.closeStoragePanel, True )
+                    Decode.succeed ( Actions.escapeStoragePanel, True )
 
                 else
                     Decode.fail "Not Escape"
@@ -1187,75 +1225,306 @@ storagePanelEscapeDecoder =
 viewStorageContent : Model -> StorageView -> Html (Flow Model ())
 viewStorageContent model snapshot =
     let
+        stepRoutes =
+            storageStepRoutes model
+
+        allGroups =
+            summarizeAllStorageGroups stepRoutes snapshot
+
         groups =
-            storageGroups snapshot
+            filterAndSortStorageGroups
+                (Model.getStorageQuery model)
+                (Model.getStorageFilter model)
+                (Model.getStorageSort model)
+                allGroups
+
+        hasFilters =
+            not (String.isEmpty (String.trim (Model.getStorageQuery model)))
+                || Model.getStorageFilter model /= FilterStorageAll
+
+        bodyEntry =
+            if List.isEmpty snapshot.revisions then
+                ( "empty"
+                , Html.div [ class "storage-panel__empty" ]
+                    [ Html.text
+                        (if snapshot.scanning then
+                            "Looking for step outputs…"
+
+                         else
+                            "No step outputs are on this server."
+                        )
+                    ]
+                )
+
+            else if List.isEmpty groups then
+                ( "empty-filtered"
+                , Html.div [ class "storage-panel__empty storage-panel__empty--filtered" ]
+                    [ Html.span [] [ Html.text "No matching steps or revisions." ]
+                    , Html.button
+                        [ class "btn storage-panel__clear-btn"
+                        , type_ "button"
+                        , Events.onClick Actions.clearStorageFilters
+                        ]
+                        [ Html.text "Clear filters" ]
+                    ]
+                )
+
+            else
+                ( "list"
+                , Html.div
+                    [ classList
+                        [ ( "storage-panel__list", True )
+                        , ( "storage-panel__list--cold", snapshot.coldConfigured )
+                        ]
+                    ]
+                    [ Html.div [ class "storage-panel__columns" ]
+                        ([ Html.span [] [ Html.text "Step / revision" ]
+                         , Html.span [ class "storage-panel__size" ] [ Html.text "Local" ]
+                         ]
+                            ++ (if snapshot.coldConfigured then
+                                    [ Html.span [ class "storage-panel__size" ] [ Html.text "Cold" ] ]
+
+                                else
+                                    []
+                               )
+                            ++ [ Html.span [ class "storage-panel__actions-col" ] [ Html.text "Actions" ] ]
+                        )
+                    , Html.Keyed.node "div"
+                        [ class "storage-panel__rows"
+                        , attribute "role" "list"
+                        ]
+                        (List.map
+                            (\group ->
+                                ( String.fromInt group.stepId
+                                , viewStorageGroup model snapshot.coldConfigured stepRoutes (Model.getStorageExpandedSteps model) group
+                                )
+                            )
+                            groups
+                        )
+                    ]
+                )
+
+        sections =
+            [ if Model.getStorageHelpOpen model then
+                Just ( "help", viewStorageHelp snapshot.coldConfigured )
+
+              else
+                Nothing
+            , if snapshot.scanning then
+                Just ( "scan", viewStorageScan snapshot )
+
+              else
+                Nothing
+            , Maybe.map
+                (\message ->
+                    ( "notice"
+                    , Html.div [ class "storage-panel__notice storage-panel__notice--error" ] [ Html.text message ]
+                    )
+                )
+                snapshot.error
+            , Just
+                ( "live"
+                , Html.div
+                    [ class "storage-panel__live"
+                    , attribute "role" "status"
+                    , attribute "aria-live" "polite"
+                    , attribute "aria-atomic" "true"
+                    ]
+                    [ Html.text (storageLiveStatus snapshot (Model.getStorageMoving model)) ]
+                )
+            , if not (List.isEmpty snapshot.revisions) then
+                Just ( "toolbar", viewStorageToolbar model snapshot.coldConfigured (List.sum (List.map .issueCount allGroups)) groups )
+
+              else
+                Nothing
+            , Just bodyEntry
+            , Just ( "foot", viewStorageFooter snapshot hasFilters (List.length groups) (List.length allGroups) )
+            ]
+    in
+    Html.Keyed.node "div"
+        [ class "storage-panel__content" ]
+        (List.filterMap identity sections)
+
+
+viewStorageHelp : Bool -> Html msg
+viewStorageHelp coldConfigured =
+    Html.div
+        [ id "storage-panel-help"
+        , class "storage-panel__help"
+        ]
+        (Html.p []
+            [ Html.strong [] [ Html.text "Warm / Quota: " ]
+            , Html.text "Everything this notebook keeps locally (step outputs, uploads, downloads, certificates, and tools). Row sizes count outputs beyond inputs; paths shared across steps show on each row, and \"frees\" notes what deleting that revision alone reclaims."
+            ]
+            :: (if coldConfigured then
+                    [ Html.p []
+                        [ Html.strong [] [ Html.text "Cold storage: " ]
+                        , Html.text "Freeze moves local outputs to cold storage to free space on this server. Frozen outputs stay listed and must be rewarmed before they can be opened or run."
+                        ]
+                    ]
+
+                else
+                    []
+               )
+        )
+
+
+viewStorageToolbar : Model -> Bool -> Int -> List StorageGroup -> Html (Flow Model ())
+viewStorageToolbar model coldConfigured issueCount visibleGroups =
+    let
+        query =
+            Model.getStorageQuery model
+
+        activeFilter =
+            Model.getStorageFilter model
+
+        activeSort =
+            Model.getStorageSort model
 
         expandedSteps =
             Model.getStorageExpandedSteps model
 
-        stepRoutes =
-            storageStepRoutes model
+        visibleStepIds =
+            List.map .stepId visibleGroups
+
+        allExpanded =
+            not (List.isEmpty visibleStepIds)
+                && List.all (\stepId -> Set.member stepId expandedSteps) visibleStepIds
+
+        filterButton target label countBadge =
+            Html.button
+                [ class "storage-panel__filter-btn"
+                , classList [ ( "storage-panel__filter-btn--active", activeFilter == target ) ]
+                , type_ "button"
+                , attribute "aria-pressed" (boolText (activeFilter == target))
+                , Events.onClick (Actions.setStorageFilter target)
+                ]
+                (Html.text label
+                    :: (case countBadge of
+                            Just count ->
+                                [ Html.span [ class "storage-panel__filter-count" ] [ Html.text (String.fromInt count) ] ]
+
+                            Nothing ->
+                                []
+                       )
+                )
+
+        decodeSort selectedValue =
+            case selectedValue of
+                "frees" ->
+                    SortStorageFrees
+
+                "newest" ->
+                    SortStorageNewest
+
+                "revisions" ->
+                    SortStorageRevisions
+
+                _ ->
+                    SortStorageSize
     in
-    Html.div [ class "storage-panel__content" ]
-        [ viewStorageScan snapshot
-        , Html.viewMaybe
-            (\message -> Html.div [ class "storage-panel__notice storage-panel__notice--error" ] [ Html.text message ])
-            snapshot.error
-        , Html.div
-            [ class "storage-panel__live"
-            , attribute "role" "status"
-            , attribute "aria-live" "polite"
-            , attribute "aria-atomic" "true"
+    Html.div [ class "storage-panel__toolbar" ]
+        [ Html.div [ class "storage-panel__search" ]
+            [ iconCustom False "search" [ class "storage-panel__search-icon", attribute "aria-hidden" "true" ]
+            , Html.input
+                [ class "storage-panel__search-input"
+                , type_ "search"
+                , value query
+                , placeholder "Filter steps, #id, or commit…"
+                , attribute "aria-label" "Filter steps, IDs, or commit hashes"
+                , Events.onInput Actions.setStorageQuery
+                ]
+                []
+            , Html.viewIf (not (String.isEmpty query)) <|
+                Html.button
+                    [ class "icon-btn storage-panel__search-clear"
+                    , type_ "button"
+                    , Events.onClick (Actions.setStorageQuery "")
+                    , title "Clear filter"
+                    , attribute "aria-label" "Clear filter"
+                    ]
+                    [ iconCustom False "close" [ attribute "aria-hidden" "true" ] ]
             ]
-            [ Html.text (storageLiveStatus snapshot (Model.getStorageMoving model)) ]
-        , if List.isEmpty snapshot.revisions then
-            Html.div [ class "storage-panel__empty" ]
-                [ Html.text
-                    (if snapshot.scanning then
-                        "Looking for step outputs…"
+        , Html.div
+            [ class "storage-panel__filters"
+            , attribute "role" "group"
+            , attribute "aria-label" "Filter by storage state"
+            ]
+            ([ filterButton FilterStorageAll "All" Nothing
+             , filterButton FilterStorageLocal "Local" Nothing
+             ]
+                ++ (if coldConfigured then
+                        [ filterButton FilterStorageCold "Cold" Nothing ]
+
+                    else
+                        []
+                   )
+                ++ [ filterButton FilterStorageIssues
+                        "Issues"
+                        (if issueCount > 0 then
+                            Just issueCount
+
+                         else
+                            Nothing
+                        )
+                   ]
+            )
+        , Html.div [ class "storage-panel__toolbar-end" ]
+            [ Html.select
+                [ class "storage-panel__sort"
+                , attribute "aria-label" "Sort steps"
+                , Events.onInput (decodeSort >> Actions.setStorageSort)
+                ]
+                [ Html.option [ value "size", selected (activeSort == SortStorageSize) ] [ Html.text "Largest" ]
+                , Html.option [ value "frees", selected (activeSort == SortStorageFrees) ] [ Html.text "Reclaimable" ]
+                , Html.option [ value "newest", selected (activeSort == SortStorageNewest) ] [ Html.text "Newest" ]
+                , Html.option [ value "revisions", selected (activeSort == SortStorageRevisions) ] [ Html.text "Most revisions" ]
+                ]
+            , Html.button
+                [ class "icon-btn storage-panel__expand-all"
+                , type_ "button"
+                , disabled (List.isEmpty visibleStepIds)
+                , Events.onClick (Actions.toggleAllStorageSteps visibleStepIds)
+                , title
+                    (if allExpanded then
+                        "Collapse all steps"
 
                      else
-                        "No step outputs are on this server."
+                        "Expand all steps"
                     )
-                ]
+                , attribute "aria-label"
+                    (if allExpanded then
+                        "Collapse all visible steps"
 
-          else
-            Html.div
-                [ classList
-                    [ ( "storage-panel__list", True )
-                    , ( "storage-panel__list--cold", snapshot.coldConfigured )
-                    ]
+                     else
+                        "Expand all visible steps"
+                    )
                 ]
-                [ Html.div [ class "storage-panel__columns" ]
-                    ([ Html.span [] [ Html.text "Step / revision" ]
-                     , Html.span [ class "storage-panel__size" ] [ Html.text "Local" ]
-                     ]
-                        ++ (if snapshot.coldConfigured then
-                                [ Html.span [ class "storage-panel__size" ] [ Html.text "Cold" ]
-                                , Html.span [] []
-                                ]
+                [ iconCustom False
+                    (if allExpanded then
+                        "unfold_less"
 
-                            else
-                                []
-                           )
+                     else
+                        "unfold_more"
                     )
-                , Html.div [ class "storage-panel__rows", attribute "role" "list" ]
-                    (List.map
-                        (viewStorageGroup model snapshot.coldConfigured stepRoutes expandedSteps)
-                        groups
-                    )
+                    [ attribute "aria-hidden" "true" ]
                 ]
-        , viewStorageFooter snapshot (List.length groups)
+            ]
         ]
 
 
 viewStorageUsage : StorageView -> Html msg
 viewStorageUsage snapshot =
-    Html.div [ class "storage-panel__usage" ]
-        [ viewStorageWarmTier snapshot
-        , Html.viewIf snapshot.coldConfigured <|
-            viewStorageColdTier snapshot
-        ]
+    Html.Keyed.node "div"
+        [ class "storage-panel__tiers" ]
+        (( "warm", viewStorageWarmTier snapshot )
+            :: (if snapshot.coldConfigured then
+                    [ ( "cold", viewStorageColdTier snapshot ) ]
+
+                else
+                    []
+               )
+        )
 
 
 viewStorageWarmTier : StorageView -> Html msg
@@ -1278,8 +1547,16 @@ viewStorageWarmTier snapshot =
         shown =
             Maybe.withDefault local quotaUsed
 
-        keptDescription =
-            "Everything this notebook stores: step outputs, uploaded and downloaded files, certificates and the tools they need."
+        isQuota =
+            Maybe.map (.kind >> (==) Model.CapacityQuota) snapshot.capacity
+                |> Maybe.withDefault False
+
+        tierLabel =
+            if isQuota then
+                "Quota"
+
+            else
+                "Warm"
 
         summary =
             case snapshot.capacity of
@@ -1296,15 +1573,15 @@ viewStorageWarmTier snapshot =
                         Model.formatStorageSize local
                             ++ " kept by this notebook · "
                             ++ capacityRemainderString capacity
-                            ++ ". "
-                            ++ keptDescription
 
                 Nothing ->
-                    Model.formatStorageSize local ++ " kept by this notebook. " ++ keptDescription
+                    Model.formatStorageSize local ++ " kept by this notebook"
     in
     Html.div [ class "storage-panel__tier", title summary ]
-        (Html.strong [] [ Html.text (Model.formatStorageSize shown) ]
-            :: (case snapshot.capacity of
+        ([ Html.span [ class "storage-panel__tier-label" ] [ Html.text tierLabel ]
+         , Html.strong [] [ Html.text (Model.formatStorageSize shown) ]
+         ]
+            ++ (case snapshot.capacity of
                     Just capacity ->
                         [ viewStorageCapacityBar False capacity shown
                         , Html.span [ class "storage-panel__remainder" ] [ Html.text (capacityRemainderShort capacity) ]
@@ -1312,6 +1589,14 @@ viewStorageWarmTier snapshot =
 
                     Nothing ->
                         []
+               )
+            ++ (if isQuota && shown /= local then
+                    [ Html.span [ class "storage-panel__tier-note" ]
+                        [ Html.text ("(" ++ Model.formatStorageSize local ++ " notebook)") ]
+                    ]
+
+                else
+                    []
                )
         )
 
@@ -1329,10 +1614,10 @@ viewStorageColdTier snapshot =
                         Nothing ->
                             ""
                    )
-                ++ ". Freeze moves outputs to cold storage to free space on this server. Frozen files stay listed and must be rewarmed before they can be opened or run."
     in
     Html.div [ class "storage-panel__tier storage-panel__tier--cold", title summary ]
         ([ iconCustom False "ac_unit" [ attribute "aria-hidden" "true" ]
+         , Html.span [ class "storage-panel__tier-label" ] [ Html.text "Cold" ]
          , Html.strong [] [ Html.text (Model.formatStorageSize snapshot.cold) ]
          ]
             ++ (case snapshot.coldCapacity of
@@ -1406,29 +1691,28 @@ capacityRemainderString capacity =
 
 viewStorageScan : StorageView -> Html msg
 viewStorageScan snapshot =
-    Html.viewIf snapshot.scanning <|
-        Html.div [ class "storage-panel__scan" ]
-            [ Html.div [ class "storage-panel__scan-line" ]
+    Html.div [ class "storage-panel__scan" ]
+        [ Html.div [ class "storage-panel__scan-line" ]
+            [ Html.text
+                ("Scanning history: "
+                    ++ String.fromInt snapshot.scanned
+                    ++ " of "
+                    ++ String.fromInt snapshot.history
+                    ++ " commits"
+                )
+            , Html.span [ class "storage-panel__scan-value" ]
                 [ Html.text
-                    ("Scanning history: "
-                        ++ String.fromInt snapshot.scanned
-                        ++ " of "
-                        ++ String.fromInt snapshot.history
-                        ++ " commits"
-                    )
-                , Html.span [ class "storage-panel__scan-value" ]
-                    [ Html.text
-                        (if snapshot.history > 0 then
-                            String.fromInt (ratioPercent snapshot.scanned snapshot.history) ++ "%"
+                    (if snapshot.history > 0 then
+                        String.fromInt (ratioPercent snapshot.scanned snapshot.history) ++ "%"
 
-                         else
-                            "…"
-                        )
-                    ]
+                     else
+                        "…"
+                    )
                 ]
-            , Html.div [ class "storage-panel__scan-bar", attribute "aria-hidden" "true" ]
-                [ Html.span [ style "width" (String.fromInt (ratioPercent snapshot.scanned snapshot.history) ++ "%") ] [] ]
             ]
+        , Html.div [ class "storage-panel__scan-bar", attribute "aria-hidden" "true" ]
+            [ Html.span [ style "width" (String.fromInt (ratioPercent snapshot.scanned snapshot.history) ++ "%") ] [] ]
+        ]
 
 
 storageLiveStatus : StorageView -> Set String -> String
@@ -1506,15 +1790,25 @@ storageLiveStatus snapshot moving =
     String.trim (scan ++ freezeStatus ++ rewarmStatus ++ deleteStatus)
 
 
-viewStorageFooter : StorageView -> Int -> Html msg
-viewStorageFooter snapshot stepCount =
+viewStorageFooter : StorageView -> Bool -> Int -> Int -> Html msg
+viewStorageFooter snapshot hasFilters shownStepCount totalStepCount =
+    let
+        summary =
+            if hasFilters && shownStepCount /= totalStepCount then
+                "Showing "
+                    ++ storageCount shownStepCount "step" "steps"
+                    ++ " of "
+                    ++ storageCount totalStepCount "step" "steps"
+                    ++ " · "
+                    ++ storageCount snapshot.revisionCount "revision" "revisions"
+
+            else
+                storageCount totalStepCount "step" "steps"
+                    ++ " · "
+                    ++ storageCount snapshot.revisionCount "revision" "revisions"
+    in
     Html.div [ class "storage-panel__foot" ]
-        [ Html.text
-            (storageCount stepCount "step" "steps"
-                ++ " · "
-                ++ storageCount snapshot.revisionCount "revision" "revisions"
-            )
-        ]
+        [ Html.text summary ]
 
 
 storageCount : Int -> String -> String -> String
@@ -1525,18 +1819,24 @@ storageCount count singular plural =
 type alias StorageGroup =
     { stepId : Int
     , name : String
+    , removed : Bool
     , local : Int
     , cold : Int
+    , maxFrees : Int
+    , newestCommittedAt : Int
+    , totalRevisionCount : Int
     , revisionCount : Int
     , localRevisionCount : Int
+    , coldRevisionCount : Int
+    , issueCount : Int
     , movableLocal : Int
     , blocked : Maybe StorageBlocker
     , revisions : List StorageRevision
     }
 
 
-storageGroups : StorageView -> List StorageGroup
-storageGroups snapshot =
+summarizeAllStorageGroups : Dict Int Route.Route -> StorageView -> List StorageGroup
+summarizeAllStorageGroups stepRoutes snapshot =
     let
         revisionsByStep =
             List.foldr
@@ -1551,20 +1851,112 @@ storageGroups snapshot =
                 snapshot.revisions
     in
     Dict.toList revisionsByStep
-        |> List.map (\( stepId, revisions ) -> summarizeStorageGroup stepId revisions)
-        |> List.sortWith compareStorageGroups
+        |> List.map (\( stepId, revisions ) -> summarizeStorageGroup stepRoutes stepId (List.length revisions) revisions)
 
 
-summarizeStorageGroup : Int -> List StorageRevision -> StorageGroup
-summarizeStorageGroup stepId revisions =
+filterAndSortStorageGroups : String -> StorageFilter -> StorageSort -> List StorageGroup -> List StorageGroup
+filterAndSortStorageGroups rawQuery filterMode sortMode groups =
     let
+        tokens =
+            String.words (String.toLower (String.trim rawQuery))
+    in
+    groups
+        |> List.filterMap (filterStorageGroup tokens filterMode)
+        |> List.sortWith (compareStorageGroups sortMode)
+
+
+filterStorageGroup : List String -> StorageFilter -> StorageGroup -> Maybe StorageGroup
+filterStorageGroup tokens filterMode group =
+    let
+        stepMatchesTokens =
+            List.all
+                (\token ->
+                    String.contains token (String.toLower group.name)
+                        || String.contains token ("#" ++ String.fromInt group.stepId)
+                )
+                tokens
+
+        matchesRevision revision =
+            let
+                stateMatches =
+                    case filterMode of
+                        FilterStorageAll ->
+                            True
+
+                        FilterStorageLocal ->
+                            revision.state == StorageLocal || revision.state == StorageOffloading
+
+                        FilterStorageCold ->
+                            revision.state == StorageCold || revision.state == StorageOnloading
+
+                        FilterStorageIssues ->
+                            storageRevisionHasIssue revision
+
+                queryMatches =
+                    stepMatchesTokens
+                        || List.all
+                            (\token ->
+                                String.contains token (String.toLower revision.name)
+                                    || String.contains token (String.toLower revision.revision)
+                                    || String.contains token (String.toLower group.name)
+                                    || String.contains token ("#" ++ String.fromInt group.stepId)
+                            )
+                            tokens
+            in
+            stateMatches && queryMatches
+
+        filteredRevisions =
+            List.filter matchesRevision group.revisions
+    in
+    if List.isEmpty filteredRevisions then
+        Nothing
+
+    else if List.length filteredRevisions == List.length group.revisions then
+        Just group
+
+    else
+        Just (rebuildStorageGroup group filteredRevisions)
+
+
+storageRevisionHasIssue : StorageRevision -> Bool
+storageRevisionHasIssue revision =
+    revision.state == StorageFailed || revision.error /= Nothing || revision.blocked /= Nothing
+
+
+rebuildStorageGroup : StorageGroup -> List StorageRevision -> StorageGroup
+rebuildStorageGroup original revisions =
+    let
+        movableRevisions =
+            List.filter storageRevisionMovable revisions
+    in
+    { original
+        | local = List.sum (List.map .local revisions)
+        , cold = List.sum (List.map .cold revisions)
+        , maxFrees = List.maximum (List.map .frees revisions) |> Maybe.withDefault 0
+        , newestCommittedAt = List.maximum (List.map (.committedAt >> Time.posixToMillis) revisions) |> Maybe.withDefault 0
+        , revisionCount = List.length revisions
+        , localRevisionCount = List.length movableRevisions
+        , coldRevisionCount = List.length (List.filter (\revision -> revision.state == StorageCold) revisions)
+        , issueCount = List.length (List.filter storageRevisionHasIssue revisions)
+        , movableLocal = List.sum (List.map .local movableRevisions)
+        , blocked = List.filterMap .blocked revisions |> List.head
+        , revisions = revisions
+    }
+
+
+summarizeStorageGroup : Dict Int Route.Route -> Int -> Int -> List StorageRevision -> StorageGroup
+summarizeStorageGroup stepRoutes stepId totalCount rawRevisions =
+    let
+        revisions =
+            List.sortWith compareStorageRevisions rawRevisions
+
         name =
             case List.filterMap .currentName revisions |> List.find (\current -> not (String.isEmpty (String.trim current))) of
                 Just current ->
                     current
 
                 Nothing ->
-                    case List.maximumBy (\revision -> ( Time.posixToMillis revision.committedAt, revision.revision )) revisions of
+                    case List.head revisions of
                         Just newest ->
                             if String.isEmpty (String.trim newest.name) then
                                 "Step " ++ String.fromInt stepId
@@ -1575,19 +1967,44 @@ summarizeStorageGroup stepId revisions =
                         Nothing ->
                             "Step " ++ String.fromInt stepId
 
+        removed =
+            not (Dict.member stepId stepRoutes)
+                && List.all (.currentName >> (==) Nothing) revisions
+
         movableRevisions =
             List.filter storageRevisionMovable revisions
     in
     { stepId = stepId
     , name = name
+    , removed = removed
     , local = List.sum (List.map .local revisions)
     , cold = List.sum (List.map .cold revisions)
+    , maxFrees = List.maximum (List.map .frees revisions) |> Maybe.withDefault 0
+    , newestCommittedAt = List.maximum (List.map (.committedAt >> Time.posixToMillis) revisions) |> Maybe.withDefault 0
+    , totalRevisionCount = totalCount
     , revisionCount = List.length revisions
     , localRevisionCount = List.length movableRevisions
+    , coldRevisionCount = List.length (List.filter (\revision -> revision.state == StorageCold) revisions)
+    , issueCount = List.length (List.filter storageRevisionHasIssue revisions)
     , movableLocal = List.sum (List.map .local movableRevisions)
     , blocked = List.filterMap .blocked revisions |> List.head
     , revisions = revisions
     }
+
+
+compareStorageRevisions : StorageRevision -> StorageRevision -> Order
+compareStorageRevisions first second =
+    case compare (Time.posixToMillis second.committedAt) (Time.posixToMillis first.committedAt) of
+        EQ ->
+            case compare (max second.local second.cold) (max first.local first.cold) of
+                EQ ->
+                    compare first.revision second.revision
+
+                order ->
+                    order
+
+        order ->
+            order
 
 
 storageRevisionRewarmable : StorageRevision -> Bool
@@ -1600,13 +2017,33 @@ storageRevisionMovable revision =
     revision.state == StorageLocal
 
 
-compareStorageGroups : StorageGroup -> StorageGroup -> Order
-compareStorageGroups first second =
-    case compare (largerTier second) (largerTier first) of
+compareStorageGroups : StorageSort -> StorageGroup -> StorageGroup -> Order
+compareStorageGroups sortMode first second =
+    let
+        primary =
+            case sortMode of
+                SortStorageSize ->
+                    compare (largerTier second) (largerTier first)
+
+                SortStorageFrees ->
+                    compare second.maxFrees first.maxFrees
+
+                SortStorageNewest ->
+                    compare second.newestCommittedAt first.newestCommittedAt
+
+                SortStorageRevisions ->
+                    compare second.revisionCount first.revisionCount
+    in
+    case primary of
         EQ ->
-            case compare (second.local + second.cold) (first.local + first.cold) of
+            case compare (largerTier second) (largerTier first) of
                 EQ ->
-                    compare first.stepId second.stepId
+                    case compare (second.local + second.cold) (first.local + first.cold) of
+                        EQ ->
+                            compare first.stepId second.stepId
+
+                        order ->
+                            order
 
                 order ->
                     order
@@ -1631,13 +2068,19 @@ viewStorageGroup model coldConfigured stepRoutes expandedSteps group =
     in
     Html.div [ class "storage-panel__group", attribute "role" "listitem" ]
         [ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group
-        , Html.div
+        , Html.Keyed.node "div"
             [ id childrenId
             , class "storage-panel__children"
             , attribute "role" "list"
             ]
             (if expanded then
-                List.map (viewStorageRow model coldConfigured stepRoutes group.name) group.revisions
+                List.indexedMap
+                    (\index revision ->
+                        ( Model.storageRevisionKey revision
+                        , viewStorageRow model coldConfigured stepRoutes group.name (index == 0 && group.totalRevisionCount > 1 && not group.removed) revision
+                        )
+                    )
+                    group.revisions
 
              else
                 []
@@ -1682,77 +2125,116 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group =
         progressFor label revisions =
             storageProgress label (List.sum (List.map .done revisions)) (List.sum (List.map .total revisions))
 
-        transferProgress =
+        actionEntries =
             (if List.isEmpty freezingRevisions then
                 []
 
              else
-                [ progressFor "Freezing" freezingRevisions ]
+                [ ( "progress-freeze", progressFor "Freezing" freezingRevisions ) ]
             )
                 ++ (if List.isEmpty rewarmingRevisions then
                         []
 
                     else
-                        [ progressFor "Rewarming" rewarmingRevisions ]
+                        [ ( "progress-rewarm", progressFor "Rewarming" rewarmingRevisions ) ]
+                   )
+                ++ (if coldConfigured && rewarmCount > 0 then
+                        [ ( "rewarm"
+                          , Html.button
+                                [ class "icon-btn storage-panel__rev-action storage-panel__rev-action--rewarm"
+                                , classList [ ( "storage-panel__rev-action--starting", rewarming ) ]
+                                , type_ "button"
+                                , disabled (rewarming || busy || group.blocked /= Nothing)
+                                , Events.onClick (Actions.storageRewarmStepRevisions group.stepId)
+                                , title
+                                    ("Rewarm "
+                                        ++ storageCount rewarmCount "cold revision" "cold revisions"
+                                        ++ " ("
+                                        ++ Model.formatStorageSize rewarmColdBytes
+                                        ++ ")."
+                                    )
+                                , attribute "aria-label"
+                                    (if rewarming then
+                                        "Rewarming " ++ storageCount rewarmCount "cold revision" "cold revisions"
+
+                                     else
+                                        "Rewarm " ++ storageCount rewarmCount "cold revision" "cold revisions"
+                                    )
+                                , attribute "aria-describedby" blockedId
+                                ]
+                                [ iconCustom False "mode_heat" [ attribute "aria-hidden" "true" ] ]
+                          )
+                        ]
+
+                    else
+                        []
+                   )
+                ++ (if coldConfigured && group.localRevisionCount > 0 then
+                        [ ( "freeze"
+                          , Html.button
+                                [ class "icon-btn storage-panel__rev-action storage-panel__rev-action--freeze"
+                                , classList [ ( "storage-panel__rev-action--starting", starting ) ]
+                                , type_ "button"
+                                , disabled (starting || busy || group.blocked /= Nothing)
+                                , Events.onClick (Actions.confirmStorageStepOffload group.stepId group.name group.movableLocal group.localRevisionCount)
+                                , title
+                                    ("Freeze "
+                                        ++ storageCount group.localRevisionCount "local revision" "local revisions"
+                                        ++ " ("
+                                        ++ Model.formatStorageSize group.movableLocal
+                                        ++ ")."
+                                    )
+                                , attribute "aria-label"
+                                    (if starting then
+                                        "Starting to freeze " ++ storageCount group.localRevisionCount "local revision" "local revisions" ++ " to cold storage"
+
+                                     else
+                                        "Freeze " ++ storageCount group.localRevisionCount "local revision" "local revisions" ++ " to cold storage"
+                                    )
+                                , attribute "aria-describedby" blockedId
+                                ]
+                                [ iconCustom False "ac_unit" [ attribute "aria-hidden" "true" ] ]
+                          )
+                        ]
+
+                    else
+                        []
                    )
 
-        rewarmButton =
-            Html.viewIf (coldConfigured && rewarmCount > 0) <|
-                Html.button
-                    [ class "icon-btn storage-panel__rev-action"
-                    , classList
-                        [ ( "storage-panel__rev-action--starting", rewarming )
-                        , ( "storage-panel__rev-action--rewarm", True )
-                        ]
-                    , type_ "button"
-                    , disabled (rewarming || busy || group.blocked /= Nothing)
-                    , Events.onClick (Actions.storageRewarmStepRevisions group.stepId)
-                    , title
-                        ("Rewarm "
-                            ++ storageCount rewarmCount "cold revision" "cold revisions"
-                            ++ " ("
-                            ++ Model.formatStorageSize rewarmColdBytes
-                            ++ ")."
-                        )
-                    , attribute "aria-label"
-                        (if rewarming then
-                            "Rewarming " ++ storageCount rewarmCount "cold revision" "cold revisions"
+        revisionSummary =
+            if group.revisionCount /= group.totalRevisionCount then
+                String.fromInt group.revisionCount
+                    ++ " of "
+                    ++ storageCount group.totalRevisionCount "revision" "revisions"
 
-                         else
-                            "Rewarm " ++ storageCount rewarmCount "cold revision" "cold revisions"
+            else
+                storageCount group.revisionCount "revision" "revisions"
+
+        tierBreakdown =
+            if coldConfigured && group.coldRevisionCount > 0 then
+                [ Html.span [ class "storage-panel__meta-sep" ] [ Html.text "·" ]
+                , Html.span []
+                    [ Html.text
+                        (String.fromInt group.localRevisionCount
+                            ++ " local, "
+                            ++ String.fromInt group.coldRevisionCount
+                            ++ " cold"
                         )
-                    , attribute "aria-describedby" blockedId
                     ]
-                    [ iconCustom False "mode_heat" [ attribute "aria-hidden" "true" ] ]
+                ]
 
-        moveButton =
-            Html.viewIf (coldConfigured && group.localRevisionCount > 0) <|
-                Html.button
-                    [ class "icon-btn storage-panel__rev-action"
-                    , classList
-                        [ ( "storage-panel__rev-action--starting", starting )
-                        , ( "storage-panel__rev-action--freeze", True )
-                        ]
-                    , type_ "button"
-                    , disabled (starting || busy || group.blocked /= Nothing)
-                    , Events.onClick (Actions.confirmStorageStepOffload group.stepId group.name group.movableLocal group.localRevisionCount)
-                    , title
-                        ("Freeze "
-                            ++ storageCount group.localRevisionCount "local revision" "local revisions"
-                            ++ " ("
-                            ++ Model.formatStorageSize group.movableLocal
-                            ++ ")."
-                        )
-                    , attribute "aria-label"
-                        (if starting then
-                            "Starting to freeze " ++ storageCount group.localRevisionCount "local revision" "local revisions" ++ " to cold storage"
+            else
+                []
 
-                         else
-                            "Freeze " ++ storageCount group.localRevisionCount "local revision" "local revisions" ++ " to cold storage"
-                        )
-                    , attribute "aria-describedby" blockedId
-                    ]
-                    [ iconCustom False "ac_unit" [ attribute "aria-hidden" "true" ] ]
+        issueBadge =
+            if group.issueCount > 0 then
+                [ Html.span [ class "storage-panel__meta-sep" ] [ Html.text "·" ]
+                , Html.span [ class "storage-panel__meta-issue" ]
+                    [ Html.text (storageCount group.issueCount "issue" "issues") ]
+                ]
+
+            else
+                []
     in
     Html.div [ class "storage-panel__step-row" ]
         ([ Html.div [ class "storage-panel__step-main" ]
@@ -1775,24 +2257,34 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group =
                     , Html.span [ class "storage-panel__step-name", title group.name ] [ Html.text group.name ]
                     ]
                 , viewStorageStepId stepRoutes group.stepId
+                , Html.viewIf group.removed <|
+                    Html.span
+                        [ class "storage-panel__badge storage-panel__badge--muted"
+                        , title "This step is no longer in the current notebook."
+                        ]
+                        [ Html.text "Removed" ]
                 ]
             , Html.div [ class "storage-panel__meta" ]
-                [ Html.text (storageCount group.revisionCount "revision" "revisions") ]
+                (Html.span [] [ Html.text revisionSummary ]
+                    :: tierBreakdown
+                    ++ issueBadge
+                )
             , storageBlockedReason group.stepId stepRoutes blockedId group.blocked
             ]
          , Html.span [ class "storage-panel__size" ] [ Html.text (Model.formatStorageSize group.local) ]
          ]
             ++ (if coldConfigured then
-                    [ Html.span [ class "storage-panel__size" ] [ Html.text (Model.formatStorageSize group.cold) ]
-                    , Html.div [ class "storage-panel__action" ]
-                        [ Html.div [ class "storage-panel__rev-actions" ]
-                            (transferProgress ++ [ rewarmButton, moveButton ])
-                        ]
-                    ]
+                    [ Html.span [ class "storage-panel__size" ] [ Html.text (Model.formatStorageSize group.cold) ] ]
 
                 else
                     []
                )
+            ++ [ Html.div [ class "storage-panel__action" ]
+                    [ Html.Keyed.node "div"
+                        [ class "storage-panel__rev-actions" ]
+                        actionEntries
+                    ]
+               ]
         )
 
 
@@ -1850,16 +2342,34 @@ storageKindLabel kind =
             "Upload"
 
 
-viewStorageRow : Model -> Bool -> Dict Int Route.Route -> String -> StorageRevision -> Html (Flow Model ())
-viewStorageRow model coldConfigured stepRoutes parentName revision =
+viewStorageRow : Model -> Bool -> Dict Int Route.Route -> String -> Bool -> StorageRevision -> Html (Flow Model ())
+viewStorageRow model coldConfigured stepRoutes parentName isLatest revision =
     let
         blockedId =
             "storage-blocked-" ++ String.fromInt revision.step ++ "-" ++ revision.revision
 
-        inlineAction =
-            Html.viewIf (not coldConfigured) <|
-                Html.div [ class "storage-panel__inline-action" ]
-                    [ viewStorageRevisionAction model coldConfigured revision blockedId ]
+        shownTotal =
+            revision.local + revision.cold
+
+        stateBadge =
+            case revision.state of
+                StorageCold ->
+                    Just ( "storage-panel__badge--cold", "Frozen" )
+
+                StorageFailed ->
+                    Just ( "storage-panel__badge--danger", "Failed" )
+
+                StorageUnknown ->
+                    Just ( "storage-panel__badge--muted", "Unknown" )
+
+                StorageLocal ->
+                    Nothing
+
+                StorageOffloading ->
+                    Nothing
+
+                StorageOnloading ->
+                    Nothing
     in
     Html.div
         [ classList
@@ -1870,38 +2380,60 @@ viewStorageRow model coldConfigured stepRoutes parentName revision =
         ]
         ([ Html.div [ class "storage-panel__revision-main" ]
             [ Html.div [ class "storage-panel__name-row" ]
-                [ Html.span
+                ([ Html.span
                     [ class "step-review-revision storage-panel__revision"
                     , title ("Revision " ++ revision.revision ++ ", committed " ++ Iso8601.fromTime revision.committedAt)
                     ]
                     [ Html.span [ class "step-review-revision-hash" ] [ Html.text (String.left 7 revision.revision) ] ]
-                , Html.span
+                 , Html.span
                     [ class "storage-panel__revision-step storage-panel__kind"
                     , title ("Output kind: " ++ storageKindLabel revision.kind)
                     ]
                     [ Html.text (storageKindLabel revision.kind) ]
-                , Html.viewIf (revision.name /= parentName) <|
-                    Html.span [ class "storage-panel__revision-step", title revision.name ] [ Html.text revision.name ]
-                , Html.span [ class "storage-panel__age" ]
-                    [ Html.text (Time.Distance.inWords revision.committedAt (Model.getNow model)) ]
-                , inlineAction
-                ]
+                 , Html.viewIf isLatest <|
+                    Html.span
+                        [ class "storage-panel__badge storage-panel__badge--info"
+                        , title "Newest built revision for this step"
+                        ]
+                        [ Html.text "Latest" ]
+                 ]
+                    ++ (case stateBadge of
+                            Just ( badgeClass, label ) ->
+                                [ Html.span [ class ("storage-panel__badge " ++ badgeClass) ] [ Html.text label ] ]
+
+                            Nothing ->
+                                []
+                       )
+                    ++ [ Html.viewIf (revision.name /= parentName) <|
+                            Html.span [ class "storage-panel__revision-step", title revision.name ] [ Html.text revision.name ]
+                       , Html.span [ class "storage-panel__age" ]
+                            [ Html.text (Time.Distance.inWords revision.committedAt (Model.getNow model)) ]
+                       ]
+                )
             , storageBlockedReason revision.step stepRoutes blockedId revision.blocked
             , Html.viewMaybe
                 (\message -> Html.div [ class "storage-panel__error" ] [ Html.text message ])
                 revision.error
             ]
-         , Html.span [ class "storage-panel__size" ] [ Html.text (Model.formatStorageSize revision.local) ]
+         , Html.div [ class "storage-panel__size-cell" ]
+            [ Html.span [ class "storage-panel__size" ] [ Html.text (Model.formatStorageSize revision.local) ]
+            , Html.viewIf (shownTotal > 0 && revision.frees < shownTotal) <|
+                Html.span
+                    [ class "storage-panel__frees"
+                    , title "Space reclaimed if only this revision is deleted (remaining bytes are shared with other outputs)."
+                    ]
+                    [ Html.text ("frees " ++ Model.formatStorageSize revision.frees) ]
+            ]
          ]
             ++ (if coldConfigured then
-                    [ Html.span [ class "storage-panel__size" ] [ Html.text (Model.formatStorageSize revision.cold) ]
-                    , Html.div [ class "storage-panel__action" ]
-                        [ viewStorageRevisionAction model coldConfigured revision blockedId ]
-                    ]
+                    [ Html.span [ class "storage-panel__size" ] [ Html.text (Model.formatStorageSize revision.cold) ] ]
 
                 else
                     []
                )
+            ++ [ Html.div [ class "storage-panel__action" ]
+                    [ viewStorageRevisionAction model coldConfigured revision blockedId ]
+               ]
         )
 
 
@@ -1929,43 +2461,47 @@ storageBlockedReason ownStepId stepRoutes blockedId blocked =
 
 viewStorageRevisionAction : Model -> Bool -> StorageRevision -> String -> Html (Flow Model ())
 viewStorageRevisionAction model coldConfigured revision blockedId =
-    case revision.state of
-        StorageCold ->
-            storageRevisionActions model coldConfigured revision blockedId
+    let
+        entries =
+            case revision.state of
+                StorageOffloading ->
+                    [ ( "progress-freeze", storageProgress "Freezing" revision.done revision.total ) ]
 
-        StorageOffloading ->
-            storageProgress "Freezing" revision.done revision.total
+                StorageOnloading ->
+                    [ ( "progress-rewarm", storageProgress "Rewarming" revision.done revision.total ) ]
 
-        StorageOnloading ->
-            storageProgress "Rewarming" revision.done revision.total
+                StorageUnknown ->
+                    [ ( "unavailable", Html.span [ class "storage-panel__unavailable" ] [ Html.text "Status unavailable" ] ) ]
 
-        StorageUnknown ->
-            Html.span [ class "storage-panel__unavailable" ] [ Html.text "Status unavailable" ]
+                StorageCold ->
+                    storageRevisionActionEntries model coldConfigured revision blockedId
 
-        StorageFailed ->
-            storageRevisionActions model coldConfigured revision blockedId
+                StorageFailed ->
+                    storageRevisionActionEntries model coldConfigured revision blockedId
 
-        StorageLocal ->
-            storageRevisionActions model coldConfigured revision blockedId
+                StorageLocal ->
+                    storageRevisionActionEntries model coldConfigured revision blockedId
+    in
+    Html.Keyed.node "div"
+        [ class "storage-panel__rev-actions" ]
+        entries
 
 
-storageRevisionActions : Model -> Bool -> StorageRevision -> String -> Html (Flow Model ())
-storageRevisionActions model coldConfigured revision blockedId =
-    Html.div [ class "storage-panel__rev-actions" ]
-        ((if storageRevisionRewarmable revision then
-            [ storageRevisionRewarmButton model revision blockedId ]
+storageRevisionActionEntries : Model -> Bool -> StorageRevision -> String -> List ( String, Html (Flow Model ()) )
+storageRevisionActionEntries model coldConfigured revision blockedId =
+    (if storageRevisionRewarmable revision then
+        [ ( "rewarm", storageRevisionRewarmButton model revision blockedId ) ]
 
-          else
-            []
-         )
-            ++ (if coldConfigured && storageRevisionMovable revision then
-                    [ storageRevisionMoveButton model revision blockedId ]
+     else
+        []
+    )
+        ++ (if coldConfigured && storageRevisionMovable revision then
+                [ ( "freeze", storageRevisionMoveButton model revision blockedId ) ]
 
-                else
-                    []
-               )
-            ++ [ storageRevisionDeleteButton model revision blockedId ]
-        )
+            else
+                []
+           )
+        ++ storageRevisionDeleteEntries model revision blockedId
 
 
 storageRevisionRewarmButton : Model -> StorageRevision -> String -> Html (Flow Model ())
@@ -1978,11 +2514,8 @@ storageRevisionRewarmButton model revision blockedId =
             Actions.storageRevisionActionPending model revision
     in
     Html.button
-        [ class "icon-btn storage-panel__rev-action"
-        , classList
-            [ ( "storage-panel__rev-action--starting", rewarming )
-            , ( "storage-panel__rev-action--rewarm", True )
-            ]
+        [ class "icon-btn storage-panel__rev-action storage-panel__rev-action--rewarm"
+        , classList [ ( "storage-panel__rev-action--starting", rewarming ) ]
         , type_ "button"
         , disabled (busy || revision.blocked /= Nothing)
         , Events.onClick (Actions.storageRewarmRevision revision)
@@ -1999,65 +2532,58 @@ storageRevisionRewarmButton model revision blockedId =
         [ iconCustom False "mode_heat" [ attribute "aria-hidden" "true" ] ]
 
 
-storageRevisionDeleteButton : Model -> StorageRevision -> String -> Html (Flow Model ())
-storageRevisionDeleteButton model revision blockedId =
+storageRevisionDeleteEntries : Model -> StorageRevision -> String -> List ( String, Html (Flow Model ()) )
+storageRevisionDeleteEntries model revision blockedId =
     let
         pending =
             Model.getStorageMoving model
-
-        armed =
-            Set.member (Model.storageRevisionKey revision) (Model.getStorageDeleteArmed model)
-
-        deleting =
-            Set.member (Actions.storageDeleteRequestKey revision) pending
-
-        busy =
-            Actions.storageRevisionActionPending model revision
-
-        tooltip =
-            if deleting then
-                "Deleting this revision."
-
-            else if armed then
-                "Click again to delete. Frees up to " ++ Model.formatStorageSize revision.frees ++ "."
-
-            else
-                storageDeleteTooltip revision
-
-        label =
-            if deleting then
-                "Deleting revision " ++ String.left 7 revision.revision
-
-            else if armed then
-                "Click again to delete revision " ++ String.left 7 revision.revision ++ ". Frees up to " ++ Model.formatStorageSize revision.frees ++ "."
-
-            else
-                "Delete revision " ++ String.left 7 revision.revision ++ ". " ++ tooltip
     in
-    Html.button
-        [ class "icon-btn storage-panel__rev-action"
-        , classList
-            [ ( "storage-panel__rev-action--armed", armed )
-            , ( "storage-panel__rev-action--starting", deleting )
-            , ( "storage-panel__rev-action--deleting", deleting )
-            , ( "storage-panel__rev-action--delete", True )
-            ]
-        , type_ "button"
-        , disabled (busy || revision.blocked /= Nothing)
-        , Events.onClick (Actions.storageDeleteRevision revision)
-        , title tooltip
-        , attribute "aria-label" label
-        , attribute "aria-describedby" blockedId
+    if Set.member (Actions.storageDeleteRequestKey revision) pending then
+        [ ( "deleting"
+          , Html.span [ class "storage-panel__rev-action--deleting" ]
+                [ Html.text "Deleting…" ]
+          )
         ]
-        (if deleting then
-            [ Html.text "Deleting…" ]
 
-         else if armed then
-            [ Html.text "Delete?" ]
+    else if Set.member (Model.storageRevisionKey revision) (Model.getStorageDeleteArmed model) then
+        [ ( "delete-confirm"
+          , Html.button
+                [ class "icon-btn storage-panel__rev-action storage-panel__rev-action--armed"
+                , type_ "button"
+                , disabled (Actions.storageRevisionActionPending model revision || revision.blocked /= Nothing)
+                , Events.onClick (Actions.storageDeleteRevision revision)
+                , title ("Confirm deleting this revision. Frees up to " ++ Model.formatStorageSize revision.frees ++ ".")
+                , attribute "aria-label" ("Confirm delete revision " ++ String.left 7 revision.revision ++ ". Frees up to " ++ Model.formatStorageSize revision.frees ++ ".")
+                , attribute "aria-describedby" blockedId
+                ]
+                [ Html.text "Delete" ]
+          )
+        , ( "delete-cancel"
+          , Html.button
+                [ class "icon-btn storage-panel__rev-action storage-panel__rev-action--cancel"
+                , type_ "button"
+                , Events.onClick (Actions.disarmStorageDelete revision)
+                , title "Cancel delete"
+                , attribute "aria-label" ("Cancel deleting revision " ++ String.left 7 revision.revision)
+                ]
+                [ iconCustom False "close" [ attribute "aria-hidden" "true" ] ]
+          )
+        ]
 
-         else
-            [ iconCustom False "delete" [ attribute "aria-hidden" "true" ] ]
-        )
+    else
+        [ ( "delete"
+          , Html.button
+                [ class "icon-btn storage-panel__rev-action storage-panel__rev-action--delete"
+                , type_ "button"
+                , disabled (Actions.storageRevisionActionPending model revision || revision.blocked /= Nothing)
+                , Events.onClick (Actions.storageDeleteRevision revision)
+                , title (storageDeleteTooltip revision)
+                , attribute "aria-label" ("Delete revision " ++ String.left 7 revision.revision ++ ". " ++ storageDeleteTooltip revision)
+                , attribute "aria-describedby" blockedId
+                ]
+                [ iconCustom False "delete" [ attribute "aria-hidden" "true" ] ]
+          )
+        ]
 
 
 storageDeleteTooltip : StorageRevision -> String

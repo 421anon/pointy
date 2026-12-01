@@ -280,6 +280,20 @@ type StorageState
     | StorageUnknown
 
 
+type StorageSort
+    = SortStorageSize
+    | SortStorageFrees
+    | SortStorageNewest
+    | SortStorageRevisions
+
+
+type StorageFilter
+    = FilterStorageAll
+    | FilterStorageLocal
+    | FilterStorageCold
+    | FilterStorageIssues
+
+
 type alias StorageDeleteUpload =
     { stepId : Int
     , name : String
@@ -365,6 +379,26 @@ getStorageDeleteArmed (Model model) =
 getStorageDeleteUpload : Model -> Maybe StorageDeleteUpload
 getStorageDeleteUpload (Model model) =
     model.storageDeleteUpload
+
+
+getStorageQuery : Model -> String
+getStorageQuery (Model model) =
+    model.storageQuery
+
+
+getStorageSort : Model -> StorageSort
+getStorageSort (Model model) =
+    model.storageSort
+
+
+getStorageFilter : Model -> StorageFilter
+getStorageFilter (Model model) =
+    model.storageFilter
+
+
+getStorageHelpOpen : Model -> Bool
+getStorageHelpOpen (Model model) =
+    model.storageHelpOpen
 
 
 type alias ColdInputFile =
@@ -2140,6 +2174,10 @@ type Model
         , storageExpandedSteps : Set Int
         , storageDeleteArmed : Set String
         , storageDeleteUpload : Maybe StorageDeleteUpload
+        , storageQuery : String
+        , storageSort : StorageSort
+        , storageFilter : StorageFilter
+        , storageHelpOpen : Bool
         , backendConnection : BackendConnection
         , statusBarScrollTop : Float
         , sidebarOpen : Bool
@@ -2825,6 +2863,10 @@ initialModel key route flags =
         , storageExpandedSteps = Set.empty
         , storageDeleteArmed = Set.empty
         , storageDeleteUpload = Nothing
+        , storageQuery = ""
+        , storageSort = SortStorageSize
+        , storageFilter = FilterStorageAll
+        , storageHelpOpen = False
         , backendConnection = BackendUp
         , statusBarScrollTop = 0
         , sidebarOpen = not flags.isNarrow

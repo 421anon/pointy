@@ -13,7 +13,7 @@ import Http
 import Json.Decode exposing (Value)
 import List.Extra as List
 import Maybe.Extra as Maybe
-import Model.Core as Model exposing (AgentLiveTurn, AgentSession, AgentSessionSummary, AgentSessionView, AgentState, ChatEntry, ChildRef, ClusterStatus, CompareActiveData, CompareContent, ComparePane, CompareSelection, CompareState(..), DelimitedGrid, DirectoryFile, DirectoryFolder, DirectoryItem(..), IngestJob, ListingPreferences, ListingSort, Model(..), OrganizeQueue, PendingBuild, PendingQuestion, ProjectRecord, RelatedSearchJob, RelatedSearchState, ReviewDraft, ScratchState, SearchInfo, SessionTimestamp, StepRecord, StorageDeleteUpload, Table, TemplateSource, TextContent, UploadProgress, UserRepoInfo)
+import Model.Core as Model exposing (AgentLiveTurn, AgentSession, AgentSessionSummary, AgentSessionView, AgentState, ChatEntry, ChildRef, ClusterStatus, CompareActiveData, CompareContent, ComparePane, CompareSelection, CompareState(..), DelimitedGrid, DirectoryFile, DirectoryFolder, DirectoryItem(..), IngestJob, ListingPreferences, ListingSort, Model(..), OrganizeQueue, PendingBuild, PendingQuestion, ProjectRecord, RelatedSearchJob, RelatedSearchState, ReviewDraft, ScratchState, SearchInfo, SessionTimestamp, StepRecord, StorageDeleteUpload, StorageFilter, StorageSort, Table, TemplateSource, TextContent, UploadProgress, UserRepoInfo)
 import Model.Shadow exposing (Presets, StepConfig)
 import Route exposing (HighlightTarget(..), Page(..), ProjectParams, Route)
 import Set exposing (Set)
@@ -1244,6 +1244,26 @@ storageDeleteArmed =
 storageDeleteUpload : Lens ls Model (Maybe StorageDeleteUpload) x y
 storageDeleteUpload =
     lens ".storageDeleteUpload" Model.getStorageDeleteUpload (\(Model m) upload -> Model { m | storageDeleteUpload = upload })
+
+
+storageQuery : Lens ls Model String x y
+storageQuery =
+    lens ".storageQuery" Model.getStorageQuery (\(Model m) query -> Model { m | storageQuery = query })
+
+
+storageSort : Lens ls Model StorageSort x y
+storageSort =
+    lens ".storageSort" Model.getStorageSort (\(Model m) sort -> Model { m | storageSort = sort })
+
+
+storageFilter : Lens ls Model StorageFilter x y
+storageFilter =
+    lens ".storageFilter" Model.getStorageFilter (\(Model m) filter -> Model { m | storageFilter = filter })
+
+
+storageHelpOpen : Lens ls Model Bool x y
+storageHelpOpen =
+    lens ".storageHelpOpen" Model.getStorageHelpOpen (\(Model m) helpOpen -> Model { m | storageHelpOpen = helpOpen })
 
 
 storageDeleteDirectory : Lens ls StorageDeleteUpload DirectoryFolder x y
