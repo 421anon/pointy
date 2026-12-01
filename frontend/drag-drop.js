@@ -1,4 +1,14 @@
 let indicator = null;
+let pressedTarget = null;
+let draggingRow = false;
+
+function onMouseDown(event) {
+  pressedTarget = event.target instanceof Element ? event.target : null;
+}
+
+function onMouseUp() {
+  pressedTarget = null;
+}
 
 function parseRef(token) {
   if (!token) return null;
@@ -99,10 +109,19 @@ function setDragImage(event, count) {
 }
 
 function onDragStart(app, event) {
-  const row =
+  draggingRow = false;
+  const pressed = pressedTarget;
+  pressedTarget = null;
+  const handle =
     event.target instanceof Element && event.target.matches("[data-drag-handle]")
-      ? event.target.closest("[data-drag-ref]")
+      ? event.target
       : null;
+  if (!handle) return;
+  if (pressed && handle.contains(pressed) && isEditable(pressed)) {
+    event.preventDefault();
+    return;
+  }
+  const row = handle.closest("[data-drag-ref]");
   if (!row || !event.dataTransfer) return;
   const rowToken = row.dataset.dragRef;
   if (!parseRef(rowToken)) return;
@@ -111,6 +130,7 @@ function onDragStart(app, event) {
   const payload = tokens.includes(rowToken) ? tokens : [rowToken];
   const refs = payload.map(parseRef).filter(Boolean);
   if (!refs.length) return;
+  draggingRow = true;
   setDragImage(event, refs.length);
   if (app.ports && app.ports.organizeDragIn) {
     app.ports.organizeDragIn.send({
@@ -136,6 +156,10 @@ function onDragOver(event) {
     clearIndicator();
     return;
   }
+  if (!draggingRow) {
+    clearIndicator();
+    return;
+  }
   const hit = hitTest(event);
   if (!hit) {
     if (event.dataTransfer) event.dataTransfer.dropEffect = "none";
@@ -154,6 +178,7 @@ function onDragLeave(event) {
 }
 
 function onDrop(app, event) {
+  if (!draggingRow) return;
   const hit = hitTest(event);
   clearIndicator();
   if (!hit) return;
@@ -163,6 +188,7 @@ function onDrop(app, event) {
   if (hit.kind === "folder") {
     const folderId = Number(hit.node.dataset.dropFolder);
     if (!Number.isInteger(folderId)) return;
+    draggingRow = false;
     app.ports.organizeDragIn.send({
       type: "drop",
       target: { kind: "folder", folderId },
@@ -173,6 +199,7 @@ function onDrop(app, event) {
   const ref = parseRef(hit.row.dataset.dragRef);
   if (!ref) return;
   const folder = hit.row.dataset.dragFolder || "";
+  draggingRow = false;
   app.ports.organizeDragIn.send({
     type: "drop",
     target: {
@@ -186,8 +213,11 @@ function onDrop(app, event) {
 }
 
 function onDragEnd(app) {
+  const wasDraggingRow = draggingRow;
+  draggingRow = false;
+  pressedTarget = null;
   clearIndicator();
-  if (app.ports && app.ports.organizeDragIn) {
+  if (wasDraggingRow && app.ports && app.ports.organizeDragIn) {
     app.ports.organizeDragIn.send({ type: "end" });
   }
 }
@@ -213,6 +243,8 @@ let installed = false;
 export function installDragDropListeners(app) {
   if (installed) return;
   installed = true;
+  document.addEventListener("mousedown", onMouseDown, true);
+  document.addEventListener("mouseup", onMouseUp, true);
   document.addEventListener("dragstart", (event) => onDragStart(app, event));
   document.addEventListener("dragenter", onDragOver);
   document.addEventListener("dragover", onDragOver);

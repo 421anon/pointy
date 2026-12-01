@@ -291,7 +291,7 @@ viewListing { model, projects, scope, stepConfig, rows, header } =
         , Html.Keyed.node "div"
             ([ class "listing-groups" ]
                 ++ (if editable then
-                        [ contextMenuOutsidePopovers Organize.openEmptyMenu ]
+                        [ contextMenuAttrs [ "listing-row" ] Organize.openEmptyMenu ]
 
                     else
                         []
@@ -511,7 +511,7 @@ viewRow model rowContext orderedRefs edgeAttrs row =
                 []
 
         dragHandleAttrs =
-            if rowContext.editable then
+            if rowContext.editable && Maybe.isNothing row.inlineRename then
                 View.Organize.rowDragHandleAttrs
 
             else
@@ -529,12 +529,6 @@ viewRow model rowContext orderedRefs edgeAttrs row =
          , id rowId
          ]
             ++ dragAttrs
-            ++ (if rowContext.editable then
-                    rowContextMenuAttrs scope ref
-
-                else
-                    []
-               )
         )
         (Html.div
             ([ class "listing-row-header"
@@ -546,6 +540,12 @@ viewRow model rowContext orderedRefs edgeAttrs row =
              ]
                 ++ dragHandleAttrs
                 ++ clickAttrs
+                ++ (if rowContext.editable then
+                        rowContextMenuAttrs scope ref
+
+                    else
+                        []
+                   )
             )
             [ Html.viewIf rowContext.editable (View.Organize.viewRowCheckbox rowContext.selected scope row.link)
             , statusView
@@ -604,13 +604,14 @@ clickModsDecoder =
 
 rowContextMenuAttrs : Model.ListingScope -> Model.ChildRef -> List (Html.Attribute (Flow Model ()))
 rowContextMenuAttrs scope ref =
-    [ contextMenuOutsidePopovers (\x y -> Organize.openRowMenu scope x y ref) ]
+    [ contextMenuAttrs [] (\x y -> Organize.openRowMenu scope x y ref) ]
 
 
-contextMenuOutsidePopovers : (Int -> Int -> Flow Model ()) -> Html.Attribute (Flow Model ())
-contextMenuOutsidePopovers openMenu =
+contextMenuAttrs : List String -> (Int -> Int -> Flow Model ()) -> Html.Attribute (Flow Model ())
+contextMenuAttrs excludedClasses openMenu =
     Events.custom "contextmenu"
-        (Decode.field "target" (Decode.whenNotInside (Decode.hasClass "row-popover") ())
+        (Decode.field "target" (outsideClasses ("row-popover" :: excludedClasses))
+            |> Decode.andThen (\_ -> rejectEditableTarget)
             |> Decode.andThen
                 (\_ ->
                     Decode.map2
@@ -619,6 +620,28 @@ contextMenuOutsidePopovers openMenu =
                         (Decode.field "clientY" Decode.int)
                 )
         )
+
+
+outsideClasses : List String -> Decode.Decoder ()
+outsideClasses classes =
+    Decode.whenNotInside
+        (Decode.map (\classList -> List.any (\cls -> List.member cls classList) classes) Decode.decodeClassList)
+        ()
+
+
+rejectEditableTarget : Decode.Decoder ()
+rejectEditableTarget =
+    Decode.map2 Tuple.pair
+        Organize.editableTargetDecoder
+        (Decode.field "target" (Decode.hasClass "listing-row-checkbox"))
+        |> Decode.andThen
+            (\( editable, isRowCheckbox ) ->
+                if editable && not isRowCheckbox then
+                    Decode.fail "The context menu target is editable."
+
+                else
+                    Decode.succeed ()
+            )
 
 
 viewMtimeBadge : Maybe Posix -> Posix -> Html msg
