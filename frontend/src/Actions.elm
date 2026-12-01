@@ -5874,6 +5874,7 @@ toggleStatusBar =
     Flow.over statusBarOpen not
         |> Flow.seq (Flow.setAll statusBarScrollTop 0)
         |> Flow.seq (Flow.setAll storageOpen False)
+        |> Flow.seq (Flow.setAll storageFullscreen False)
         |> Flow.seq (Flow.setAll storageDeleteArmed Set.empty)
         |> Flow.seq (Flow.setAll storageHelpOpen False)
 
@@ -5916,6 +5917,7 @@ closeStoragePanel =
             (\model ->
                 if Model.getStorageOpen model then
                     Flow.setAll storageOpen False
+                        |> Flow.seq (Flow.setAll storageFullscreen False)
                         |> Flow.seq (Flow.setAll storageDeleteArmed Set.empty)
                         |> Flow.seq (Flow.setAll storageHelpOpen False)
                         |> Flow.seq (Flow.attemptTask (Dom.focus storageTriggerId))
@@ -5936,9 +5938,17 @@ escapeStoragePanel =
                 else if Model.getStorageHelpOpen model then
                     Flow.setAll storageHelpOpen False
 
+                else if Model.getStorageFullscreen model then
+                    Flow.setAll storageFullscreen False
+
                 else
                     closeStoragePanel
             )
+
+
+toggleStorageFullscreen : Flow Model ()
+toggleStorageFullscreen =
+    Flow.over storageFullscreen not
 
 
 refreshStorage : Flow Model ()
@@ -5947,8 +5957,15 @@ refreshStorage =
 
 
 setStorageQuery : String -> Flow Model ()
-setStorageQuery =
-    Flow.setAll storageQuery
+setStorageQuery query =
+    Flow.setAll storageQuery query
+        |> Flow.seq
+            (if String.isEmpty (String.trim query) then
+                Flow.pure ()
+
+             else
+                expandMatchingStorageSteps
+            )
 
 
 setStorageSort : Model.StorageSort -> Flow Model ()
@@ -5957,8 +5974,68 @@ setStorageSort =
 
 
 setStorageFilter : Model.StorageFilter -> Flow Model ()
-setStorageFilter =
-    Flow.setAll storageFilter
+setStorageFilter filterMode =
+    Flow.setAll storageFilter filterMode
+        |> Flow.seq
+            (if filterMode == Model.FilterStorageAll then
+                Flow.pure ()
+
+             else
+                expandMatchingStorageSteps
+            )
+
+
+expandMatchingStorageSteps : Flow Model ()
+expandMatchingStorageSteps =
+    Flow.get
+        |> Flow.andThen
+            (\model ->
+                case ApiData.toMaybe (Model.getStorageView model) of
+                    Nothing ->
+                        Flow.pure ()
+
+                    Just view ->
+                        let
+                            tokens =
+                                String.words (String.toLower (String.trim (Model.getStorageQuery model)))
+
+                            filterMode =
+                                Model.getStorageFilter model
+
+                            matchesFilter revision =
+                                case filterMode of
+                                    Model.FilterStorageAll ->
+                                        True
+
+                                    Model.FilterStorageLocal ->
+                                        revision.state == Model.StorageLocal || revision.state == Model.StorageOffloading
+
+                                    Model.FilterStorageCold ->
+                                        revision.state == Model.StorageCold || revision.state == Model.StorageOnloading
+
+                                    Model.FilterStorageUploads ->
+                                        revision.kind == Model.StorageUpload
+
+                                    Model.FilterStorageIssues ->
+                                        revision.state == Model.StorageFailed || revision.error /= Nothing || revision.blocked /= Nothing
+
+                            matchesTokens revision =
+                                List.all
+                                    (\token ->
+                                        String.contains token (String.toLower revision.name)
+                                            || String.contains token (String.toLower (Maybe.withDefault "" revision.currentName))
+                                            || String.contains token (String.toLower revision.revision)
+                                            || String.contains token ("#" ++ String.fromInt revision.step)
+                                    )
+                                    tokens
+
+                            matchingSteps =
+                                view.revisions
+                                    |> List.filter (\revision -> matchesFilter revision && matchesTokens revision)
+                                    |> List.map .step
+                        in
+                        Flow.over storageExpandedSteps (\expanded -> List.foldl Set.insert expanded matchingSteps)
+            )
 
 
 clearStorageFilters : Flow Model ()
@@ -6473,6 +6550,123 @@ confirmStorageStepOffload stepId name movableLocal localRevisionCount =
         |> Flow.seq (openDialog "modal-confirm")
 
 
+confirmStorageStepFreezeOld : Int -> String -> List Model.StorageRevision -> Flow Model ()
+confirmStorageStepFreezeOld stepId name revisions =
+    let
+        totalLocal =
+            List.sum (List.map .local revisions)
+
+        count =
+            List.length revisions
+
+        revisionWord =
+            if count == 1 then
+                " old revision"
+
+            else
+                " old revisions"
+
+        config =
+            { id = "modal-confirm"
+            , title = "Freeze old revisions"
+            , subtitle = Just (name ++ " · #" ++ String.fromInt stepId)
+            , bodyLines =
+                [ "Moves "
+                    ++ String.fromInt count
+                    ++ revisionWord
+                    ++ " ("
+                    ++ Model.formatStorageSize totalLocal
+                    ++ ") to cold storage, keeping the current revision local."
+                , "Frozen files stay listed, but must be rewarmed before they can be opened or run."
+                ]
+            , confirmLabel = "Freeze old"
+            , isDanger = False
+            , onConfirm = freezeRevisionsSequentially revisions
+            }
+    in
+    Flow.modify (\(Model.Model m) -> Model.Model { m | modalConfirm = config })
+        |> Flow.seq (openDialog "modal-confirm")
+
+
+freezeRevisionsSequentially : List Model.StorageRevision -> Flow Model ()
+freezeRevisionsSequentially =
+    List.foldl (\revision acc -> acc |> Flow.seq (offloadStorageRevision revision)) (Flow.pure ())
+
+
+confirmStorageStepDeleteOld : Int -> String -> List Model.StorageRevision -> Flow Model ()
+confirmStorageStepDeleteOld stepId name revisions =
+    let
+        minFrees =
+            List.sum (List.map .frees revisions)
+
+        count =
+            List.length revisions
+
+        revisionWord =
+            if count == 1 then
+                " old revision"
+
+            else
+                " old revisions"
+
+        config =
+            { id = "modal-confirm"
+            , title = "Delete old revisions"
+            , subtitle = Just (name ++ " · #" ++ String.fromInt stepId)
+            , bodyLines =
+                [ "Deletes "
+                    ++ String.fromInt count
+                    ++ revisionWord
+                    ++ " (reclaims at least "
+                    ++ Model.formatStorageSize minFrees
+                    ++ ")."
+                , "Current and uploaded revisions are kept. Deleted derived or downloaded outputs can be re-created if their inputs or sources still exist."
+                ]
+            , confirmLabel = "Delete old"
+            , isDanger = True
+            , onConfirm = deleteRevisionsSequentially revisions
+            }
+    in
+    Flow.modify (\(Model.Model m) -> Model.Model { m | modalConfirm = config })
+        |> Flow.seq (openDialog "modal-confirm")
+
+
+deleteRevisionsSequentially : List Model.StorageRevision -> Flow Model ()
+deleteRevisionsSequentially =
+    List.foldl (\revision acc -> acc |> Flow.seq (deleteStorageRevisionImmediately revision)) (Flow.pure ())
+
+
+deleteStorageRevisionImmediately : Model.StorageRevision -> Flow Model ()
+deleteStorageRevisionImmediately revision =
+    let
+        requestKey =
+            storageDeleteRequestKey revision
+    in
+    Flow.get
+        |> Flow.andThen
+            (\model ->
+                if storageRevisionActionPending model revision then
+                    Flow.pure ()
+
+                else
+                    Flow.over storageMoving (Set.insert requestKey)
+                        |> Flow.seq (Api.deleteStorageRevision revision.step revision.revision)
+                        |> Flow.andThen
+                            (\result ->
+                                Flow.over storageMoving (Set.remove requestKey)
+                                    |> Flow.seq
+                                        (case result of
+                                            Ok () ->
+                                                Flow.over storageView
+                                                    (storageViewWithoutRevision revision.step revision.revision)
+
+                                            Err error ->
+                                                addToast False (storageDeleteErrorMessage error)
+                                        )
+                            )
+            )
+
+
 offloadStorageRevision : Model.StorageRevision -> Flow Model ()
 offloadStorageRevision revision =
     let
@@ -6605,6 +6799,11 @@ projectPageRoute projectPath_ =
 
 openStep : Int -> Flow Model ()
 openStep stepId =
+    openStepAt stepId Nothing
+
+
+openStepAt : Int -> Maybe String -> Flow Model ()
+openStepAt stepId mCommit_ =
     Flow.get
         |> Flow.andThen
             (\model ->
@@ -6613,8 +6812,17 @@ openStep stepId =
                         stepOutputLocation (try currentProjectId model) (stepLocations ((==) stepId) (Model.getProjectIndex model) (Model.getSteps model)) stepId
                             |> Maybe.unwrap (Flow.pure ())
                                 (\location ->
+                                    let
+                                        targetRoute =
+                                            case (stepOutputRoute (canonicalPathTo model location.projectId) stepId).page of
+                                                Route.Project params ->
+                                                    Route.fromPage (Route.Project { params | mCommit = mCommit_ })
+
+                                                other ->
+                                                    Route.fromPage other
+                                    in
                                     Flow.setAll statusBarOpen False
-                                        |> Flow.seq (goToRoute (stepOutputRoute (canonicalPathTo model location.projectId) stepId))
+                                        |> Flow.seq (goToRoute targetRoute)
                                 )
 
                     Nothing ->

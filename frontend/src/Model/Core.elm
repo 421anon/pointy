@@ -283,6 +283,8 @@ type StorageState
 
 type StorageSort
     = SortStorageSize
+    | SortStorageLocal
+    | SortStorageCold
     | SortStorageFrees
     | SortStorageNewest
     | SortStorageRevisions
@@ -292,6 +294,7 @@ type StorageFilter
     = FilterStorageAll
     | FilterStorageLocal
     | FilterStorageCold
+    | FilterStorageUploads
     | FilterStorageIssues
 
 
@@ -400,6 +403,11 @@ getStorageFilter (Model model) =
 getStorageHelpOpen : Model -> Bool
 getStorageHelpOpen (Model model) =
     model.storageHelpOpen
+
+
+getStorageFullscreen : Model -> Bool
+getStorageFullscreen (Model model) =
+    model.storageFullscreen
 
 
 type alias ColdInputFile =
@@ -2179,6 +2187,7 @@ type Model
         , storageSort : StorageSort
         , storageFilter : StorageFilter
         , storageHelpOpen : Bool
+        , storageFullscreen : Bool
         , backendConnection : BackendConnection
         , statusBarScrollTop : Float
         , sidebarOpen : Bool
@@ -2868,6 +2877,7 @@ initialModel key route flags =
         , storageSort = SortStorageSize
         , storageFilter = FilterStorageAll
         , storageHelpOpen = False
+        , storageFullscreen = False
         , backendConnection = BackendUp
         , statusBarScrollTop = 0
         , sidebarOpen = not flags.isNarrow

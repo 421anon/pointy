@@ -75,9 +75,19 @@ view model =
 
         isStorageOpen =
             Model.getStorageOpen model
+
+        isStorageFullscreen =
+            isStorageOpen && Model.getStorageFullscreen model
     in
     Html.div [ class "status-bar-dock" ]
-        [ Html.div
+        [ Html.viewIf isStorageFullscreen <|
+            Html.div
+                [ class "storage-panel__backdrop"
+                , Events.onClick Actions.closeStoragePanel
+                , attribute "aria-hidden" "true"
+                ]
+                []
+        , Html.div
             [ classList
                 [ ( "status-bar", True )
                 , ( "status-bar--open", isOpen || isStorageOpen )
@@ -721,30 +731,30 @@ viewStep model kind step =
                 _ ->
                     ( "", "" )
 
-        offHeadRevision =
+        offHeadCommit =
             case ( Model.getCommitHash model |> ApiData.toMaybe, step.commits ) of
                 ( Just head, commit :: _ ) ->
                     if List.member head step.commits then
-                        ""
+                        Nothing
 
                     else
-                        String.left 7 commit
+                        Just commit
 
                 _ ->
-                    ""
+                    Nothing
     in
     Html.li [ class "status-bar__item" ]
-        [ Html.Lazy.lazy8 viewStepButton kind step.stepId step.stepName folderTrail folderPath offHeadRevision meta.short meta.description
+        [ Html.Lazy.lazy8 viewStepButton kind step.stepId step.stepName folderTrail folderPath offHeadCommit meta.short meta.description
         , Html.Lazy.lazy4 viewStopControl (kind /= TransferGroup) (Set.member step.stepId (Model.getPendingStops model)) step.stepId step.commits
         ]
 
 
-viewStepButton : GroupKind -> Int -> String -> String -> String -> String -> String -> String -> Html (Flow Model ())
-viewStepButton kind stepId stepName folderTrail folderPath offHeadRevision metaShort metaDescription =
+viewStepButton : GroupKind -> Int -> String -> String -> String -> Maybe String -> String -> String -> Html (Flow Model ())
+viewStepButton kind stepId stepName folderTrail folderPath offHeadCommit metaShort metaDescription =
     Html.button
         [ class "status-bar__step"
         , type_ "button"
-        , Events.onClick (Actions.openStep stepId)
+        , Events.onClick (Actions.openStepAt stepId offHeadCommit)
         , title (stepName ++ " — " ++ metaDescription)
         , attribute "aria-label"
             ("Open step ["
@@ -770,12 +780,15 @@ viewStepButton kind stepId stepName folderTrail folderPath offHeadRevision metaS
             [ Html.span [ class "status-bar__step-line" ]
                 [ Html.span [ class "status-bar__step-id" ] [ Html.text (String.fromInt stepId) ]
                 , Html.span [ class "status-bar__step-name" ] [ Html.text stepName ]
-                , Html.viewIf (not (String.isEmpty offHeadRevision)) <|
-                    Html.span
-                        [ class "step-review-revision"
-                        , title ("Building commit " ++ offHeadRevision ++ ", not the current version")
-                        ]
-                        [ Html.span [ class "step-review-revision-hash" ] [ Html.text offHeadRevision ] ]
+                , Html.viewMaybe
+                    (\commit ->
+                        Html.span
+                            [ class "step-review-revision"
+                            , title ("Building commit " ++ String.left 7 commit ++ ", not the current version")
+                            ]
+                            [ Html.span [ class "step-review-revision-hash" ] [ Html.text (String.left 7 commit) ] ]
+                    )
+                    offHeadCommit
                 ]
             , Html.viewIf (not (String.isEmpty folderTrail)) <|
                 Html.span [ class "status-bar__step-path", title folderPath ] [ Html.text folderTrail ]
@@ -1158,9 +1171,13 @@ viewStoragePanel model =
 
         helpOpen =
             Model.getStorageHelpOpen model
+
+        fullscreen =
+            Model.getStorageFullscreen model
     in
     Html.section
         [ class "status-bar__panel storage-panel"
+        , classList [ ( "storage-panel--fullscreen", fullscreen ) ]
         , id Actions.storagePanelId
         , attribute "tabindex" "-1"
         , attribute "role" "region"
@@ -1203,6 +1220,36 @@ viewStoragePanel model =
                     , attribute "aria-controls" "storage-panel-help"
                     ]
                     [ iconCustom False "info" [ attribute "aria-hidden" "true" ] ]
+                , Html.button
+                    [ class "icon-btn storage-panel__header-btn"
+                    , classList [ ( "storage-panel__header-btn--active", fullscreen ) ]
+                    , type_ "button"
+                    , Events.onClick Actions.toggleStorageFullscreen
+                    , title
+                        (if fullscreen then
+                            "Exit fullscreen (Esc)"
+
+                         else
+                            "Expand storage panel"
+                        )
+                    , attribute "aria-label"
+                        (if fullscreen then
+                            "Exit fullscreen"
+
+                         else
+                            "Expand storage panel to fullscreen"
+                        )
+                    , attribute "aria-expanded" (boolText fullscreen)
+                    ]
+                    [ iconCustom False
+                        (if fullscreen then
+                            "close_fullscreen"
+
+                         else
+                            "open_in_full"
+                        )
+                        [ attribute "aria-hidden" "true" ]
+                    ]
                 , Html.button
                     [ class "icon-btn storage-panel__header-btn"
                     , type_ "button"
@@ -1434,6 +1481,12 @@ viewStorageToolbar model coldConfigured issueCount visibleGroups =
 
         decodeSort selectedValue =
             case selectedValue of
+                "local" ->
+                    SortStorageLocal
+
+                "cold" ->
+                    SortStorageCold
+
                 "frees" ->
                     SortStorageFrees
 
@@ -1471,7 +1524,7 @@ viewStorageToolbar model coldConfigured issueCount visibleGroups =
         , Html.div
             [ class "storage-panel__filters"
             , attribute "role" "group"
-            , attribute "aria-label" "Filter by storage state"
+            , attribute "aria-label" "Filter by storage state or kind"
             ]
             ([ filterButton FilterStorageAll "All" Nothing
              , filterButton FilterStorageLocal "Local" Nothing
@@ -1482,7 +1535,8 @@ viewStorageToolbar model coldConfigured issueCount visibleGroups =
                     else
                         []
                    )
-                ++ [ filterButton FilterStorageIssues
+                ++ [ filterButton FilterStorageUploads "Uploads" Nothing
+                   , filterButton FilterStorageIssues
                         "Issues"
                         (if issueCount > 0 then
                             Just issueCount
@@ -1498,11 +1552,20 @@ viewStorageToolbar model coldConfigured issueCount visibleGroups =
                 , attribute "aria-label" "Sort steps"
                 , Events.onInput (decodeSort >> Actions.setStorageSort)
                 ]
-                [ Html.option [ value "size", selected (activeSort == SortStorageSize) ] [ Html.text "Largest" ]
-                , Html.option [ value "frees", selected (activeSort == SortStorageFrees) ] [ Html.text "Reclaimable" ]
-                , Html.option [ value "newest", selected (activeSort == SortStorageNewest) ] [ Html.text "Newest" ]
-                , Html.option [ value "revisions", selected (activeSort == SortStorageRevisions) ] [ Html.text "Most revisions" ]
-                ]
+                ([ Html.option [ value "size", selected (activeSort == SortStorageSize) ] [ Html.text "Largest" ]
+                 , Html.option [ value "local", selected (activeSort == SortStorageLocal) ] [ Html.text "Local size" ]
+                 ]
+                    ++ (if coldConfigured then
+                            [ Html.option [ value "cold", selected (activeSort == SortStorageCold) ] [ Html.text "Cold size" ] ]
+
+                        else
+                            []
+                       )
+                    ++ [ Html.option [ value "frees", selected (activeSort == SortStorageFrees) ] [ Html.text "Reclaimable" ]
+                       , Html.option [ value "newest", selected (activeSort == SortStorageNewest) ] [ Html.text "Newest" ]
+                       , Html.option [ value "revisions", selected (activeSort == SortStorageRevisions) ] [ Html.text "Most revisions" ]
+                       ]
+                )
             , Html.button
                 [ class "icon-btn storage-panel__expand-all"
                 , type_ "button"
@@ -1890,6 +1953,9 @@ filterStorageGroup tokens filterMode group =
                         FilterStorageCold ->
                             revision.state == StorageCold || revision.state == StorageOnloading
 
+                        FilterStorageUploads ->
+                            revision.kind == StorageUpload
+
                         FilterStorageIssues ->
                             storageRevisionHasIssue revision
 
@@ -2026,6 +2092,12 @@ compareStorageGroups sortMode first second =
                 SortStorageSize ->
                     compare (largerTier second) (largerTier first)
 
+                SortStorageLocal ->
+                    compare second.local first.local
+
+                SortStorageCold ->
+                    compare second.cold first.cold
+
                 SortStorageFrees ->
                     compare second.maxFrees first.maxFrees
 
@@ -2126,6 +2198,30 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group =
         progressFor label revisions =
             storageProgress label (List.sum (List.map .done revisions)) (List.sum (List.map .total revisions))
 
+        oldLocalRevisions =
+            List.filter
+                (\revision ->
+                    not revision.current
+                        && storageRevisionMovable revision
+                        && revision.blocked == Nothing
+                        && not (Actions.storageRevisionActionPending model revision)
+                )
+                group.revisions
+
+        hasCurrentLocal =
+            List.any (\revision -> revision.current && storageRevisionMovable revision) group.revisions
+
+        oldDeletableRevisions =
+            List.filter
+                (\revision ->
+                    not revision.current
+                        && revision.kind /= StorageUpload
+                        && revision.blocked == Nothing
+                        && (revision.state == StorageLocal || revision.state == StorageCold || revision.state == StorageFailed)
+                        && not (Actions.storageRevisionActionPending model revision)
+                )
+                group.revisions
+
         actionEntries =
             (if List.isEmpty freezingRevisions then
                 []
@@ -2170,6 +2266,35 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group =
                     else
                         []
                    )
+                ++ (if coldConfigured && hasCurrentLocal && not (List.isEmpty oldLocalRevisions) then
+                        [ ( "freeze-old"
+                          , Html.button
+                                [ class "icon-btn storage-panel__rev-action storage-panel__rev-action--freeze"
+                                , type_ "button"
+                                , disabled (starting || busy || group.blocked /= Nothing)
+                                , Events.onClick (Actions.confirmStorageStepFreezeOld group.stepId group.name oldLocalRevisions)
+                                , title
+                                    ("Freeze "
+                                        ++ storageCount (List.length oldLocalRevisions) "old revision" "old revisions"
+                                        ++ " ("
+                                        ++ Model.formatStorageSize (List.sum (List.map .local oldLocalRevisions))
+                                        ++ "), keeping current."
+                                    )
+                                , attribute "aria-label"
+                                    ("Freeze "
+                                        ++ storageCount (List.length oldLocalRevisions) "old revision" "old revisions"
+                                        ++ " for step "
+                                        ++ String.fromInt group.stepId
+                                    )
+                                , attribute "aria-describedby" blockedId
+                                ]
+                                [ iconCustom False "archive" [ attribute "aria-hidden" "true" ] ]
+                          )
+                        ]
+
+                    else
+                        []
+                   )
                 ++ (if coldConfigured && group.localRevisionCount > 0 then
                         [ ( "freeze"
                           , Html.button
@@ -2195,6 +2320,33 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group =
                                 , attribute "aria-describedby" blockedId
                                 ]
                                 [ iconCustom False "ac_unit" [ attribute "aria-hidden" "true" ] ]
+                          )
+                        ]
+
+                    else
+                        []
+                   )
+                ++ (if not (List.isEmpty oldDeletableRevisions) then
+                        [ ( "delete-old"
+                          , Html.button
+                                [ class "icon-btn storage-panel__rev-action storage-panel__rev-action--delete"
+                                , type_ "button"
+                                , disabled (busy || group.blocked /= Nothing)
+                                , Events.onClick (Actions.confirmStorageStepDeleteOld group.stepId group.name oldDeletableRevisions)
+                                , title
+                                    ("Delete "
+                                        ++ storageCount (List.length oldDeletableRevisions) "old revision" "old revisions"
+                                        ++ ", keeping current and uploaded revisions."
+                                    )
+                                , attribute "aria-label"
+                                    ("Delete "
+                                        ++ storageCount (List.length oldDeletableRevisions) "old revision" "old revisions"
+                                        ++ " for step "
+                                        ++ String.fromInt group.stepId
+                                    )
+                                , attribute "aria-describedby" blockedId
+                                ]
+                                [ iconCustom False "delete_sweep" [ attribute "aria-hidden" "true" ] ]
                           )
                         ]
 
@@ -2238,12 +2390,15 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group =
                 []
     in
     Html.div [ class "storage-panel__step-row" ]
-        ([ Html.div [ class "storage-panel__step-main" ]
+        ([ Html.div
+            [ class "storage-panel__step-main"
+            , Events.onClick (Actions.toggleStorageStepExpanded group.stepId)
+            ]
             [ Html.div [ class "storage-panel__step-heading" ]
                 [ Html.button
                     [ class "storage-panel__step-toggle"
                     , type_ "button"
-                    , Events.onClick (Actions.toggleStorageStepExpanded group.stepId)
+                    , Events.stopPropagationOn "click" (Decode.succeed ( Actions.toggleStorageStepExpanded group.stepId, True ))
                     , attribute "aria-expanded" (boolText expanded)
                     , attribute "aria-controls" childrenId
                     ]
@@ -2297,7 +2452,7 @@ viewStorageStepId stepRoutes stepId =
                 [ href (Route.toString route_)
                 , class "storage-panel__step-id"
                 , title ("Open step " ++ String.fromInt stepId)
-                , Events.onClick Actions.closeStoragePanel
+                , Events.stopPropagationOn "click" (Decode.succeed ( Actions.closeStoragePanel, True ))
                 ]
                 [ Html.text ("#" ++ String.fromInt stepId) ]
 
@@ -2696,9 +2851,65 @@ viewStorageDeleteDialog model =
 
 viewStorageDeleteDialogContent : Model -> Model.StorageDeleteUpload -> Html (Flow Model ())
 viewStorageDeleteDialogContent model upload =
+    let
+        matchingRevision =
+            ApiData.toMaybe (Model.getStorageView model)
+                |> Maybe.andThen
+                    (\snapshot ->
+                        List.find
+                            (\candidate -> candidate.step == upload.stepId && candidate.revision == upload.revision)
+                            snapshot.revisions
+                    )
+
+        coldNotice =
+            case matchingRevision of
+                Just revision ->
+                    if revision.state == StorageOnloading then
+                        [ Html.div [ class "storage-delete-dialog-cold" ]
+                            [ Html.span [] [ Html.text "Rewarming frozen files from cold storage…" ]
+                            , storageProgress "Rewarming" revision.done revision.total
+                            ]
+                        ]
+
+                    else if storageRevisionRewarmable revision then
+                        let
+                            rewarming =
+                                Set.member (Actions.storageRewarmKey revision) (Model.getStorageMoving model)
+                        in
+                        [ Html.div [ class "storage-delete-dialog-cold" ]
+                            [ Html.span []
+                                [ Html.text
+                                    ("Some files ("
+                                        ++ Model.formatStorageSize revision.cold
+                                        ++ ") are frozen in cold storage. Rewarm them first if you want to download a copy before deleting."
+                                    )
+                                ]
+                            , Html.button
+                                [ class "btn"
+                                , type_ "button"
+                                , disabled (rewarming || Actions.storageRevisionActionPending model revision)
+                                , Events.onClick (Actions.storageRewarmRevision revision)
+                                ]
+                                [ Html.text
+                                    (if rewarming then
+                                        "Rewarming…"
+
+                                     else
+                                        "Rewarm files"
+                                    )
+                                ]
+                            ]
+                        ]
+
+                    else
+                        []
+
+                Nothing ->
+                    []
+    in
     Html.div [ class "dialog-content storage-delete-dialog-content" ]
-        [ Html.span [ class "dialog-title" ] [ Html.text "Delete uploaded data" ]
-        , Html.span [ class "dialog-subtitle" ]
+        ([ Html.span [ class "dialog-title" ] [ Html.text "Delete uploaded data" ]
+         , Html.span [ class "dialog-subtitle" ]
             [ Html.text
                 (upload.name
                     ++ " · #"
@@ -2707,28 +2918,31 @@ viewStorageDeleteDialogContent model upload =
                     ++ String.left 7 upload.revision
                 )
             ]
-        , Html.node "p" [ class "storage-delete-dialog-warning" ]
+         , Html.node "p" [ class "storage-delete-dialog-warning" ]
             [ Html.text
                 ("Frees up to "
                     ++ Model.formatStorageSize upload.frees
                     ++ ". This data was uploaded directly. Uploaded files can't be recreated. To get them back you would have to upload them again. Make sure you have an alternate copy or that you really want to delete it. There is no undeleting it. You can download it here if you wish to."
                 )
             ]
-        , Html.div [ class "storage-delete-dialog-explorer" ]
-            [ FileBrowser.viewOutputDirectory model upload.stepId upload.revision upload.directory ]
-        , Html.div [ class "dialog-actions" ]
-            [ Html.button
-                [ class "btn btn-danger"
-                , type_ "button"
-                , Events.onClick Actions.confirmStorageDeleteUpload
-                ]
-                [ Html.text "Delete" ]
-            , Html.button
-                [ class "btn"
-                , type_ "button"
-                , autofocus True
-                , Events.onClick Actions.closeStorageDeleteUpload
-                ]
-                [ Html.text "Cancel" ]
-            ]
-        ]
+         ]
+            ++ coldNotice
+            ++ [ Html.div [ class "storage-delete-dialog-explorer" ]
+                    [ FileBrowser.viewOutputDirectory model upload.stepId upload.revision upload.directory ]
+               , Html.div [ class "dialog-actions" ]
+                    [ Html.button
+                        [ class "btn btn-danger"
+                        , type_ "button"
+                        , Events.onClick Actions.confirmStorageDeleteUpload
+                        ]
+                        [ Html.text "Delete" ]
+                    , Html.button
+                        [ class "btn"
+                        , type_ "button"
+                        , autofocus True
+                        , Events.onClick Actions.closeStorageDeleteUpload
+                        ]
+                        [ Html.text "Cancel" ]
+                    ]
+               ]
+        )

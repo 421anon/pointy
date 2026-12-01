@@ -1266,6 +1266,11 @@ storageHelpOpen =
     lens ".storageHelpOpen" Model.getStorageHelpOpen (\(Model m) helpOpen -> Model { m | storageHelpOpen = helpOpen })
 
 
+storageFullscreen : Lens ls Model Bool x y
+storageFullscreen =
+    lens ".storageFullscreen" Model.getStorageFullscreen (\(Model m) fullscreen -> Model { m | storageFullscreen = fullscreen })
+
+
 storageDeleteDirectory : Lens ls StorageDeleteUpload DirectoryFolder x y
 storageDeleteDirectory =
     lens ".directory" .directory (\upload directory -> { upload | directory = directory })

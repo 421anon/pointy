@@ -66,7 +66,7 @@ view model =
                 , Compare.viewCompareBanner model
                 , Html.div
                     [ Html.Attributes.class "workspace"
-                    , Html.Events.onClick Organize.closeMenu
+                    , Html.Events.onClick (Flow.seq Organize.closeMenu Actions.closeStoragePanel)
                     ]
                     [ View.Sidebar.view model
                     , Html.div [ Html.Attributes.class "app" ] [ viewCurrentPage ]
