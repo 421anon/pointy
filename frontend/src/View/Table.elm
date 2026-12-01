@@ -273,7 +273,7 @@ viewListing { model, projects, scope, stepConfig, rows, header } =
                 , Html.viewIf (hiddenCount > 0 && not prefs.showHidden)
                     (Html.button
                         [ class "listing-header-hidden"
-                        , title "Show hidden"
+                        , title "Show hidden items"
                         , Events.onClick Actions.toggleListingShowHidden
                         ]
                         [ Html.text (String.fromInt hiddenCount ++ " hidden") ]
@@ -462,15 +462,27 @@ viewRow model rowContext orderedRefs edgeAttrs row =
                 Nothing ->
                     Html.span [ class "record-name-container" ]
                         [ Html.text (row.name ++ "\u{00A0}")
-                        , Html.span [ class "listing-row-id", title ("id: " ++ String.fromInt row.link.id) ]
+                        , Html.span
+                            [ class "listing-row-id"
+                            , title
+                                ((if isFolder then
+                                    "Folder ID: "
+
+                                  else
+                                    "Step ID: "
+                                 )
+                                    ++ String.fromInt row.link.id
+                                )
+                            ]
                             [ Html.text (String.fromInt row.link.id) ]
                         , Html.viewIf row.link.hidden
-                            (iconCustom True "visibility_off" [ class "listing-row-hidden-marker", title "Hidden" ])
+                            (iconCustom True "visibility_off" [ class "listing-row-hidden-marker", title "Hidden from default listing" ])
                         , Html.viewMaybe
                             (\editAction ->
                                 iconCustom True
                                     "edit"
                                     [ class "edit-icon"
+                                    , title "Rename"
                                     , Events.stopPropagationOn "click" (Decode.succeed ( editAction, True ))
                                     ]
                             )
@@ -564,6 +576,7 @@ viewRow model rowContext orderedRefs edgeAttrs row =
             , Html.div [ class "listing-row-actions" ]
                 [ Html.button
                     [ class "icon-btn hamburger-icon-btn-mobile"
+                    , title "Actions"
                     , attribute "popovertarget" popoverId
                     , style "anchor-name" ("--anchor-" ++ popoverId)
                     ]
@@ -655,7 +668,7 @@ viewMtimeBadge mPosix now =
             Html.node "time"
                 [ class "listing-row-mtime"
                 , attribute "datetime" iso
-                , title ("Last modified: " ++ iso)
+                , title ("Last modified: " ++ View.Lib.formatUtcMinute posix ++ " UTC")
                 ]
                 [ Html.text (Time.Distance.inWords posix now) ]
         )
@@ -733,7 +746,7 @@ viewStatusApiData tableName mRecordId status keepColdAnchor =
         (\mPrevStatus ->
             Html.span
                 [ class "status-indicator-wrapper"
-                , title "Loading"
+                , title "Checking status…"
                 ]
                 [ mPrevStatus
                     |> Maybe.map viewStatusPill
@@ -1658,7 +1671,7 @@ viewAddOrEditRecordForm model parentId spec table fields extraSection record =
                         |> Maybe.unwrap []
                             (\ref ->
                                 Model.Lib.entityOtherParents (Model.getProjectIndex model) ref.kind ref.id Nothing
-                                    |> List.map (\linkedParentId -> "in " ++ Model.Lib.canonicalNamePath model linkedParentId)
+                                    |> List.map (\linkedParentId -> "Currently in " ++ Model.Lib.canonicalNamePath model linkedParentId)
                             )
             in
             Select.view
@@ -2074,17 +2087,23 @@ viewStepExtraFormFields model readOnly tableId stepDef =
                     else
                         []
 
-                toTooltip =
+                stepIdTooltip prefix =
                     .id
                         >> Maybe.unwrap []
                             (\id ->
-                                case getStep (Just id) of
-                                    Just step ->
-                                        [ "id: " ++ String.fromInt id ++ " — " ++ typeDisplayName step.type_ ]
-
-                                    Nothing ->
-                                        [ "id: " ++ String.fromInt id ]
+                                [ prefix
+                                    ++ String.fromInt id
+                                    ++ (getStep (Just id)
+                                            |> Maybe.unwrap "" (\step -> " — " ++ typeDisplayName step.type_)
+                                       )
+                                ]
                             )
+
+                toInputTooltip =
+                    stepIdTooltip "Open step #"
+
+                toMenuTooltip =
+                    stepIdTooltip "Step ID: "
 
                 menuLabel item =
                     Maybe.map2 (\id s -> "[" ++ String.fromInt id ++ "] [" ++ typeDisplayName s.type_ ++ "] " ++ item.name) item.id (getStep item.id) |> Maybe.withDefault item.name
@@ -2101,14 +2120,14 @@ viewStepExtraFormFields model readOnly tableId stepDef =
                 , placeholder = ""
                 , inputIcon = Nothing
                 , toInputItemName = .name
-                , toInputItemTooltip = toTooltip
+                , toInputItemTooltip = toInputTooltip
                 , onInputItemClick = .id >> Maybe.map Actions.openStep
                 , related = []
                 , statusNotice = Nothing
                 , emptyNotice = Nothing
                 , toMenuItemName = menuLabel
                 , toMenuItemId = \_ -> Nothing
-                , toMenuItemTooltip = toTooltip
+                , toMenuItemTooltip = toMenuTooltip
                 , onChange = Flow.pure ()
                 , onInputChange = \_ -> Flow.pure ()
                 , onRemove = .id >> Maybe.unwrap (Flow.pure ()) onRemoveStep
@@ -3041,22 +3060,29 @@ viewUploadButton =
 
 
 viewScratchButton : Flow Model () -> Html (Flow Model ())
-viewScratchButton =
-    viewIconButtonWithTooltip "folder_copy" True "From scratch"
+viewScratchButton action =
+    Html.button
+        [ Events.onClick action
+        , class "icon-btn"
+        , title "Add files from a scratch directory"
+        ]
+        [ icon True "folder_copy"
+        , Html.span [ class "icon-btn-text" ] [ Html.text "From scratch" ]
+        ]
 
 
 viewUploadProgress : Int -> UploadProgress -> Html (Flow Model ())
 viewUploadProgress stepId { sent, size } =
-    viewProgressBar { done = Just sent, total = Just size } (Just (Ingest.cancelUpload stepId))
+    viewProgressBar "Uploading" { done = Just sent, total = Just size } (Just (Ingest.cancelUpload stepId))
 
 
 viewIngestProgress : { done : Maybe Int, total : Maybe Int } -> Html (Flow Model ())
 viewIngestProgress progress =
-    viewProgressBar progress Nothing
+    viewProgressBar "Indexing files" progress Nothing
 
 
-viewProgressBar : { done : Maybe Int, total : Maybe Int } -> Maybe (Flow Model ()) -> Html (Flow Model ())
-viewProgressBar { done, total } mCancel =
+viewProgressBar : String -> { done : Maybe Int, total : Maybe Int } -> Maybe (Flow Model ()) -> Html (Flow Model ())
+viewProgressBar activity { done, total } mCancel =
     let
         pct =
             Maybe.map2
@@ -3081,10 +3107,10 @@ viewProgressBar { done, total } mCancel =
         progressTitle =
             case pct of
                 Just value ->
-                    String.fromInt (round value) ++ "%"
+                    activity ++ " (" ++ String.fromInt (round value) ++ "%)"
 
                 Nothing ->
-                    "In progress"
+                    activity ++ "…"
     in
     Html.div
         [ class "upload-progress"

@@ -123,7 +123,7 @@ viewMenuItem isActive domId mId label mDetail tooltip =
         [ Html.span [ class "select-menu-item-label" ]
             (List.map viewSegment label
                 ++ (mId
-                        |> Maybe.map (\itemId -> [ Html.text "\u{00A0}", Html.span [ class "listing-row-id", title ("id: " ++ itemId) ] [ Html.text itemId ] ])
+                        |> Maybe.map (\itemId -> [ Html.text "\u{00A0}", Html.span [ class "listing-row-id", title ("ID: " ++ itemId) ] [ Html.text itemId ] ])
                         |> Maybe.withDefault []
                    )
             )

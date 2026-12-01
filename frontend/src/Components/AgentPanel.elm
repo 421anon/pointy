@@ -587,7 +587,7 @@ viewSessionRowWith now agent label summary =
                 , ( "is-updating", isArchiving || isDeleting )
                 , ( "is-running", isRunning )
                 ]
-            , title ("#" ++ session.sessionId)
+            , title (sessionDisplayName summary)
             , attribute "aria-busy" (boolText (isArchiving || isDeleting))
             ]
     in
@@ -626,7 +626,7 @@ viewSessionRowWith now agent label summary =
                 Html.node "time"
                     [ class "agent-panel__session-date"
                     , attribute "datetime" (Iso8601.fromTime lastTurnAt)
-                    , title ("Last turn: " ++ formatUtcMinute lastTurnAt ++ " UTC")
+                    , title ("Last activity: " ++ formatUtcMinute lastTurnAt ++ " UTC")
                     ]
                     [ Html.text (Time.Distance.inWords lastTurnAt now) ]
             )
@@ -971,7 +971,7 @@ viewSessionTitle agent summary =
                         [ Html.h3 [ class "agent-panel__session-title" ] [ Html.text displayName ]
                         , Html.div [ class "agent-panel__session-title-meta" ]
                             [ Html.span [] [ Html.text (chatStatusLabel session.status) ]
-                            , Html.span [ title session.sessionId ] [ Html.text ("#" ++ shortSha session.sessionId) ]
+                            , Html.span [ title ("Chat ID: " ++ session.sessionId) ] [ Html.text ("#" ++ shortSha session.sessionId) ]
                             , Html.viewIf summary.hasCommits
                                 (Html.span [] [ Html.text "not applied" ])
                             , Html.viewMaybe
@@ -1226,8 +1226,8 @@ viewArtifactPermalink mChat artifact =
         , Html.Attributes.href (Route.toString { artifactRoute | chat = mChat })
         , Html.Attributes.target "_blank"
         , Html.Attributes.rel "noopener noreferrer"
-        , title "Open the captured artifact"
-        , attribute "aria-label" "Open the captured artifact"
+        , title "Open captured output in a new tab"
+        , attribute "aria-label" "Open captured output in a new tab"
         ]
         [ View.Icons.icon False "open_in_new" ]
 

@@ -556,7 +556,11 @@ viewMentionActions entity target =
 
 viewRunAction : EntityId -> Flow Model () -> Html (Flow Model ())
 viewRunAction entity runAction =
-    viewAction ("Run " ++ entityIdText entity) "Run" "play_arrow" runAction
+    let
+        label =
+            "Run " ++ entityIdText entity
+    in
+    viewAction label label "play_arrow" runAction
 
 
 viewAction : String -> String -> String -> Flow Model () -> Html (Flow Model ())

@@ -139,7 +139,7 @@ viewReviewIndicator model spec stepId mReviewedAt reviewed =
                 Nothing
                 (\mPrevious ->
                     Maybe.andThen comparisonChip mPrevious
-                        |> Maybe.map (\chip -> { chip | explanation = "Checking the viewed revision's output. " ++ chip.explanation })
+                        |> Maybe.map (\chip -> { chip | explanation = "Checking this version's output. " ++ chip.explanation })
                 )
                 comparisonChip
                 (\error -> Just (ComparisonChip "danger" "error_outline" "Check failed" ("The review check failed: " ++ Http.errorMessage error)))
@@ -304,7 +304,7 @@ reviewedAtExplanation model mReviewedAt shortRevision =
                     ++ Time.Distance.inWords reviewedAt (Model.getNow model)
                     ++ ", at "
                     ++ formatUtcMinute reviewedAt
-                    ++ "."
+                    ++ " UTC."
             )
             mReviewedAt
 
@@ -644,8 +644,8 @@ viewNewMenu model proj =
             , wrapperClass = "listing-new-menu"
             , triggerAttrs =
                 [ Html.Attributes.class "icon-btn listing-new-button"
-                , Html.Attributes.title "New"
-                , Html.Attributes.attribute "aria-label" "New"
+                , Html.Attributes.title "New folder or step"
+                , Html.Attributes.attribute "aria-label" "New folder or step"
                 ]
             , triggerContent = [ icon True "add" ]
             , content = newFolderAction :: primaryItems ++ [ otherSubmenu ]

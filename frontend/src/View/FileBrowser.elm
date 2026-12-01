@@ -53,11 +53,13 @@ viewHtmlFrame frame =
             []
         , Html.button
             [ class "iframe-zoom-btn zoom-in"
+            , Html.Attributes.title "Zoom in"
             , Html.Events.stopPropagationOn "click" (Decode.succeed ( frame.zoom 1.16, True ))
             ]
             [ icon True "zoom_in" ]
         , Html.button
             [ class "iframe-zoom-btn zoom-out"
+            , Html.Attributes.title "Zoom out"
             , Html.Events.stopPropagationOn "click" (Decode.succeed ( frame.zoom (1 / 1.16), True ))
             ]
             [ icon True "zoom_out" ]
@@ -156,7 +158,7 @@ viewCompareButton model =
 
                 ( tooltip, action, iconName ) =
                     if isPicked then
-                        ( "Already picked", Flow.none, "check_circle" )
+                        ( "Selected for comparison", Flow.none, "check_circle" )
 
                     else if isPicking then
                         let
@@ -164,7 +166,7 @@ viewCompareButton model =
                                 try (compareState << compareSelecting) model
                                     |> Maybe.unwrap "selected file" .fileName
                         in
-                        ( "Pick to compare with " ++ pickedLabel, Actions.selectCompareFile sel, "compare_arrows" )
+                        ( "Compare with " ++ pickedLabel, Actions.selectCompareFile sel, "compare_arrows" )
 
                     else
                         ( "Compare", Actions.startCompare sel, "compare_arrows" )
@@ -675,7 +677,7 @@ viewDirectoryItemWithPath model specName mRecordId mDirCtx isLocked directoryPat
                                     (\url ->
                                         Html.a
                                             [ class "dir-item-icon-btn"
-                                            , Html.Attributes.title "View external"
+                                            , Html.Attributes.title "Open in full-window view"
                                             , href url
                                             , target "_blank"
                                             , rel "noopener noreferrer"
@@ -685,6 +687,7 @@ viewDirectoryItemWithPath model specName mRecordId mDirCtx isLocked directoryPat
                             , Html.viewIf (canView && not (isStorageDeleteContext mDirCtx) && (not (has (just << srcDir) mDirCtx) || Maybe.isJust mSelectedRange)) shareButton
                             , Html.button
                                 [ class "dir-item-icon-btn"
+                                , Html.Attributes.title ("Download " ++ itemName)
                                 , Html.Events.onClick downloadAction
                                 ]
                                 [ icon True "download" ]
@@ -694,7 +697,7 @@ viewDirectoryItemWithPath model specName mRecordId mDirCtx isLocked directoryPat
                                     if file.isDeleted then
                                         Html.button
                                             [ class "dir-item-icon-btn"
-                                            , Html.Attributes.title "Restore"
+                                            , Html.Attributes.title ("Restore " ++ itemName)
                                             , disabled (srcWritePending model mDirCtx)
                                             , Html.Events.onClick (Actions.restoreSrcFile recordId path)
                                             ]
@@ -703,7 +706,7 @@ viewDirectoryItemWithPath model specName mRecordId mDirCtx isLocked directoryPat
                                     else
                                         Html.button
                                             [ class "dir-item-icon-btn"
-                                            , Html.Attributes.title "Delete"
+                                            , Html.Attributes.title ("Delete " ++ itemName)
                                             , disabled (srcWritePending model mDirCtx)
                                             , Html.Events.onClick (Actions.stageSrcFileDeletion recordId path)
                                             ]
@@ -946,6 +949,7 @@ viewDirectoryItemWithPath model specName mRecordId mDirCtx isLocked directoryPat
                         , Html.viewIf isZip <|
                             Html.button
                                 [ class "dir-item-icon-btn"
+                                , Html.Attributes.title ("Download " ++ itemName)
                                 , Html.Events.stopPropagationOn "click" (Decode.succeed ( downloadAction, True ))
                                 ]
                                 [ icon True "download" ]

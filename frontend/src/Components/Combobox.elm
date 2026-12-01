@@ -78,7 +78,7 @@ view config =
                             ]
                          ]
                             ++ (if config.isInvalid item then
-                                    [ title "Not found in suggestions." ]
+                                    [ title "This value was not found in available suggestions." ]
 
                                 else
                                     []

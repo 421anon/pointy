@@ -86,10 +86,10 @@ summaryGutterWidth =
 filterHint : ColumnType -> String
 filterHint colType =
     if isNumericType colType then
-        "Number: >10, >=10, <5, <=5, =7, !=0 or range 10-100"
+        "Filter numbers: >10, >=10, <5, <=5, =7, !=0, or range 10-100"
 
     else
-        "Text: substring, =exact or !=exact"
+        "Filter text: contains text, =exact match, or !=exclude"
 
 
 isNumericType : ColumnType -> Bool
@@ -637,10 +637,12 @@ viewHeaderCell model index col =
         , columnWidthStyle index col
         , Html.Attributes.classList [ ( "sorted", sorted ) ]
         , Html.Events.onClick (toggleSort index)
-        , Html.Attributes.title (filterHint col.type_)
         ]
         [ Html.div [ Html.Attributes.class "delimited-grid-header-cell" ]
-            [ Html.span [ Html.Attributes.class "delimited-grid-header-title" ]
+            [ Html.span
+                [ Html.Attributes.class "delimited-grid-header-title"
+                , Html.Attributes.title ("Sort by " ++ col.title)
+                ]
                 [ Html.text col.title, sortArrow ]
             , Html.input
                 [ Html.Attributes.class "delimited-grid-filter-input"

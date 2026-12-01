@@ -24,7 +24,7 @@ import Time.Distance
 import Toast
 import View.FileBrowser as FileBrowser
 import View.Icons exposing (iconCustom)
-import View.Lib exposing (boolText)
+import View.Lib exposing (boolText, formatUtcMinute)
 import View.Organize as Organize
 import View.Table as Table
 
@@ -255,7 +255,16 @@ viewSummary summary expandable isOpen =
          , type_ "button"
          , Events.onClick Actions.toggleStatusBar
          , disabled (not expandable)
-         , title spoken
+         , title
+            (if not expandable then
+                spoken
+
+             else if isOpen then
+                spoken ++ " — click to hide details"
+
+             else
+                spoken ++ " — click to show details"
+            )
          , attribute "aria-expanded" (boolText isOpen)
          , attribute "aria-label"
             (if expandable then
@@ -390,8 +399,8 @@ viewRepoContext model =
                 Just historicalCommit ->
                     let
                         switchLabel =
-                            "Read-only view of past commit "
-                                ++ historicalCommit
+                            "Read-only view of past revision "
+                                ++ String.left 7 historicalCommit
                                 ++ ". View current version"
                     in
                     Html.a
@@ -410,7 +419,7 @@ viewRepoContext model =
                 Nothing ->
                     let
                         repoTitle =
-                            "Branch " ++ repo.branch ++ " at commit " ++ commit
+                            "Branch " ++ repo.branch ++ " at revision " ++ String.left 7 commit
                     in
                     Html.span
                         [ class "status-bar__repo"
@@ -784,7 +793,7 @@ viewStepButton kind stepId stepName folderTrail folderPath offHeadCommit metaSho
                     (\commit ->
                         Html.span
                             [ class "step-review-revision"
-                            , title ("Building commit " ++ String.left 7 commit ++ ", not the current version")
+                            , title ("Building earlier revision " ++ String.left 7 commit ++ ", not the current version")
                             ]
                             [ Html.span [ class "step-review-revision-hash" ] [ Html.text (String.left 7 commit) ] ]
                     )
@@ -1121,7 +1130,7 @@ viewStorageControl model =
         , classList [ ( "status-bar__control--active", Model.getStorageOpen model ) ]
         , type_ "button"
         , Events.onClick Actions.toggleStoragePanel
-        , title "Storage"
+        , title label
         , attribute "aria-label" label
         , attribute "aria-controls" Actions.storagePanelId
         , attribute "aria-expanded" (boolText (Model.getStorageOpen model))
@@ -1192,7 +1201,7 @@ viewStoragePanel model =
                     (\snapshot ->
                         Html.node "time"
                             [ attribute "datetime" (Iso8601.fromTime snapshot.updatedAt)
-                            , title ("Last checked " ++ Iso8601.fromTime snapshot.updatedAt)
+                            , title ("Last checked: " ++ formatUtcMinute snapshot.updatedAt ++ " UTC")
                             ]
                             [ Html.text ("Checked " ++ Time.Distance.inWords snapshot.updatedAt (Model.getNow model)) ]
                     )
@@ -1461,14 +1470,16 @@ viewStorageToolbar model coldConfigured issueCount visibleGroups =
             not (List.isEmpty visibleStepIds)
                 && List.all (\stepId -> Set.member stepId expandedSteps) visibleStepIds
 
-        filterButton target label countBadge =
+        filterButton target label mTooltip countBadge =
             Html.button
-                [ class "storage-panel__filter-btn"
-                , classList [ ( "storage-panel__filter-btn--active", activeFilter == target ) ]
-                , type_ "button"
-                , attribute "aria-pressed" (boolText (activeFilter == target))
-                , Events.onClick (Actions.setStorageFilter target)
-                ]
+                ([ class "storage-panel__filter-btn"
+                 , classList [ ( "storage-panel__filter-btn--active", activeFilter == target ) ]
+                 , type_ "button"
+                 , attribute "aria-pressed" (boolText (activeFilter == target))
+                 , Events.onClick (Actions.setStorageFilter target)
+                 ]
+                    ++ (Maybe.map (title >> List.singleton) mTooltip |> Maybe.withDefault [])
+                )
                 (Html.text label
                     :: (case countBadge of
                             Just count ->
@@ -1526,18 +1537,19 @@ viewStorageToolbar model coldConfigured issueCount visibleGroups =
             , attribute "role" "group"
             , attribute "aria-label" "Filter by storage state or kind"
             ]
-            ([ filterButton FilterStorageAll "All" Nothing
-             , filterButton FilterStorageLocal "Local" Nothing
+            ([ filterButton FilterStorageAll "All" Nothing Nothing
+             , filterButton FilterStorageLocal "Local" Nothing Nothing
              ]
                 ++ (if coldConfigured then
-                        [ filterButton FilterStorageCold "Cold" Nothing ]
+                        [ filterButton FilterStorageCold "Cold" Nothing Nothing ]
 
                     else
                         []
                    )
-                ++ [ filterButton FilterStorageUploads "Uploads" Nothing
+                ++ [ filterButton FilterStorageUploads "Uploads" Nothing Nothing
                    , filterButton FilterStorageIssues
                         "Issues"
+                        (Just "Show steps with failed or blocked storage actions")
                         (if issueCount > 0 then
                             Just issueCount
 
@@ -2244,7 +2256,12 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group =
                                 , disabled (rewarming || busy || group.blocked /= Nothing)
                                 , Events.onClick (Actions.storageRewarmStepRevisions group.stepId)
                                 , title
-                                    ("Rewarm "
+                                    ((if rewarming then
+                                        "Rewarming "
+
+                                      else
+                                        "Rewarm "
+                                     )
                                         ++ storageCount rewarmCount "cold revision" "cold revisions"
                                         ++ " ("
                                         ++ Model.formatStorageSize rewarmColdBytes
@@ -2278,7 +2295,7 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group =
                                         ++ storageCount (List.length oldLocalRevisions) "old revision" "old revisions"
                                         ++ " ("
                                         ++ Model.formatStorageSize (List.sum (List.map .local oldLocalRevisions))
-                                        ++ "), keeping current."
+                                        ++ "), keeping the current revision local."
                                     )
                                 , attribute "aria-label"
                                     ("Freeze "
@@ -2304,7 +2321,12 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group =
                                 , disabled (starting || busy || group.blocked /= Nothing)
                                 , Events.onClick (Actions.confirmStorageStepOffload group.stepId group.name group.movableLocal group.localRevisionCount)
                                 , title
-                                    ("Freeze "
+                                    ((if starting then
+                                        "Starting to freeze "
+
+                                      else
+                                        "Freeze "
+                                     )
                                         ++ storageCount group.localRevisionCount "local revision" "local revisions"
                                         ++ " ("
                                         ++ Model.formatStorageSize group.movableLocal
@@ -2451,7 +2473,7 @@ viewStorageStepId stepRoutes stepId =
             Html.a
                 [ href (Route.toString route_)
                 , class "storage-panel__step-id"
-                , title ("Open step " ++ String.fromInt stepId)
+                , title ("Open step #" ++ String.fromInt stepId)
                 , Events.stopPropagationOn "click" (Decode.succeed ( Actions.closeStoragePanel, True ))
                 ]
                 [ Html.text ("#" ++ String.fromInt stepId) ]
@@ -2498,6 +2520,19 @@ storageKindLabel kind =
             "Upload"
 
 
+storageKindTooltip : StorageKind -> String
+storageKindTooltip kind =
+    case kind of
+        StorageDerived ->
+            "Output computed by running this step"
+
+        StorageDownload ->
+            "Files downloaded from an external source"
+
+        StorageUpload ->
+            "Files uploaded from your computer or a scratch directory"
+
+
 viewStorageRow : Model -> Bool -> Dict Int Route.Route -> String -> StorageRevision -> Html (Flow Model ())
 viewStorageRow model coldConfigured stepRoutes parentName revision =
     let
@@ -2521,13 +2556,13 @@ viewStorageRow model coldConfigured stepRoutes parentName revision =
         stateBadge =
             case revision.state of
                 StorageCold ->
-                    Just ( "storage-panel__badge--cold", "Frozen" )
+                    Just ( "storage-panel__badge--cold", "Frozen", "Files are in cold storage and must be rewarmed before opening or running." )
 
                 StorageFailed ->
-                    Just ( "storage-panel__badge--danger", "Failed" )
+                    Just ( "storage-panel__badge--danger", "Failed", Maybe.withDefault "A freeze or rewarm operation failed." revision.error )
 
                 StorageUnknown ->
-                    Just ( "storage-panel__badge--muted", "Unknown" )
+                    Just ( "storage-panel__badge--muted", "Unknown", "Storage status is currently unavailable." )
 
                 StorageLocal ->
                     Nothing
@@ -2550,26 +2585,26 @@ viewStorageRow model coldConfigured stepRoutes parentName revision =
                 ([ Html.a
                     [ href (Route.toString revisionRoute)
                     , class "step-review-revision storage-panel__revision"
-                    , title ("Open revision " ++ shortRevision ++ ", committed " ++ Iso8601.fromTime revision.committedAt)
+                    , title ("Open revision " ++ shortRevision ++ ", saved " ++ formatUtcMinute revision.committedAt ++ " UTC")
                     , attribute "aria-label" ("Open revision " ++ shortRevision)
                     , Events.onClick Actions.closeStoragePanel
                     ]
                     [ Html.span [ class "step-review-revision-hash" ] [ Html.text shortRevision ] ]
                  , Html.span
                     [ class "storage-panel__revision-step storage-panel__kind"
-                    , title ("Output kind: " ++ storageKindLabel revision.kind)
+                    , title (storageKindTooltip revision.kind)
                     ]
                     [ Html.text (storageKindLabel revision.kind) ]
                  , Html.viewIf revision.current <|
                     Html.span
                         [ class "storage-panel__badge storage-panel__badge--info"
-                        , title "Current output of this step at the branch head"
+                        , title "Current output of this step in the latest version"
                         ]
                         [ Html.text "Current" ]
                  ]
                     ++ (case stateBadge of
-                            Just ( badgeClass, label ) ->
-                                [ Html.span [ class ("storage-panel__badge " ++ badgeClass) ] [ Html.text label ] ]
+                            Just ( badgeClass, label, badgeTooltip ) ->
+                                [ Html.span [ class ("storage-panel__badge " ++ badgeClass), title badgeTooltip ] [ Html.text label ] ]
 
                             Nothing ->
                                 []
@@ -2577,7 +2612,7 @@ viewStorageRow model coldConfigured stepRoutes parentName revision =
                     ++ [ Html.viewIf (revision.name /= parentName) <|
                             Html.span
                                 [ class "storage-panel__revision-step"
-                                , title ("Historical step name at this commit: " ++ revision.name)
+                                , title ("Step name at this revision: " ++ revision.name)
                                 ]
                                 [ Html.text ("was \"" ++ revision.name ++ "\"") ]
                        , Html.span [ class "storage-panel__age" ]
@@ -2594,7 +2629,7 @@ viewStorageRow model coldConfigured stepRoutes parentName revision =
             , Html.viewIf (shownTotal > 0 && revision.frees < shownTotal) <|
                 Html.span
                     [ class "storage-panel__frees"
-                    , title "Space reclaimed if only this revision is deleted (remaining bytes are shared with other outputs)."
+                    , title "Space freed if only this revision is deleted (the rest is shared with other outputs)."
                     ]
                     [ Html.text ("frees " ++ Model.formatStorageSize revision.frees) ]
             ]
@@ -2645,7 +2680,7 @@ viewStorageRevisionAction model coldConfigured revision blockedId =
                     [ ( "progress-rewarm", storageProgress "Rewarming" revision.done revision.total ) ]
 
                 StorageUnknown ->
-                    [ ( "unavailable", Html.span [ class "storage-panel__unavailable" ] [ Html.text "Status unavailable" ] ) ]
+                    [ ( "unavailable", Html.span [ class "storage-panel__unavailable", title "Storage actions are disabled until storage status is available." ] [ Html.text "Status unavailable" ] ) ]
 
                 StorageCold ->
                     storageRevisionActionEntries model coldConfigured revision blockedId
@@ -2693,7 +2728,16 @@ storageRevisionRewarmButton model revision blockedId =
         , type_ "button"
         , disabled (busy || revision.blocked /= Nothing)
         , Events.onClick (Actions.storageRewarmRevision revision)
-        , title ("Rewarm this revision (" ++ Model.formatStorageSize revision.cold ++ ").")
+        , title
+            ((if rewarming then
+                "Rewarming this revision ("
+
+              else
+                "Rewarm this revision ("
+             )
+                ++ Model.formatStorageSize revision.cold
+                ++ ")."
+            )
         , attribute "aria-label"
             (if rewarming then
                 "Rewarming revision " ++ String.left 7 revision.revision
@@ -2768,13 +2812,13 @@ storageDeleteTooltip revision =
     in
     case revision.kind of
         StorageDerived ->
-            "Delete this output. " ++ frees ++ " This data can be re-derived as long as its inputs still exist."
+            "Delete this output. " ++ frees ++ " This data can be rebuilt as long as its inputs still exist."
 
         StorageDownload ->
             "Delete this downloaded output. " ++ frees ++ " Downloaded files can be fetched again, as long as the source is still available."
 
         StorageUpload ->
-            "Delete this uploaded output. " ++ frees ++ " Uploaded files can't be recreated. To get them back you would have to upload them again. There is no undeleting it."
+            "Delete this uploaded output. " ++ frees ++ " Uploaded files can't be recreated. To get them back you would have to upload them again. This cannot be undone."
 
 
 storageRevisionMoveButton : Model -> StorageRevision -> String -> Html (Flow Model ())
@@ -2802,7 +2846,16 @@ storageRevisionMoveButton model revision blockedId =
         , type_ "button"
         , disabled (busy || revision.blocked /= Nothing)
         , Events.onClick (Actions.confirmOffload revision)
-        , title ("Freeze this revision (" ++ Model.formatStorageSize revision.local ++ ").")
+        , title
+            ((if starting then
+                "Starting to freeze this revision ("
+
+              else
+                "Freeze this revision ("
+             )
+                ++ Model.formatStorageSize revision.local
+                ++ ")."
+            )
         , attribute "aria-label" label
         , attribute "aria-describedby" blockedId
         ]
