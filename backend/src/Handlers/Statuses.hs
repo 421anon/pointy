@@ -46,6 +46,7 @@ import EffectRunner (runAppEffects)
 import Effectful (Eff, IOE, Limit (Unlimited), Persistence (Persistent), UnliftStrategy (ConcUnlift), (:>), withEffToIO)
 import Effectful.Exception (bracket_, catch, try)
 import Effects (App, AppEffects, Nix, pathPresent)
+import RunLedger (recordedStepStatus)
 import UserRepo (ReadRepoContext (..), userRepoPath, withReadRepoTransaction)
 
 resolveStatusesAtCommitWithCertificates :: (Nix :> es, IOE :> es) => Map Int Text -> Map Int (Text, Maybe Text) -> Eff es (Map Int (Text, Maybe Text))
@@ -80,9 +81,29 @@ getBatchedStatuses pid targetCommit = do
         pure (sid, status_)
 
 resolveStatusesFor :: (Nix :> es, IOE :> es) => Map Int Text -> Maybe StepStore -> Map Int (Text, Maybe Text) -> Eff es (Map Int (Text, Maybe Text))
-resolveStatusesFor certificates mStore statuses = case mStore of
-    Just store -> resolveStatusesBatched store statuses
-    Nothing -> resolveStatusesAtCommitWithCertificates certificates statuses
+resolveStatusesFor certificates mStore statuses = do
+    fromLedger <- liftIO $ resolveFromLedger certificates statuses
+    let remaining = Map.difference statuses fromLedger
+    resolved <-
+        if Map.null remaining
+            then pure Map.empty
+            else case mStore of
+                Just store -> resolveStatusesBatched store remaining
+                Nothing -> resolveStatusesAtCommitWithCertificates certificates remaining
+    pure (Map.union fromLedger resolved)
+
+resolveFromLedger :: Map Int Text -> Map Int (Text, Maybe Text) -> IO (Map Int (Text, Maybe Text))
+resolveFromLedger certificates statuses =
+    Map.fromList . concat <$> mapM checkEntry (Map.toList statuses)
+  where
+    checkEntry (sid, (state, _))
+        | state == "failure" || state == "not-started" =
+            case Map.lookup sid certificates of
+                Nothing -> pure []
+                Just certOut -> do
+                    recorded <- recordedStepStatus (unpack certOut)
+                    pure (maybe [] (\status_ -> [(sid, status_)]) recorded)
+        | otherwise = pure []
 
 broadcastProjectStatus :: App es => Int -> Text -> Maybe (Int, (Text, Maybe Text)) -> Eff es ()
 broadcastProjectStatus pid targetCommit mStatusOverride = do

@@ -1057,6 +1057,12 @@ stepLog =
         |> required "reason" (Decode.nullable Decode.string)
         |> required "output" Decode.string
         |> required "log" Decode.string
+        |> optional "domain" (Decode.nullable Decode.string) Nothing
+        |> optional "kind" (Decode.nullable Decode.string) Nothing
+        |> optional "commit" (Decode.nullable Decode.string) Nothing
+        |> optional "stale" Decode.bool False
+        |> optional "jobId" (Decode.nullable Decode.string) Nothing
+        |> optional "occurredAt" (Decode.nullable Decode.string) Nothing
 
 
 buildRef : Decoder Model.Build

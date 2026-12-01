@@ -3,14 +3,29 @@
 module Main (main) where
 
 import BuildRunner (JobId (..), SlurmJob (..), isRunningState)
+import Control.Exception (bracket)
 import Control.Monad (unless)
 import JobOutcome (JobOutcome (..), TerminalState (..), jobOutcome, recordSubmittedJob, recordTerminalStates)
 import JobWatch (awaitJobEnded, markJobsEnded, markTerminalJobs, unwatchJob, watchJob, watchedJobs)
+import RunLedger (clearRunLedger)
 import SlurmWatch (TerminalJob (..), WatchEvent (..), parseWatchEvent, snapshotJobs)
+import System.Environment (lookupEnv, setEnv, unsetEnv)
+import System.IO.Temp (withSystemTempDirectory)
 import System.Timeout (timeout)
 
 main :: IO ()
-main = do
+main =
+    withSystemTempDirectory "slurm-watch-ledger" $ \ledgerDir ->
+        bracket
+            (lookupEnv "POINTY_RUN_LEDGER_DIR")
+            (maybe (unsetEnv "POINTY_RUN_LEDGER_DIR") (setEnv "POINTY_RUN_LEDGER_DIR"))
+            $ \_ -> do
+                setEnv "POINTY_RUN_LEDGER_DIR" ledgerDir
+                clearRunLedger
+                runTests
+
+runTests :: IO ()
+runTests = do
     assertEqual
         "a snapshot frame carries the job, cluster and terminal transcripts, with or without a terminal state"
         ( Right

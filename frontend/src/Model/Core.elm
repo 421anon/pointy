@@ -846,6 +846,12 @@ type alias StepLog =
     , reason : Maybe String
     , output : String
     , log : String
+    , domain : Maybe String
+    , kind : Maybe String
+    , commit : Maybe String
+    , stale : Bool
+    , jobId : Maybe String
+    , occurredAt : Maybe String
     }
 
 

@@ -48,6 +48,7 @@ import JobWatch (markJobNameEnded)
 import NixEvaluator (EvalFailure (..), RepoSource (..))
 import Processes (cli)
 import ProviderHttp (JudgeTask (..))
+import RunLedger (clearRunLedger)
 import Text.Read (readMaybe)
 
 import System.Directory (doesPathExist)
@@ -89,6 +90,7 @@ resetFixture state = do
         pure (Map.keys jobs)
     markJobNameEnded names
     clearAllColdRefusals
+    clearRunLedger
 
 startFixtureWatcher :: FixtureState -> IO ()
 startFixtureWatcher state = void $ forkIO $ forever $ do

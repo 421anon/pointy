@@ -25,6 +25,7 @@ import Data.Text (Text)
 import Effectful (Eff, IOE, (:>))
 import Effects (Nix, Slurm, pathPresent)
 import JobOutcome (jobOutcome, outcomeMessage)
+import RunLedger (recordedStepStatus)
 
 data StepPaths = StepPaths
     { stepCertificate :: FilePath
@@ -65,15 +66,20 @@ resolveStepStatus _ entry@(_, status_)
 resolveStepStatus Nothing entry = return entry
 resolveStepStatus (Just certificate) entry@(sid, (state, _))
     | state == "failure" || state == "not-started" = do
-        outcome <- liftIO $ jobOutcome (unBuildKey (buildKeyForOutPath certificate))
-        case outcome of
-            Just known -> return (sid, ("failure", Just (outcomeMessage known)))
+        recorded <- liftIO $ recordedStepStatus certificate
+        case recorded of
+            Just status_ ->
+                return (sid, status_)
             Nothing -> do
-                mDrv <- lookupDeriver certificate
-                mResolved <- maybe (return Nothing) (resolveBuildLog LocalLogs) mDrv
-                return $ case mResolved of
-                    Just rl -> (sid, ("failure", lastMeaningfulLine (resolvedLog rl)))
-                    Nothing -> entry
+                outcome <- liftIO $ jobOutcome (unBuildKey (buildKeyForOutPath certificate))
+                case outcome of
+                    Just known -> return (sid, ("failure", Just (outcomeMessage known)))
+                    Nothing -> do
+                        mDrv <- lookupDeriver certificate
+                        mResolved <- maybe (return Nothing) (resolveBuildLog LocalLogs) mDrv
+                        return $ case mResolved of
+                            Just rl -> (sid, ("failure", lastMeaningfulLine (resolvedLog rl)))
+                            Nothing -> entry
     | otherwise = return entry
 
 markBuiltOutputs :: (Nix :> es, IOE :> es) => Map Int StepPaths -> Map Int (Text, Maybe Text) -> Eff es (Map Int (Text, Maybe Text))

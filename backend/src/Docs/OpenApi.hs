@@ -399,6 +399,12 @@ instance ToSchema StepLogView where
                 , ("reason", nullableField OpenApiString)
                 , ("output", stringField)
                 , ("log", stringField)
+                , ("domain", nullableField OpenApiString)
+                , ("kind", nullableField OpenApiString)
+                , ("commit", nullableField OpenApiString)
+                , ("stale", Inline (mempty & type_ ?~ OpenApiBoolean))
+                , ("jobId", nullableField OpenApiString)
+                , ("occurredAt", nullableField OpenApiString)
                 ]
       where
         buildSchema =

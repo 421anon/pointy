@@ -5303,9 +5303,40 @@ togglePicked optionNumber question =
     }
 
 
-investigateStepWithAgent : Int -> Model.StepLog -> Flow Model ()
-investigateStepWithAgent stepId stepLog =
-    askAgentInNewChat (Flow.pure ()) [] (investigateStepPrompt stepId stepLog)
+copyDiagnosticText : String -> Flow Model ()
+copyDiagnosticText text =
+    callJs "copyToClipboard" Encode.string (Decode.succeed ()) text
+        |> Flow.seq (addToast True "Copied to clipboard")
+
+
+investigateStepWithAgent : Int -> Maybe String -> Maybe Model.StepLog -> Flow Model ()
+investigateStepWithAgent stepId statusReason mStepLog =
+    askAgentInNewChat (Flow.pure ()) [] (investigateStepFailurePrompt stepId statusReason mStepLog)
+
+
+investigateStepFailurePrompt : Int -> Maybe String -> Maybe Model.StepLog -> String
+investigateStepFailurePrompt stepId statusReason mStepLog =
+    case mStepLog of
+        Just stepLog ->
+            investigateStepPrompt stepId stepLog
+
+        Nothing ->
+            let
+                reasonText =
+                    case statusReason of
+                        Just message ->
+                            "\nReported failure: " ++ message
+
+                        Nothing ->
+                            ""
+            in
+            "Investigate why step "
+                ++ String.fromInt stepId
+                ++ " failed."
+                ++ reasonText
+                ++ "\n\nUse `step_diagnostics` on step "
+                ++ String.fromInt stepId
+                ++ " to inspect any recorded ledger summary, Slurm job state, or log output."
 
 
 askAgentInNewChat : Flow Model () -> List Model.ComposerAttachment -> String -> Flow Model ()
@@ -5376,14 +5407,54 @@ investigateStepPrompt stepId stepLog =
 
                 Nothing ->
                     ""
+
+        metaParts =
+            List.filterMap identity
+                [ Maybe.map (\d -> "Domain: " ++ d) stepLog.domain
+                , Maybe.map (\k -> "Kind: " ++ k) stepLog.kind
+                , Maybe.map (\j -> "Slurm job: " ++ j) stepLog.jobId
+                , Maybe.map (\c -> "Commit: " ++ String.left 8 c ++ (if stepLog.stale then " (previous commit)" else "")) stepLog.commit
+                ]
+
+        meta =
+            if List.isEmpty metaParts then
+                ""
+
+            else
+                "\n" ++ String.join " | " metaParts
+
+        rawBody =
+            if String.isEmpty (String.trim stepLog.log) then
+                stepLog.output
+
+            else
+                stepLog.log
+
+        promptLogLimit =
+            16000
+
+        logBody =
+            if String.length rawBody <= promptLogLimit then
+                rawBody
+
+            else
+                "[... truncated; call step_diagnostics on step "
+                    ++ String.fromInt stepId
+                    ++ " with tailLines=0 for the full log ...]\n"
+                    ++ String.right promptLogLimit rawBody
     in
     headline
         ++ "\n\nFailed build: "
         ++ failure
         ++ via
+        ++ meta
         ++ reason
-        ++ "\n\nBuild log:\n"
-        ++ stepLog.log
+        ++ (if String.isEmpty (String.trim logBody) then
+                ""
+
+            else
+                "\n\nBuild log:\n" ++ logBody
+           )
 
 
 buildFailureReason : Model.Stage -> String

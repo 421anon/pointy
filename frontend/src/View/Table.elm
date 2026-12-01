@@ -821,39 +821,128 @@ viewStatusPopover popoverId attributes heading headerActions body =
         ]
 
 
-viewStepLogPopover : String -> ApiData StepLog -> Int -> Html (Flow Model ())
-viewStepLogPopover tableName logState stepId =
+viewStepLogPopover : String -> Status -> ApiData StepLog -> Int -> Html (Flow Model ())
+viewStepLogPopover tableName status logState stepId =
     let
         popoverId =
             statusPopoverId tableName stepId
+
+        statusReason =
+            case status of
+                StatusFailure msg ->
+                    msg
+
+                StatusCertificationFailed msg ->
+                    msg
+
+                StatusInputsCold msg ->
+                    msg
+
+                _ ->
+                    Nothing
+
+        copyText =
+            case logState of
+                Success stepLog ->
+                    Just (formatCopyDiagnostics statusReason stepLog)
+
+                Error err ->
+                    Just (Maybe.withDefault (Http.errorMessage err) statusReason)
+
+                _ ->
+                    statusReason
+
+        canInvestigate =
+            ApiData.toMaybe logState /= Nothing || hasStatusPopover status
     in
     viewStatusPopover popoverId
         []
         ("Build log for step " ++ String.fromInt stepId)
         [ Html.viewMaybe
-            (\stepLog ->
+            (\text ->
                 Html.button
                     [ class "icon-btn"
-                    , title "Investigate with agent"
-                    , Events.onClick (Actions.hidePopover popoverId |> Flow.seq (Actions.investigateStepWithAgent stepId stepLog))
+                    , title "Copy error diagnostics"
+                    , Events.onClick (Actions.copyDiagnosticText text)
                     ]
-                    [ icon False "smart_toy" ]
+                    [ icon False "content_copy" ]
             )
-            (ApiData.toMaybe logState)
+            copyText
+        , Html.viewIf canInvestigate
+            (Html.button
+                [ class "icon-btn"
+                , title "Investigate with agent"
+                , Events.onClick (Actions.hidePopover popoverId |> Flow.seq (Actions.investigateStepWithAgent stepId statusReason (ApiData.toMaybe logState)))
+                ]
+                [ icon False "smart_toy" ]
+            )
         ]
         [ case logState of
             NotAsked ->
-                Html.text "Loading build log..."
+                viewPendingLog statusReason "Loading build log..."
 
             Loading _ ->
-                Html.text "Loading build log..."
+                viewPendingLog statusReason "Loading build log..."
 
             Success stepLog ->
                 viewStepLog popoverId stepId stepLog
 
             Error err ->
-                Html.text (Http.errorMessage err)
+                Html.div [ class "step-log-content" ]
+                    [ Html.viewMaybe
+                        (\message -> Html.p [ class "step-log-note" ] [ Html.text message ])
+                        statusReason
+                    , Html.p [ class "step-log-muted" ]
+                        [ Html.text ("Build log unavailable: " ++ Http.errorMessage err) ]
+                    ]
         ]
+
+
+viewPendingLog : Maybe String -> String -> Html (Flow Model ())
+viewPendingLog statusReason message =
+    Html.div [ class "step-log-content" ]
+        [ Html.viewMaybe
+            (\reason -> Html.p [ class "step-log-note" ] [ Html.text reason ])
+            statusReason
+        , Html.p [ class "step-log-muted" ] [ Html.text message ]
+        ]
+
+
+formatCopyDiagnostics : Maybe String -> StepLog -> String
+formatCopyDiagnostics statusReason stepLog =
+    let
+        reasonLine =
+            stepLog.reason
+                |> Maybe.orElse statusReason
+
+        metaLine =
+            List.filterMap identity
+                [ Maybe.map (\d -> "domain=" ++ d) stepLog.domain
+                , Maybe.map (\k -> "kind=" ++ k) stepLog.kind
+                , Maybe.map (\j -> "job=" ++ j) stepLog.jobId
+                , Maybe.map (\c -> "commit=" ++ c) stepLog.commit
+                ]
+                |> (\parts ->
+                        if List.isEmpty parts then
+                            Nothing
+
+                        else
+                            Just (String.join " " parts)
+                   )
+
+        body =
+            if String.isEmpty (String.trim stepLog.log) then
+                if String.isEmpty (String.trim stepLog.output) then
+                    Nothing
+
+                else
+                    Just stepLog.output
+
+            else
+                Just stepLog.log
+    in
+    List.filterMap identity [ metaLine, reasonLine, body ]
+        |> String.join "\n\n"
 
 
 viewColdInputsPopover : String -> TableSpec.StepSpec -> Model.ColdInputEntry -> Int -> Html (Flow Model ())
@@ -1139,13 +1228,85 @@ stepSpans ids =
 viewStepLog : String -> Int -> StepLog -> Html (Flow Model ())
 viewStepLog popoverId stepId stepLog =
     let
+        staleBanner =
+            if stepLog.stale then
+                let
+                    commitLabel =
+                        stepLog.commit
+                            |> Maybe.map (String.left 8)
+                            |> Maybe.withDefault "an earlier revision"
+                in
+                Html.p [ class "step-log-stale" ]
+                    [ Html.text ("Showing last recorded failure from commit " ++ commitLabel ++ ".") ]
+
+            else
+                Html.nothing
+
+        metaRow =
+            let
+                domainChip =
+                    Maybe.map
+                        (\d ->
+                            Html.span
+                                [ class
+                                    (if d == "infra" then
+                                        "step-log-badge step-log-badge-infra"
+
+                                     else
+                                        "step-log-badge step-log-badge-user"
+                                    )
+                                ]
+                                [ Html.text d ]
+                        )
+                        stepLog.domain
+
+                kindChip =
+                    Maybe.map (\k -> Html.span [ class "step-log-via-chip" ] [ Html.text k ]) stepLog.kind
+
+                jobChip =
+                    Maybe.map (\j -> Html.span [ class "step-log-via-chip" ] [ Html.text ("Slurm #" ++ j) ]) stepLog.jobId
+
+                commitChip =
+                    Maybe.map (\c -> Html.span [ class "step-log-via-chip" ] [ Html.text (String.left 8 c) ]) stepLog.commit
+
+                chips =
+                    List.filterMap identity [ domainChip, kindChip, jobChip, commitChip ]
+            in
+            if List.isEmpty chips then
+                Html.nothing
+
+            else
+                Html.div [ class "step-log-meta" ] chips
+
         output =
             if String.isEmpty (String.trim stepLog.output) then
-                Html.text "Build log is empty."
+                if stepLog.reason /= Nothing then
+                    Html.nothing
+
+                else
+                    Html.p [ class "step-log-muted" ] [ Html.text "Build log is empty." ]
 
             else
                 Html.div [ class "step-log-pre" ]
                     [ AnsiLog.view (AnsiLog.update stepLog.output (AnsiLog.init AnsiLog.Cooked)) ]
+
+        rawSection =
+            let
+                trimmedRaw =
+                    String.trim stepLog.log
+
+                trimmedOutput =
+                    String.trim stepLog.output
+            in
+            if String.isEmpty trimmedRaw || trimmedRaw == trimmedOutput then
+                Html.nothing
+
+            else
+                Html.details [ class "step-log-raw" ]
+                    [ Html.summary [] [ Html.text "Full raw log" ]
+                    , Html.div [ class "step-log-pre" ]
+                        [ AnsiLog.view (AnsiLog.update stepLog.log (AnsiLog.init AnsiLog.Cooked)) ]
+                    ]
 
         details =
             case stepLog.failed of
@@ -1173,12 +1334,13 @@ viewStepLog popoverId stepId stepLog =
                     [ viewBuildFailure popoverId stepLog.failed stepLog.via
                     , viewLogOwner stepLog.failed
                     ]
+
         reason =
             Html.viewMaybe
                 (\message -> Html.p [ class "step-log-note" ] [ Html.text message ])
                 stepLog.reason
     in
-    Html.div [ class "step-log-content" ] (details ++ [ reason, output ])
+    Html.div [ class "step-log-content" ] ([ staleBanner, metaRow ] ++ details ++ [ reason, output, rawSection ])
 
 
 viewBuildFailure : String -> Build -> List Build -> Html (Flow Model ())
@@ -1300,7 +1462,7 @@ viewStepRecordStatusPopover name entry coldInputs_ logState ingesting coldPopove
             else
                 case status of
                     Just status_ ->
-                        Html.viewIf (hasStatusPopover status_) (viewStepLogPopover name logState stepId)
+                        Html.viewIf (hasStatusPopover status_) (viewStepLogPopover name status_ logState stepId)
 
                     Nothing ->
                         Html.nothing

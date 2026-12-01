@@ -5,13 +5,15 @@ module StepLog (
     BuildStage (..),
     StepBuild (..),
     StepLogView (..),
+    logSections,
+    shownOutput,
     stepLogView,
     stepLogWithoutLog,
 ) where
 
 import BuildLog (ResolvedLog (..))
-import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), decodeStrict, object, withObject, (.:), (.:?), (.=))
-import Data.Aeson.Types (parseMaybe)
+import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), decodeStrict, object, withObject, withText, (.:), (.:?), (.=))
+import Data.Aeson.Types (Parser, parseMaybe)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
@@ -21,16 +23,35 @@ import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Data.Time.Clock (UTCTime)
 import System.FilePath (takeFileName)
 import Text.Read (readMaybe)
 
 data BuildStage = StageBuild | StageTypeCheck
     deriving (Eq, Show)
 
+instance ToJSON BuildStage where
+    toJSON StageBuild = String "build"
+    toJSON StageTypeCheck = String "typeCheck"
+
+instance FromJSON BuildStage where
+    parseJSON = withText "BuildStage" $ \value -> case value of
+        "build" -> pure StageBuild
+        "typeCheck" -> pure StageTypeCheck
+        other -> fail ("unknown build stage: " ++ T.unpack other)
+
 data BuildRef
     = StepRef Int Text BuildStage
     | PackageRef Text
     deriving (Eq, Show)
+
+instance FromJSON BuildRef where
+    parseJSON = withObject "BuildRef" $ \o -> do
+        kind <- o .: "kind" :: Parser Text
+        case kind of
+            "step" -> StepRef <$> o .: "stepId" <*> o .: "name" <*> o .: "stage"
+            "package" -> PackageRef <$> o .: "name"
+            other -> fail ("unknown build kind: " ++ T.unpack other)
 
 data LogSection = LogSection
     { sectionPhase :: Maybe Text
@@ -44,6 +65,12 @@ data StepLogView = StepLogView
     , viewReason :: Maybe Text
     , viewOutput :: Text
     , viewLog :: Text
+    , viewDomain :: Maybe Text
+    , viewKind :: Maybe Text
+    , viewCommit :: Maybe Text
+    , viewStale :: Bool
+    , viewJobId :: Maybe Text
+    , viewOccurredAt :: Maybe UTCTime
     }
     deriving (Eq, Show)
 
@@ -64,10 +91,7 @@ instance FromJSON StepBuild where
 
 instance ToJSON BuildRef where
     toJSON (StepRef stepId name stage) =
-        object ["kind" .= ("step" :: Text), "stepId" .= stepId, "name" .= name, "stage" .= stageName stage]
-      where
-        stageName StageBuild = "build" :: Text
-        stageName StageTypeCheck = "typeCheck"
+        object ["kind" .= ("step" :: Text), "stepId" .= stepId, "name" .= name, "stage" .= stage]
     toJSON (PackageRef name) = object ["kind" .= ("package" :: Text), "name" .= name]
 
 instance ToJSON StepLogView where
@@ -78,6 +102,12 @@ instance ToJSON StepLogView where
             , "reason" .= viewReason view
             , "output" .= viewOutput view
             , "log" .= viewLog view
+            , "domain" .= viewDomain view
+            , "kind" .= viewKind view
+            , "commit" .= viewCommit view
+            , "stale" .= viewStale view
+            , "jobId" .= viewJobId view
+            , "occurredAt" .= viewOccurredAt view
             ]
 
 stepLogView :: Int -> [StepBuild] -> Maybe Text -> ResolvedLog -> StepLogView
@@ -86,14 +116,26 @@ stepLogView requested builds reason resolved =
         { viewFailed = failedRef
         , viewVia = filter (not . isRequested) (map (fst . describe) (resolvedVia resolved))
         , viewReason = reason
-        , viewOutput = shownOutput failedPhases (logSections (resolvedLog resolved))
-        , viewLog = TE.decodeUtf8Lenient (resolvedLog resolved)
+        , viewOutput = selectedOutput
+        , viewLog = rawText
+        , viewDomain = Nothing
+        , viewKind = Nothing
+        , viewCommit = Nothing
+        , viewStale = False
+        , viewJobId = Nothing
+        , viewOccurredAt = Nothing
         }
   where
     (failedRef, failedPhases) = describe (resolvedDrv resolved)
     describe drv = Map.findWithDefault (PackageRef (derivationName drv), Nothing) drv (buildIndex builds)
     isRequested (StepRef stepId _ _) = stepId == requested
     isRequested (PackageRef _) = False
+    rawText = TE.decodeUtf8Lenient (resolvedLog resolved)
+    filteredOutput = shownOutput failedPhases (logSections (resolvedLog resolved))
+    selectedOutput =
+        if T.null (T.strip filteredOutput) && not (T.null (T.strip rawText))
+            then T.stripEnd rawText
+            else filteredOutput
 
 stepLogWithoutLog :: Int -> [StepBuild] -> Text -> StepLogView
 stepLogWithoutLog requested builds reason =
@@ -103,6 +145,12 @@ stepLogWithoutLog requested builds reason =
         , viewReason = Just reason
         , viewOutput = ""
         , viewLog = ""
+        , viewDomain = Nothing
+        , viewKind = Nothing
+        , viewCommit = Nothing
+        , viewStale = False
+        , viewJobId = Nothing
+        , viewOccurredAt = Nothing
         }
   where
     requestedRef =

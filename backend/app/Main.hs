@@ -14,6 +14,7 @@ import Handlers.RunStep (restoreJobsFromSlurm)
 import Handlers.Storage (withPathMutationLock)
 import Handlers.Statuses (restoreRunningStatuses)
 import Interpreters.Production (runProduction)
+import RunLedger (initRunLedger)
 import SlurmWatch (startSlurmWatch)
 import Data.Maybe (fromMaybe)
 import System.Environment (lookupEnv)
@@ -32,6 +33,8 @@ main = do
     prepareAgentCgroup
     putStrLn "Ensuring user repo is configured..."
     ensureUserRepo config
+    putStrLn "Loading run diagnostics ledger..."
+    initRunLedger
     putStrLn "Resetting stale agent runner state..."
     sweepStaleRunningSessions
 

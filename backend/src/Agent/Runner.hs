@@ -93,6 +93,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
 import Data.Time.Clock (getCurrentTime)
+import RunLedger (runLedgerDirectory)
 import Servant (Handler, err404, errBody, throwError)
 import qualified Servant.Types.SourceT as S
 import Sse (SseResponse, sseEvent, sseEventWithId, sseResponse)
@@ -547,6 +548,8 @@ withConfiguredRunner :: AgentConfig -> AgentSession -> AgentRole -> FilePath -> 
 withConfiguredRunner cfg session_ role logPath sessionFlag outputMarker reviewedSteps action = do
     repoPath <- userRepoPath
     nixBind <- nixDaemonBindArgs
+    ledgerDir <- runLedgerDirectory
+    createDirectoryIfMissing True ledgerDir
     chat <- prepareChatModel role
     memoryMax <- agentMemoryMax
     extensionsDir <- (</> "extensions") <$> piAgentConfigDir
@@ -578,6 +581,7 @@ withConfiguredRunner cfg session_ role logPath sessionFlag outputMarker reviewed
             map expand (agentSboxArgs cfg)
                 ++ bindPath worktree
                 ++ bindPathReadOnly repoPath
+                ++ bindPathReadOnly ledgerDir
                 ++ concatMap bindPath conflictWorktrees
                 ++ concatMap bindPathReadOnly readOnlySteps
                 ++ nixBind
@@ -612,6 +616,7 @@ withConfiguredRunner cfg session_ role logPath sessionFlag outputMarker reviewed
             [ ("HOME", toolHome)
             , ("POINTY_AGENT_WORKTREE", worktree)
             , ("POINTY_AGENT_SESSION_ID", T.unpack (sessionId session_))
+            , ("POINTY_RUN_LEDGER_DIR", ledgerDir)
             ]
     runnerEnv <-
         runnerEnvironment

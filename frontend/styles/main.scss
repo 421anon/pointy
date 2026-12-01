@@ -2984,6 +2984,65 @@ button.step-log-via-chip {
   background: var(--state-warning-outline);
   font-size: var(--font-size-sm);
   color: var(--text-primary);
+  user-select: text;
+}
+
+.step-log-stale {
+  margin: 0;
+  padding: var(--spacing-xs) var(--spacing-sm);
+  border: 1px solid var(--state-warning-outline);
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--state-warning-outline) 35%, transparent);
+  font-size: var(--font-size-sm);
+  color: var(--text-primary);
+  user-select: text;
+}
+
+.step-log-muted {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  color: var(--text-muted);
+  user-select: text;
+}
+
+.step-log-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--spacing-xs);
+  font-size: var(--font-size-sm);
+  user-select: text;
+}
+
+.step-log-badge {
+  display: inline-block;
+  padding: var(--spacing-2xs) var(--spacing-xs);
+  border-radius: var(--radius-xs);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+}
+
+.step-log-badge-infra {
+  border: 1px solid var(--state-warning-outline);
+  background: var(--state-warning-outline);
+  color: var(--text-primary);
+}
+
+.step-log-badge-user {
+  border: 1px solid var(--state-danger-outline);
+  background: color-mix(in srgb, var(--state-danger) 15%, transparent);
+  color: var(--text-primary);
+}
+
+.step-log-raw {
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+
+  > summary {
+    cursor: pointer;
+    margin-bottom: var(--spacing-xs);
+    user-select: none;
+  }
 }
 
 .cold-card {
@@ -3153,6 +3212,7 @@ button.step-log-via-chip {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   font-size: var(--font-size-sm);
   line-height: 1.4;
+  user-select: text;
 
   > pre {
     margin: 0;

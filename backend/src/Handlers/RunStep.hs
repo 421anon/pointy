@@ -19,11 +19,12 @@ module Handlers.RunStep (
 ) where
 
 import Bisect (bisectBatch)
-import BuildLog (LogAccess (..), mirrorBuildLog, resolveBuildLog, validPaths)
+import BuildLog (LogAccess (..), ResolvedLog (..), lastMeaningfulLine, mirrorBuildLog, resolveBuildLog, validPaths)
 import BuildRunner (BuildKey (..), JobComment (..), JobId (..), SlurmJob (..), StepRequirements (..), buildKeyForOutPath, cancel, decodeJobComment, encodeJobComment, isDerivationPath, isRunningState, queryJobIds, querySlurmJobs, realiseCommand, runningJobNames, submitAndWait, submitJob, waitForCompletion)
 import Certificates (renderIdList)
 import ClusterBus (buildingSteps, clearBuildRequest, markQueued, requestBuild, requestStop, stopRequested, takeStopRequest)
 import ColdRefusal (clearColdRefusals, recordColdRefusal)
+import Control.Applicative ((<|>))
 import Control.Concurrent (forkIO)
 import Control.Concurrent.Async (mapConcurrently_)
 import Control.Concurrent.STM (atomically)
@@ -33,7 +34,7 @@ import Control.Monad (foldM, forM_, unless, void, when)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Class (lift)
-import Data.Aeson (FromJSON (..), eitherDecode, eitherDecodeStrict', withObject, (.:))
+import Data.Aeson (FromJSON (..), eitherDecodeStrict', withObject, (.:))
 import Data.ByteString (ByteString)
 import EvalOutput (evalOutputText)
 import Data.List (intercalate, isPrefixOf, nub, partition)
@@ -41,17 +42,19 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Lazy as TL
 import qualified Data.Text.Lazy.Encoding as TLE
 import EffectRunner (runAppEffects)
 import Effects (App, AppM, Eval, Nix, StoreRelease, coldStorageConfigured, listDerivationRootJobs, pathPresent, pathValid, rootDerivationForJob, rootStorePath, settleJobs, unrootDerivationRoot, unrootDerivationRootsForJob)
-import JobOutcome (jobOutcome, latestJobIdFor, outcomeMessage)
+import JobOutcome (JobOutcome, jobOutcome, jobTerminalState, latestJobIdFor, outcomeMessage)
 import Effectful (Eff, IOE, (:>))
 import Effectful.Exception (finally, onException)
 import Handlers.Cold (coldFilesFor, mapColdProvider)
 import Handlers.Statuses (broadcastFailedStepForProjects, broadcastKnownStepStatus, broadcastSingleStepForProjects, broadcastStatusForStepProjects, broadcastStepCertificateAtMovedHead, trackBuild)
+import RunLedger (AttemptState (..), FailureDomain (..), FailureKind (..), RunAttempt (..), failureDomainName, failureKindName, lookupAttemptByCertDrv, lookupAttemptByCertOut, lookupAttemptByStepId, recordRunColdBlocked, recordRunEnqueued, recordRunFailed, recordRunSubmissionFailure, recordRunSucceeded, stepLogFromAttempt)
 import Servant (NoContent (..), err404, err500, errBody)
-import StepLog (StepBuild, StepLogView, stepLogView, stepLogWithoutLog)
+import StepLog (BuildRef (..), BuildStage (..), StepBuild, StepLogView (..), stepLogView, stepLogWithoutLog)
 import System.Exit (ExitCode (..))
 import UserRepo (ReadRepoContext (..), ensureRepoCommit, runNixEvalJsonApplyInRepo, runNixEvalJsonInRepo, runNixEvalRawInRepo, withReadRepoTransaction)
 import StorageBus (outputsBuilt)
@@ -84,7 +87,7 @@ runStepSync eid commit = do
             liftIO $ clearColdRefusals (T.pack targetCommit) stepIds
             submitted <- lift $ submitGraph halted ctx graph stepIds
             stopped <- liftIO $ takeStopRequest eid
-            when stopped $ lift $ mapM_ cancel [buildKey | Just (Enqueued _ buildKey _ _) <- [Map.lookup eid submitted]]
+            when stopped $ lift $ mapM_ cancel [buildKey | Just (Enqueued _ _ buildKey _ _) <- [Map.lookup eid submitted]]
             return submitted
         unless (Map.member eid outcomes) $ lift $ broadcastStatusForStepProjects eid (T.pack targetCommit) Nothing
         liftIO $ mapConcurrently_ (runAppEffects . finishStep ctx) (Map.toList outcomes)
@@ -102,14 +105,61 @@ stepLogHandler eid commit = do
                     return (repoPath, maybe commitHash T.unpack commit)
 
         let ctx = ReadRepoContext repoPath targetCommit
-        target <- resolveStepTarget ctx eid
-        outcome <- liftIO $ jobOutcome (unBuildKey (buildKeyForOutPath (stepTargetPath target)))
-        resolved <- lift $ resolveBuildLog RemoteLogs (stepTargetDrv target)
-        let reason = outcomeMessage <$> outcome
-        builds <- stepBuildsUpstreamOf ctx eid
-        return $ case resolved of
-            Just resolvedLog -> Just (stepLogView eid builds reason resolvedLog)
-            Nothing -> stepLogWithoutLog eid builds <$> reason
+            targetCommitText = T.pack targetCommit
+        eTarget <- lift $ runExceptT (resolveStepTarget ctx eid)
+        builds <- either (const []) id <$> lift (runExceptT (stepBuildsUpstreamOf ctx eid))
+        case eTarget of
+            Right target -> do
+                let certDrv = stepTargetDrv target
+                    certOut = stepTargetPath target
+                    buildKey = unBuildKey (buildKeyForOutPath certOut)
+                mDrvAttempt <- liftIO $ lookupAttemptByCertDrv certDrv
+                mOutAttempt <- case mDrvAttempt of
+                    Just _ -> pure mDrvAttempt
+                    Nothing -> liftIO $ lookupAttemptByCertOut certOut
+                mOutcome <- liftIO $ jobOutcome buildKey
+                mJobId <- liftIO $ latestJobIdFor buildKey
+                resolved <- lift $ resolveBuildLog RemoteLogs certDrv
+                let reason = outcomeMessage <$> mOutcome
+                    inferredFromView view = case mOutcome of
+                        Just _ -> (InfraFailure, ClusterKilled)
+                        Nothing -> classifyBuildRef eid (viewFailed view)
+                    enrichWithAttempt mAtt baseView =
+                        let (dom, knd) = inferredFromView baseView
+                         in baseView
+                                { viewDomain = (failureDomainName <$> (mAtt >>= attemptDomain)) <|> Just (failureDomainName dom)
+                                , viewKind = (failureKindName <$> (mAtt >>= attemptKind)) <|> Just (failureKindName knd)
+                                , viewCommit = (attemptCommit <$> mAtt) <|> Just targetCommitText
+                                , viewJobId = (mAtt >>= attemptJobId) <|> fmap T.pack mJobId
+                                , viewOccurredAt = mAtt >>= (\a -> attemptFinishedAt a <|> Just (attemptStartedAt a))
+                                }
+                case (resolved, mOutAttempt) of
+                    (Just rLog, _) ->
+                        return $ Just (enrichWithAttempt mOutAttempt (stepLogView eid builds reason rLog))
+                    (Nothing, Just attempt) | isFailureAttempt attempt ->
+                        Just <$> liftIO (stepLogFromAttempt builds False attempt)
+                    (Nothing, _) -> case reason of
+                        Just msg ->
+                            return $
+                                Just
+                                    (stepLogWithoutLog eid builds msg)
+                                        { viewDomain = Just (failureDomainName InfraFailure)
+                                        , viewKind = Just (failureKindName ClusterKilled)
+                                        , viewCommit = Just targetCommitText
+                                        , viewJobId = fmap T.pack mJobId
+                                        }
+                        Nothing -> do
+                            mStepAttempt <- liftIO $ lookupAttemptByStepId eid
+                            case mStepAttempt of
+                                Just attempt | isFailureAttempt attempt ->
+                                    Just <$> liftIO (stepLogFromAttempt builds (attemptCommit attempt /= targetCommitText) attempt)
+                                _ -> return Nothing
+            Left targetErr -> do
+                mStepAttempt <- liftIO $ lookupAttemptByStepId eid
+                case mStepAttempt of
+                    Just attempt | isFailureAttempt attempt ->
+                        Just <$> liftIO (stepLogFromAttempt builds (attemptCommit attempt /= targetCommitText) attempt)
+                    _ -> throwError targetErr
 
     case result of
         Left err -> throwError $ err500{errBody = TLE.encodeUtf8 (TL.pack err)}
@@ -120,6 +170,9 @@ stepLogHandler eid commit = do
                         TLE.encodeUtf8 (TL.pack ("No build log available for step " ++ show eid))
                     }
         Right (Just view) -> return view
+  where
+    isFailureAttempt attempt =
+        attemptState attempt == AttemptFailed || attemptState attempt == AttemptColdBlocked
 
 stepBuildsUpstreamOf :: (Eval :> es) => ReadRepoContext -> Int -> ExceptT String (Eff es) [StepBuild]
 stepBuildsUpstreamOf ctx eid = do
@@ -181,9 +234,9 @@ certificateOrLegacyStep = "step: { path = (step.certificate or step).outPath; dr
 
 data SubmitOutcome
     = AlreadyCertified FilePath
-    | Enqueued FilePath BuildKey [JobId] FilePath
-    | NotSubmitted String
-    | NotSubmittedCold [Int] (Set.Set T.Text) String
+    | Enqueued FilePath FilePath BuildKey [JobId] FilePath
+    | NotSubmitted (Maybe StepTarget) String
+    | NotSubmittedCold (Maybe StepTarget) [Int] (Set.Set T.Text) String
 
 data ColdCheck = FilesLocal | FilesCold (Set.Set T.Text) String
 
@@ -205,7 +258,7 @@ submitGraph halted ctx graph stepIds = do
 submitStep :: App es => ReadRepoContext -> (FilePath -> FilePath -> Eff es Bool) -> (FilePath -> Eff es Bool) -> Map.Map Int SubmitOutcome -> [Int] -> Int -> Either String StepTarget -> Eff es SubmitOutcome
 submitStep ctx isCertified isOutputBuilt outcomes deps sid resolvedTarget
     | not (null failedOn) =
-        return $ NotSubmitted $ "dependency step(s) " ++ show failedOn ++ " could not be scheduled"
+        return $ NotSubmitted maybeTarget $ "dependency step(s) " ++ show failedOn ++ " could not be scheduled"
     | otherwise = do
         result <- runExceptT $ do
             target <- liftEither resolvedTarget
@@ -220,7 +273,7 @@ submitStep ctx isCertified isOutputBuilt outcomes deps sid resolvedTarget
                     if not (null existing)
                         then do
                             (rootedTarget, root) <- ExceptT $ ensureRooted ctx sid target
-                            return $ Enqueued (stepTargetPath rootedTarget) buildKey existing root
+                            return $ Enqueued (stepTargetPath rootedTarget) (stepTargetDrv rootedTarget) buildKey existing root
                         else do
                             outputBuilt <- lift $ isOutputBuilt (stepTargetOutput target)
                             check <- if outputBuilt then checkOffloadedOutput sid (stepTargetOutput target) else checkOffloadedInputs ctx sid builtInputs
@@ -228,21 +281,22 @@ submitStep ctx isCertified isOutputBuilt outcomes deps sid resolvedTarget
                                 (FilesLocal, []) -> submitBuild ctx sid depJobIds certificate target buildKey
                                 (FilesLocal, _) -> return (coldRefusal coldRoots [] Set.empty)
                                 (FilesCold ownReads ownMessage, _) -> return (coldRefusal (sid : coldRoots) [ownMessage] ownReads)
-        return $ either NotSubmitted id result
+        return $ either (NotSubmitted maybeTarget) id result
   where
+    maybeTarget = either (const Nothing) Just resolvedTarget
     builtInputs = [dep | dep <- deps, Just AlreadyCertified{} <- [Map.lookup dep outcomes]]
     failedOn = [d | d <- deps, depFailed (Map.lookup d outcomes)]
     depFailed (Just NotSubmitted{}) = True
     depFailed Nothing = True
     depFailed _ = False
-    coldRoots = nub (concat [readers | d <- deps, Just (NotSubmittedCold readers _ _) <- [Map.lookup d outcomes]])
-    coldRootPaths = Set.unions [paths | d <- deps, Just (NotSubmittedCold _ paths _) <- [Map.lookup d outcomes]]
+    coldRoots = nub (concat [readers | d <- deps, Just (NotSubmittedCold _ readers _ _) <- [Map.lookup d outcomes]])
+    coldRootPaths = Set.unions [paths | d <- deps, Just (NotSubmittedCold _ _ paths _) <- [Map.lookup d outcomes]]
     coldRefusal readers ownMessages ownPaths =
-        NotSubmittedCold readers (Set.union coldRootPaths ownPaths) $
+        NotSubmittedCold maybeTarget readers (Set.union coldRootPaths ownPaths) $
             unwords (ownMessages ++ [dependsOnColdReaders | not (null coldRoots)] ++ ["Rewarm them from the step's status, then run again."])
     dependsOnColdReaders =
         "Step " ++ show sid ++ " depends on " ++ stepList coldRoots ++ ", which " ++ (if length coldRoots == 1 then "reads" else "read") ++ " files frozen in cold storage."
-    depJobIds = nub [jobId | d <- deps, Just (Enqueued _ _ jobIds _) <- [Map.lookup d outcomes], jobId <- jobIds]
+    depJobIds = nub [jobId | d <- deps, Just (Enqueued _ _ _ jobIds _) <- [Map.lookup d outcomes], jobId <- jobIds]
 
 submitBuild :: App es => ReadRepoContext -> Int -> [JobId] -> FilePath -> StepTarget -> BuildKey -> ExceptT String (Eff es) SubmitOutcome
 submitBuild ctx sid depJobIds certificate target buildKey = do
@@ -262,7 +316,17 @@ submitBuild ctx sid depJobIds certificate target buildKey = do
         Left err -> do
             lift $ unrootDerivationRoot root
             throwError err
-        Right jobId -> return $ Enqueued certificate buildKey [jobId] root
+        Right jobId -> do
+            void $
+                liftIO $
+                    recordRunEnqueued
+                        sid
+                        (T.pack (readCommitHash ctx))
+                        (stepTargetDrv rootedTarget)
+                        certificate
+                        (T.pack (unBuildKey buildKey))
+                        [T.pack (unJobId jobId)]
+            return $ Enqueued certificate (stepTargetDrv rootedTarget) buildKey [jobId] root
 
 checkOffloadedOutput :: App es => Int -> FilePath -> ExceptT String (Eff es) ColdCheck
 checkOffloadedOutput sid output = do
@@ -378,34 +442,143 @@ finishStep ctx (sid, outcome) = case outcome of
         liftIO outputsBuilt
         broadcastSingleStepForProjects sid targetCommitText certificate
         buildExtras ctx sid
-    Enqueued certificate buildKey jobIds root -> do
+    Enqueued certificate certDrv buildKey jobIds root -> do
         trackBuild sid targetCommitText $ do
             case jobIds of
                 jobId : _ -> liftIO $ markQueued sid (unJobId jobId)
                 [] -> pure ()
             broadcastKnownStepStatus sid targetCommitText ("running", Nothing)
             finally (waitForCompletion buildKey jobIds) (unrootDerivationRoot root)
-        certified <- pathValid certificate >>= \valid -> if valid then restoredOutputValid ctx sid else pure False
-        if certified
-            then do
-                registerCertificationRoots ctx sid certificate
-                liftIO outputsBuilt
-                broadcastSingleStepForProjects sid targetCommitText certificate
-            else do
-                mirrorBuildLog certificate
-                broadcastFailedStepForProjects sid targetCommitText
-        settleJobs (map unJobId jobIds)
-        broadcastStepCertificateAtMovedHead sid targetCommitText
-        when certified $ buildExtras ctx sid
-    NotSubmitted err -> do
+        settleCompletedBuild ctx sid targetCommitText certDrv certificate buildKey (map unJobId jobIds) True
+    NotSubmitted mTarget err -> do
+        let certDrv = maybe "" stepTargetDrv mTarget
+            certOut = maybe "" stepTargetPath mTarget
+        void $ liftIO $ recordRunSubmissionFailure sid targetCommitText certDrv certOut (T.pack err)
         liftIO $ putStrLn $ "buildStep error: " ++ err
         broadcastKnownStepStatus sid targetCommitText ("failure", Just (T.pack err))
-    NotSubmittedCold _ paths err -> do
+    NotSubmittedCold mTarget _ paths err -> do
+        let certDrv = maybe "" stepTargetDrv mTarget
+            certOut = maybe "" stepTargetPath mTarget
+        void $ liftIO $ recordRunColdBlocked sid targetCommitText certDrv certOut (T.pack err)
         liftIO $ recordColdRefusal sid targetCommitText paths (T.pack err)
         liftIO $ putStrLn $ "buildStep inputs in cold storage: " ++ err
         broadcastKnownStepStatus sid targetCommitText ("inputs-cold", Just (T.pack err))
   where
     targetCommitText = T.pack (readCommitHash ctx)
+
+settleCompletedBuild :: App es => ReadRepoContext -> Int -> T.Text -> FilePath -> FilePath -> BuildKey -> [String] -> Bool -> Eff es ()
+settleCompletedBuild ctx sid commitText certDrv certificate buildKey jobIds notifyOutputs = do
+    certValid <- pathValid certificate
+    outputValid <- if certValid then restoredOutputValid ctx sid else pure False
+    let certified = certValid && outputValid
+    if certified
+        then do
+            unless (null certDrv) $ liftIO $ recordRunSucceeded sid commitText certDrv certificate
+            registerCertificationRoots ctx sid certificate
+            when notifyOutputs $ liftIO outputsBuilt
+            broadcastSingleStepForProjects sid commitText certificate
+        else do
+            mirrorBuildLog certificate
+            recordEnqueuedFailure ctx sid commitText certDrv certificate buildKey certValid
+            broadcastFailedStepForProjects sid commitText
+    settleJobs jobIds
+    broadcastStepCertificateAtMovedHead sid commitText
+    when certified $ buildExtras ctx sid
+
+recordEnqueuedFailure :: App es => ReadRepoContext -> Int -> T.Text -> FilePath -> FilePath -> BuildKey -> Bool -> Eff es ()
+recordEnqueuedFailure ctx sid commitText certDrv certOut buildKey certValid = do
+    let keyName = unBuildKey buildKey
+    mOutcome <- liftIO $ jobOutcome keyName
+    mTermState <- liftIO $ jobTerminalState keyName
+    resolved <- if null certDrv then pure Nothing else resolveBuildLog RemoteLogs certDrv
+    builds <- either (const []) id <$> runExceptT (stepBuildsUpstreamOf ctx sid)
+    let (domain, kind, summary, failedRef, viaRefs, outputText, rawBytes) =
+            classifyEnqueuedFailure sid mOutcome mTermState resolved builds certValid
+    void $
+        liftIO $
+            recordRunFailed
+                sid
+                commitText
+                certDrv
+                certOut
+                domain
+                kind
+                summary
+                failedRef
+                viaRefs
+                outputText
+                rawBytes
+
+classifyEnqueuedFailure ::
+    Int ->
+    Maybe JobOutcome ->
+    Maybe T.Text ->
+    Maybe ResolvedLog ->
+    [StepBuild] ->
+    Bool ->
+    (FailureDomain, FailureKind, T.Text, Maybe BuildRef, [BuildRef], Maybe T.Text, Maybe ByteString)
+classifyEnqueuedFailure sid mOutcome mTermState mResolved builds certValid = case mOutcome of
+    Just outcome ->
+        let msg = outcomeMessage outcome
+            mView = stepLogView sid builds (Just msg) <$> mResolved
+         in ( InfraFailure
+            , ClusterKilled
+            , msg
+            , viewFailed <$> mView
+            , maybe [] viewVia mView
+            , viewOutput <$> mView <|> Just msg
+            , resolvedLog <$> mResolved
+            )
+    Nothing -> case mResolved of
+        Just rLog ->
+            let view = stepLogView sid builds Nothing rLog
+                (domain, kind) = classifyBuildRef sid (viewFailed view)
+                fallbackSummary = defaultFailureSummary sid (viewFailed view)
+                summary =
+                    fromMaybe fallbackSummary $
+                        lastMeaningfulLine (TE.encodeUtf8 (viewOutput view))
+                            <|> lastMeaningfulLine (resolvedLog rLog)
+             in ( domain
+                , kind
+                , summary
+                , Just (viewFailed view)
+                , viewVia view
+                , Just (viewOutput view)
+                , Just (resolvedLog rLog)
+                )
+        Nothing
+            | Just st <- mTermState
+            , isClusterInterruptState st ->
+                let msg = "Slurm job ended in state " <> st
+                 in (InfraFailure, ClusterKilled, msg, Just (StepRef sid "" StageBuild), [], Just msg, Nothing)
+            | otherwise ->
+                let msg
+                        | certValid = "Certificate path exists in the store, but step output path is missing or invalid."
+                        | Just st <- mTermState = "Build failed without a Nix build log (Slurm state: " <> st <> ")."
+                        | otherwise = "Build failed without a Nix build log or recorded Slurm terminal state."
+                 in (InfraFailure, RunnerOrPublishFailed, msg, Just (StepRef sid "" StageBuild), [], Just msg, Nothing)
+
+isClusterInterruptState :: T.Text -> Bool
+isClusterInterruptState st =
+    "CANCELLED" `T.isPrefixOf` st || st == "PREEMPTED" || st == "BOOT_FAIL" || st == "DEADLINE"
+
+classifyBuildRef :: Int -> BuildRef -> (FailureDomain, FailureKind)
+classifyBuildRef sid (StepRef failedId _ StageTypeCheck) =
+    (UserFailure, if failedId == sid then CertificationFailed else UpstreamFailed)
+classifyBuildRef sid (StepRef failedId _ StageBuild) =
+    (UserFailure, if failedId == sid then StepBuildFailed else UpstreamFailed)
+classifyBuildRef _ (PackageRef _) =
+    (UserFailure, PackageBuildFailed)
+
+defaultFailureSummary :: Int -> BuildRef -> T.Text
+defaultFailureSummary sid (StepRef failedId _ StageTypeCheck)
+    | failedId == sid = "Step #" <> T.pack (show sid) <> " failed certification check."
+    | otherwise = "Upstream step #" <> T.pack (show failedId) <> " failed certification check."
+defaultFailureSummary sid (StepRef failedId _ StageBuild)
+    | failedId == sid = "Step #" <> T.pack (show sid) <> " build failed."
+    | otherwise = "Upstream step #" <> T.pack (show failedId) <> " build failed."
+defaultFailureSummary _ (PackageRef name) =
+    "Package " <> name <> " failed to build."
 
 registerCertificationRoots :: App es => ReadRepoContext -> Int -> FilePath -> Eff es ()
 registerCertificationRoots ctx sid certificate = do
@@ -699,22 +872,26 @@ watchRestoredJob ctx comment job = do
         certificate = jobCommentOutPath comment
         buildKey = buildKeyForOutPath certificate
         jobName = unBuildKey buildKey
+    mTarget <- either (const Nothing) Just <$> runExceptT (resolveStepTarget ctx stepId)
+    let certDrv = maybe "" stepTargetDrv mTarget
+    unless (null certDrv) $ do
+        existing <- liftIO $ lookupAttemptByCertDrv certDrv
+        when (existing == Nothing) $
+            void $
+                liftIO $
+                    recordRunEnqueued
+                        stepId
+                        commitText
+                        certDrv
+                        certificate
+                        (T.pack jobName)
+                        [T.pack (unJobId (slurmJobId job))]
     if isRunningState (slurmJobState job)
         then trackBuild stepId commitText $ do
             broadcastKnownStepStatus stepId commitText ("running", Nothing)
             finally (waitForCompletion buildKey [slurmJobId job]) (unrootDerivationRootsForJob jobName)
         else unrootDerivationRootsForJob jobName
-    certified <- pathValid certificate >>= \valid -> if valid then restoredOutputValid ctx stepId else pure False
-    if certified
-        then do
-            registerCertificationRoots ctx stepId certificate
-            broadcastSingleStepForProjects stepId commitText certificate
-        else do
-            mirrorBuildLog certificate
-            broadcastFailedStepForProjects stepId commitText
-    settleJobs [unJobId (slurmJobId job)]
-    broadcastStepCertificateAtMovedHead stepId commitText
-    when certified $ buildExtras ctx stepId
+    settleCompletedBuild ctx stepId commitText certDrv certificate buildKey [unJobId (slurmJobId job)] False
 
 restoredOutputValid :: (Eval :> es, Nix :> es, IOE :> es) => ReadRepoContext -> Int -> Eff es Bool
 restoredOutputValid ctx stepId = runExceptT (getStepOutPath ctx stepId) >>= either (const (pure False)) (pathValid . T.unpack)
