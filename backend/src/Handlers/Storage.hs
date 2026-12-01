@@ -43,7 +43,6 @@ import Control.Monad (forM, join, unless, void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.Trans.Class (lift)
 import Data.Aeson (FromJSON (..), eitherDecodeStrict', withObject, (.!=), (.:), (.:?))
-import Data.Aeson.Types (Parser)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Bifunctor (first)
@@ -72,9 +71,9 @@ import NixStore (rootedPath)
 import Processes (cli)
 import qualified Released
 import Servant (NoContent (..), ServerError (..), err400, err409, err500, err502, err503)
-import StepEvaluations (CachedStep (..), StepEvaluations, appendEvaluationRecords, evaluatedCommit, loadStepEvaluations, recordEvaluation)
+import StepEvaluations (CachedStep (..), RevisionKind (..), StepEvaluations, appendEvaluationRecords, evaluatedCommit, kindLabel, loadStepEvaluations, recordEvaluation)
 import StorageBus (ColdRecheck (..), Invalidation (..), OffloadState (..), StorageBlocker (..), StorageCapacity (..), StorageRevision (..), StorageView (..), beginOffload, clearOffloadError, currentView, endOffload, invalidate, knownColdCapacity, knownColdDatasets, knownColdStatuses, offloadStates, parseStorageCapacity, publishView, recordOffloadProgress, recheckCold, revisionMovable, takeInvalidation, trackPaths, viewInputsChanged)
-import StorageGraph (PathInfo (..), RevisionAccount (..), RevisionKind (..), StoreAccounting (..), accountStore)
+import StorageGraph (PathInfo (..), RevisionAccount (..), StoreAccounting (..), accountStore)
 import StorageHistory (ColdSummary (..), RevisionSeed (..), combineCold, parseHistory, revisionsFromHistory, summarizeCold)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
@@ -110,7 +109,6 @@ instance FromJSON PathInfo where
         PathInfo
             <$> fields .: "narSize"
             <*> fields .:? "references" .!= []
-            <*> (maybe False (T.isPrefixOf "fixed:") <$> (fields .:? "ca" :: Parser (Maybe Text)))
 
 newtype EvalEntry = EvalEntry (Int, CachedStep)
 
@@ -119,7 +117,8 @@ instance FromJSON EvalEntry where
         stepId <- fields .: "id"
         name <- fields .:? "name" .!= ""
         path <- fields .:? "path"
-        pure (EvalEntry (stepId, CachedStep name path))
+        kind <- fields .: "kind"
+        pure (EvalEntry (stepId, CachedStep name path kind))
 
 data StoreSnapshot = StoreSnapshot
     { snapshotInfos :: Map Text PathInfo
@@ -974,7 +973,7 @@ storageRevision coldConfigured statuses datasets offloads blocked currentName is
         , revisionCurrentName = currentName
         , revisionCurrent = isCurrent
         , revisionName = if T.null (seedName seed) then "Step " <> T.pack (show (seedStep seed)) else seedName seed
-        , revisionKind = kindLabel (accountKind account)
+        , revisionKind = kindLabel (seedKind seed)
         , revisionCommit = seedCommit seed
         , revisionCommittedAt = seedCommitTime seed
         , revisionLocal = coldSummaryLocal summary
@@ -988,11 +987,6 @@ storageRevision coldConfigured statuses datasets offloads blocked currentName is
         }
   where
     summary = revisionColdSummary coldConfigured statuses datasets offloads infos account
-
-kindLabel :: RevisionKind -> Text
-kindLabel Upload = "upload"
-kindLabel Download = "download"
-kindLabel Derived = "derived"
 
 refreshHistory :: FilePath -> Caches -> Eff AppEffects Caches
 refreshHistory repoPath caches = do
@@ -1277,12 +1271,12 @@ evaluateCommit repoPath commit = do
         outcome <- applyHistoryEval ctx (stepEvaluationExpression [stepId])
         case outcome of
             Left (EvalUnavailable message) -> pure (Left (EvalUnavailable message))
-            Left (EvalError _) -> evaluateStepIds ctx rest (Map.insert stepId (CachedStep "" Nothing) steps)
+            Left (EvalError _) -> evaluateStepIds ctx rest (Map.insert stepId (CachedStep "" Nothing Derived) steps)
             Right output ->
                 case decodeStepEvaluations output of
                     Left failure -> pure (Left failure)
                     Right evaluated ->
-                        let step = Map.findWithDefault (CachedStep "" Nothing) stepId evaluated
+                        let step = Map.findWithDefault (CachedStep "" Nothing Derived) stepId evaluated
                          in evaluateStepIds ctx rest (Map.insert stepId step steps)
 
 decodeStepEvaluations :: ByteString -> Either EvalFailure (Map Int CachedStep)
@@ -1318,8 +1312,12 @@ stepEvaluationMapper =
         ++ " let s = steps.${id};"
         ++ " path = builtins.tryEval (toString s.outPath);"
         ++ " name = builtins.tryEval (s.def.name or (s.name or \"\"));"
+        ++ " uploaded = builtins.tryEval (s.def.args.uploaded.hash or null);"
+        ++ " downloaded = builtins.tryEval (s.def.args.downloaded.hash or null);"
+        ++ " kind = if uploaded.success && uploaded.value != null then \"upload\" else if downloaded.success && downloaded.value != null then \"download\" else \"derived\";"
         ++ " in { id = builtins.fromJSON id;"
         ++ " name = if name.success && builtins.isString name.value then name.value else \"\";"
+        ++ " kind = kind;"
         ++ " path = if path.success then path.value else null; })"
 
 readEvaluations :: IO StepEvaluations

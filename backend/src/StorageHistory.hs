@@ -21,12 +21,13 @@ import qualified Data.Text as T
 import Data.Time.Clock (UTCTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import qualified Data.Vector.Unboxed as VU
-import StepEvaluations (CachedStep (..), StepEvaluations, commitEvaluation, internedStep)
+import StepEvaluations (CachedStep (..), RevisionKind, StepEvaluations, commitEvaluation, internedStep)
 import Text.Read (readMaybe)
 
 data RevisionSeed = RevisionSeed
     { seedStep :: Int
     , seedName :: Text
+    , seedKind :: RevisionKind
     , seedCommit :: Text
     , seedCommitTime :: UTCTime
     , seedPath :: Text
@@ -79,7 +80,7 @@ revisionsFromHistory evaluations history = sortOn seedOrder (Map.elems seeds)
                                     else earlier
                             )
                             path
-                            (RevisionSeed stepId (cachedStepName cached) commit time path)
+                            (RevisionSeed stepId (cachedStepName cached) (cachedStepKind cached) commit time path)
                             found
                         )
     seedOrder seed = (seedStep seed, seedCommitTime seed, seedPath seed)

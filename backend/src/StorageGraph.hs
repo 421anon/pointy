@@ -1,7 +1,6 @@
 module StorageGraph (
     PathInfo (..),
     RevisionAccount (..),
-    RevisionKind (..),
     StoreAccounting (..),
     accountStore,
 ) where
@@ -17,25 +16,18 @@ import Data.Maybe (mapMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
-import qualified Data.Text as T
 import qualified Data.Vector as V
-import Ingest (storeRefName)
 
 data PathInfo = PathInfo
     { pathInfoSize :: Integer
     , pathInfoReferences :: [Text]
-    , pathInfoFixed :: Bool
     }
-    deriving (Eq, Show)
-
-data RevisionKind = Upload | Download | Derived
     deriving (Eq, Show)
 
 data RevisionAccount = RevisionAccount
     { accountOwnBytes :: Integer
     , accountFreedBytes :: Integer
     , accountRooted :: [Text]
-    , accountKind :: RevisionKind
     }
     deriving (Eq, Show)
 
@@ -52,7 +44,6 @@ data Graph = Graph
     { graphIndex :: Map Text Int
     , graphPaths :: V.Vector Text
     , graphSizes :: V.Vector Integer
-    , graphFixed :: V.Vector Bool
     , graphReferences :: V.Vector IntSet
     }
 
@@ -86,19 +77,7 @@ accountStore infos rootPaths outputPaths =
                 { accountOwnBytes = bytesOf graph own
                 , accountFreedBytes = bytesOf graph (IntSet.intersection exclusive own)
                 , accountRooted = map (graphPaths graph V.!) rooted
-                , accountKind = kindOf graph own
                 }
-
-kindOf :: Graph -> IntSet -> RevisionKind
-kindOf graph own
-    | any isUploadPath paths = Upload
-    | any (graphFixed graph V.!) (IntSet.toList own) = Download
-    | otherwise = Derived
-  where
-    paths = map (graphPaths graph V.!) (IntSet.toList own)
-
-isUploadPath :: Text -> Bool
-isUploadPath path = T.drop 44 path == T.pack storeRefName
 
 buildGraph :: Map Text PathInfo -> Graph
 buildGraph infos =
@@ -106,7 +85,6 @@ buildGraph infos =
         { graphIndex = index
         , graphPaths = V.fromList (Map.keys infos)
         , graphSizes = V.fromList (map pathInfoSize (Map.elems infos))
-        , graphFixed = V.fromList (map pathInfoFixed (Map.elems infos))
         , graphReferences = V.fromList (zipWith referencesOf [0 ..] (Map.elems infos))
         }
   where

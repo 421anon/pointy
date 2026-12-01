@@ -36,9 +36,9 @@ import System.Environment (setEnv)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Exit (ExitCode (..))
 import BuildRunner (JobComment (..), buildKeyForOutPath, encodeJobComment, parseSlurmJobLine, unBuildKey)
-import StepEvaluations (CachedStep (..), EvaluationRecord, StepEvaluations, decodeEvaluationLog, emptyStepEvaluations, encodeEvaluationRecords, recordEvaluation)
+import StepEvaluations (CachedStep (..), EvaluationRecord, RevisionKind (..), StepEvaluations, decodeEvaluationLog, emptyStepEvaluations, encodeEvaluationRecords, recordEvaluation)
 import StorageBus (OffloadState (..), StorageBlocker (..), StorageCapacity (..), StorageRevision (..), parseStorageCapacity, revisionMovable)
-import StorageGraph (PathInfo (..), RevisionAccount (..), RevisionKind (..), StoreAccounting (..), accountStore)
+import StorageGraph (PathInfo (..), RevisionAccount (..), StoreAccounting (..), accountStore)
 import StorageHistory (ColdSummary (..), RevisionSeed (..), parseHistory, revisionsFromHistory, summarizeCold)
 
 main :: IO ()
@@ -86,7 +86,7 @@ checkStoreUnavailable = do
             | last args == "/nix/store/live" -> pure (ExitSuccess, "{\"/nix/store/live\":{\"narSize\":42}}", "")
             | otherwise -> pure (ExitFailure 1, "", "invalid path")
         _ -> error "unexpected nix operation") (Storage.pathInfos ["/nix/store/live", "/nix/store/gone"])
-    assertEqual "confirmed missing paths do not hide live roots" (Right (Map.singleton "/nix/store/live" (PathInfo 42 [] False))) partial
+    assertEqual "confirmed missing paths do not hide live roots" (Right (Map.singleton "/nix/store/live" (PathInfo 42 []))) partial
 
 checkHistoryParsing :: IO ()
 checkHistoryParsing = do
@@ -103,28 +103,30 @@ checkRevisions :: IO ()
 checkRevisions = do
     assertEqual
         "one row per output path, dated at the commit that first produced it, even when it reappears"
-        [ RevisionSeed 1 "First" (commit 1) (time 1) "/nix/store/a"
-        , RevisionSeed 1 "First" (commit 4) (time 4) "/nix/store/b"
-        , RevisionSeed 2 "Extract" (commit 1) (time 1) "/nix/store/x"
-        , RevisionSeed 2 "Second" (commit 2) (time 2) "/nix/store/y"
+        [ RevisionSeed 1 "First" Derived (commit 1) (time 1) "/nix/store/a"
+        , RevisionSeed 1 "First" Derived (commit 4) (time 4) "/nix/store/b"
+        , RevisionSeed 2 "Extract" Upload (commit 1) (time 1) "/nix/store/x"
+        , RevisionSeed 2 "Second" Upload (commit 2) (time 2) "/nix/store/y"
         ]
         (seedsOf sampleHistory)
     assertEqual
         "a missing step starts a fresh revision when it comes back with another output"
-        [RevisionSeed 1 "N" (commit 1) (time 1) "/nix/store/a", RevisionSeed 1 "N" (commit 3) (time 3) "/nix/store/b"]
-        (seedsOf [atCommit 3 [(1, "N", Just "/nix/store/b")], atCommit 2 [(1, "N", Nothing)], atCommit 1 [(1, "N", Just "/nix/store/a")]])
+        [RevisionSeed 1 "N" Derived (commit 1) (time 1) "/nix/store/a", RevisionSeed 1 "N" Derived (commit 3) (time 3) "/nix/store/b"]
+        (seedsOf [atCommit 3 [(1, "N", Derived, Just "/nix/store/b")], atCommit 2 [(1, "N", Derived, Nothing)], atCommit 1 [(1, "N", Derived, Just "/nix/store/a")]])
     assertEqual
         "a commit not yet scanned leaves the history around it intact"
-        [RevisionSeed 1 "First" (commit 1) (time 1) "/nix/store/a", RevisionSeed 1 "First" (commit 4) (time 4) "/nix/store/b"]
-        (revisionsFromHistory (fst (evaluationsOf [atCommit 4 [(1, "First", Just "/nix/store/b")], atCommit 1 [(1, "First", Just "/nix/store/a")]])) [(commit 4, time 4), (commit 3, time 3), (commit 1, time 1)])
+        [RevisionSeed 1 "First" Derived (commit 1) (time 1) "/nix/store/a", RevisionSeed 1 "First" Derived (commit 4) (time 4) "/nix/store/b"]
+        (revisionsFromHistory (fst (evaluationsOf [atCommit 4 [(1, "First", Derived, Just "/nix/store/b")], atCommit 1 [(1, "First", Derived, Just "/nix/store/a")]])) [(commit 4, time 4), (commit 3, time 3), (commit 1, time 1)])
 
 checkEvaluationLog :: IO ()
 checkEvaluationLog = do
     let (evaluations, records) = evaluationsOf sampleHistory
         encoded = encodeEvaluationRecords records
-        tornRecord = LBS.take 9 (encodeEvaluationRecords (snd (recordEvaluation (commit 5) (Map.singleton 3 (CachedStep "New" (Just "/nix/store/z"))) evaluations)))
+        tornRecord = LBS.take 9 (encodeEvaluationRecords (snd (recordEvaluation (commit 5) (Map.singleton 3 (CachedStep "New" (Just "/nix/store/z") Derived)) evaluations)))
+        kindlessStep = LBS.pack "\2\0\0\0\0\0"
     assertEqual "the log reloads to the same evaluations" (evaluations, LBS.length encoded) (decodeEvaluationLog encoded)
     assertEqual "a torn last record is dropped and only the valid prefix counts" (evaluations, LBS.length encoded) (decodeEvaluationLog (encoded <> tornRecord))
+    assertEqual "a step recorded without its kind ends the valid log, so the commits after it are scanned again" (evaluations, LBS.length encoded) (decodeEvaluationLog (encoded <> kindlessStep <> encoded))
 
 checkHeadSteps :: IO ()
 checkHeadSteps = do
@@ -148,15 +150,11 @@ checkStoreAccounting = do
     assertEqual "a path two unrelated steps reach is not freed by either" 100 (accountFreedBytes (revisionOf o1))
     assertEqual "an output another rooted output reaches frees nothing" 0 (accountFreedBytes (revisionOf o2))
     assertEqual "the reached output still owns its whole closure" 900 (accountOwnBytes (revisionOf o2))
-    assertEqual "the reached output keeps its classification" Derived (accountKind (revisionOf o2))
     assertEqual "the reached output keeps only its own root" [o2] (accountRooted (revisionOf o2))
     assertEqual "a diamond sibling frees only itself" 60 (accountFreedBytes (revisionOf o3))
     assertEqual "a row keeps only its own roots" [o1] (accountRooted (revisionOf o1))
     assertEqual "an uploaded file is charged to its step" 520 (accountOwnBytes (revisionOf upout))
     assertEqual "an uploaded file is deleted with its step" [upout, up] (accountRooted (revisionOf upout))
-    assertEqual "an upload is recognised by the file it ingested" Upload (accountKind (revisionOf upout))
-    assertEqual "a download is recognised by a fetched file" Download (accountKind (revisionOf dlout))
-    assertEqual "everything else is derived" Derived (accountKind (revisionOf o1))
   where
     o1 = storePath 'a' "out-1"
     o2 = storePath 'b' "out-2"
@@ -170,16 +168,16 @@ checkStoreAccounting = do
     dlout = storePath 'i' "dl-out"
     infos =
         Map.fromList
-            [ (o1, PathInfo 100 [o2, tool] False)
-            , (o2, PathInfo 200 [base, tool] False)
-            , (o3, PathInfo 60 [base] False)
-            , (base, PathInfo 300 [] False)
-            , (tool, PathInfo 400 [] False)
-            , (cert, PathInfo 10 [] False)
-            , (up, PathInfo 500 [] False)
-            , (upout, PathInfo 20 [up] False)
-            , (dlfile, PathInfo 700 [] True)
-            , (dlout, PathInfo 30 [dlfile] False)
+            [ (o1, PathInfo 100 [o2, tool])
+            , (o2, PathInfo 200 [base, tool])
+            , (o3, PathInfo 60 [base])
+            , (base, PathInfo 300 [])
+            , (tool, PathInfo 400 [])
+            , (cert, PathInfo 10 [])
+            , (up, PathInfo 500 [])
+            , (upout, PathInfo 20 [up])
+            , (dlfile, PathInfo 700 [])
+            , (dlout, PathInfo 30 [dlfile])
             ]
     roots = Set.fromList [o1, o2, o3, cert, up, upout, dlout]
     outputs = Set.fromList [o1, o2, o3, upout, dlout]
@@ -191,9 +189,9 @@ checkNonOutputRootAccounting = do
         payload = storePath 'c' "payload"
         infos =
             Map.fromList
-                [ (outer, PathInfo 10 [output] False)
-                , (output, PathInfo 100 [payload] False)
-                , (payload, PathInfo 50 [] False)
+                [ (outer, PathInfo 10 [output])
+                , (output, PathInfo 100 [payload])
+                , (payload, PathInfo 50 [])
                 ]
         accounting = accountStore infos (Set.fromList [outer, output, payload]) (Set.singleton output)
         account = maybe (error "missing output account") id (Map.lookup output (accountingRevisions accounting))
@@ -389,8 +387,8 @@ checkUploadCold = do
         payload = storePath 'b' "store-ref"
         infos =
             Map.fromList
-                [ (alias, PathInfo 20 [payload] False)
-                , (payload, PathInfo 500 [] True)
+                [ (alias, PathInfo 20 [payload])
+                , (payload, PathInfo 500 [])
                 ]
         accounting = accountStore infos (Set.fromList [alias, payload]) (Set.singleton alias)
         account = maybe (error "missing upload account") id (Map.lookup alias (accountingRevisions accounting))
@@ -1010,17 +1008,17 @@ sampleLog =
 
 sampleHistory :: [(Text, UTCTime, Map Int CachedStep)]
 sampleHistory =
-    [ atCommit 4 [(1, "First", Just "/nix/store/b"), (2, "Second", Just "/nix/store/y")]
-    , atCommit 3 [(1, "First", Just "/nix/store/a")]
-    , atCommit 2 [(1, "First", Just "/nix/store/a"), (2, "Second", Just "/nix/store/y")]
-    , atCommit 1 [(1, "First", Just "/nix/store/a"), (2, "Extract", Just "/nix/store/x")]
+    [ atCommit 4 [(1, "First", Derived, Just "/nix/store/b"), (2, "Second", Upload, Just "/nix/store/y")]
+    , atCommit 3 [(1, "First", Derived, Just "/nix/store/a")]
+    , atCommit 2 [(1, "First", Derived, Just "/nix/store/a"), (2, "Second", Upload, Just "/nix/store/y")]
+    , atCommit 1 [(1, "First", Derived, Just "/nix/store/a"), (2, "Extract", Upload, Just "/nix/store/x")]
     ]
 
-atCommit :: Integer -> [(Int, Text, Maybe Text)] -> (Text, UTCTime, Map Int CachedStep)
+atCommit :: Integer -> [(Int, Text, RevisionKind, Maybe Text)] -> (Text, UTCTime, Map Int CachedStep)
 atCommit seconds steps =
     ( commit seconds
     , time seconds
-    , Map.fromList [(stepId, CachedStep name path) | (stepId, name, path) <- steps]
+    , Map.fromList [(stepId, CachedStep name path kind) | (stepId, name, kind, path) <- steps]
     )
 
 evaluationsOf :: [(Text, UTCTime, Map Int CachedStep)] -> (StepEvaluations, [EvaluationRecord])

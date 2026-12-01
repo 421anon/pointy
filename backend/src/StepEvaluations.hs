@@ -1,4 +1,8 @@
+{-# LANGUAGE OverloadedStrings #-}
+
 module StepEvaluations (
+    RevisionKind (..),
+    kindLabel,
     CachedStep (..),
     StepEvaluations,
     EvaluationRecord,
@@ -17,6 +21,7 @@ module StepEvaluations (
 
 import Control.Exception (onException)
 import Control.Monad (unless)
+import Data.Aeson (FromJSON (..), withText)
 import Data.Binary.Get (Get, getByteString, getInt32le, getWord32le, getWord8, runGetOrFail)
 import Data.Binary.Put (Put, putByteString, putInt32le, putWord32le, putWord8, runPut)
 import qualified Data.ByteString as BS
@@ -28,15 +33,32 @@ import Data.List (mapAccumL, sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
+import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Vector.Unboxed as VU
 import System.Directory (createDirectoryIfMissing, doesFileExist, getHomeDirectory, renameFile)
 import System.FilePath (takeDirectory, (</>))
 import System.IO (IOMode (ReadWriteMode), SeekMode (SeekFromEnd), hFileSize, hSeek, hSetFileSize, withBinaryFile)
 
+data RevisionKind = Upload | Download | Derived
+    deriving (Eq, Ord, Show)
+
+kindLabel :: RevisionKind -> Text
+kindLabel Upload = "upload"
+kindLabel Download = "download"
+kindLabel Derived = "derived"
+
+kindFromLabel :: Text -> Maybe RevisionKind
+kindFromLabel label = lookup label [(kindLabel kind, kind) | kind <- [Upload, Download, Derived]]
+
+instance FromJSON RevisionKind where
+    parseJSON = withText "revision kind" $ \label ->
+        maybe (fail ("unknown revision kind " ++ T.unpack label)) pure (kindFromLabel label)
+
 data CachedStep = CachedStep
     { cachedStepName :: !Text
     , cachedStepPath :: !(Maybe Text)
+    , cachedStepKind :: !RevisionKind
     }
     deriving (Eq, Ord, Show)
 
@@ -95,9 +117,10 @@ encodeEvaluationRecords = runPut . mapM_ putRecord
 putRecord :: EvaluationRecord -> Put
 putRecord record = case record of
     InternedStep step -> do
-        putWord8 2
+        putWord8 0
         putText (cachedStepName step)
         maybe (putWord8 0) (\path -> putWord8 1 >> putText path) (cachedStepPath step)
+        putText (kindLabel (cachedStepKind step))
     EvaluatedCommit commit entries -> do
         putWord8 1
         putText commit
@@ -114,11 +137,7 @@ getRecord :: Get EvaluationRecord
 getRecord = do
     tag <- getWord8
     case tag of
-        0 -> do
-            step <- getStep
-            _ <- getText
-            pure (InternedStep step)
-        2 -> InternedStep <$> getStep
+        0 -> InternedStep <$> getStep
         1 -> do
             commit <- getText
             count <- fromIntegral <$> getWord32le
@@ -134,7 +153,9 @@ getStep = do
         0 -> pure Nothing
         1 -> Just <$> getText
         _ -> fail "invalid step path marker"
-    pure (CachedStep name path)
+    label <- getText
+    kind <- maybe (fail "invalid step kind") pure (kindFromLabel label)
+    pure (CachedStep name path kind)
 
 getText :: Get Text
 getText = do
