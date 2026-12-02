@@ -3,6 +3,7 @@ module StorageGraph (
     RevisionAccount (..),
     StoreAccounting (..),
     accountStore,
+    storeClosure,
 ) where
 
 import Data.IntMap.Strict (IntMap)
@@ -78,6 +79,12 @@ accountStore infos rootPaths outputPaths =
                 , accountFreedBytes = bytesOf graph (IntSet.intersection exclusive own)
                 , accountRooted = map (graphPaths graph V.!) rooted
                 }
+
+storeClosure :: Map Text PathInfo -> Set Text -> Set Text
+storeClosure infos paths =
+    Set.fromList (map (graphPaths graph V.!) (IntSet.toList (closureOf graph (IntSet.fromList (mapMaybe (`Map.lookup` graphIndex graph) (Set.toList paths))))))
+  where
+    graph = buildGraph infos
 
 buildGraph :: Map Text PathInfo -> Graph
 buildGraph infos =

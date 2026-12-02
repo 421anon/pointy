@@ -8,7 +8,6 @@ module Main (main) where
 import BuildLog (buildStepStore, rawStatusesBatched, validPaths)
 import BuildStatus (StepPaths (..), checkStatus)
 import ColdProvider (ColdFile (..), ColdFileState (..), ColdStatus (..), OffloadProgress (..))
-import Control.Monad.Except (runExceptT)
 import Data.Aeson (Value (..), eitherDecode, encode, object, toJSON, (.=))
 import qualified Data.Aeson.Key as Key
 import Data.ByteString (ByteString)
@@ -27,7 +26,7 @@ import Effectful.Dispatch.Dynamic (interpret)
 import Effects (ColdStorage (..), Nix (..), StoreRelease (..), holdExistingGcRoots, pathPresent, retryPendingSettles, rootStorePath)
 import Fixture.Document (FixtureDocument (..))
 import Interpreters.Fixture (newFixtureState, runFixture)
-import Handlers.Storage (HeadStep (..), RunningJob (..), deleteColdCopy, deleteStorePaths, runningRefusal, runningStepStates, stepInputClosures)
+import Handlers.Storage (HeadStep (..), RunningJob (..), runningRefusal, runningStepStates, stepInputClosures)
 import qualified Handlers.Storage as Storage
 import Interpreters.Production (holdArgs, settleJobArgs, settleUploadArgs, storeReleaseArgs)
 import qualified Released
@@ -37,10 +36,11 @@ import System.Environment (setEnv)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Exit (ExitCode (..))
 import BuildRunner (JobComment (..), buildKeyForOutPath, encodeJobComment, parseSlurmJobLine, unBuildKey)
-import StepEvaluations (CachedStep (..), EvaluationRecord, RevisionKind (..), StepEvaluations, decodeEvaluationLog, emptyStepEvaluations, encodeEvaluationRecords, recordEvaluation)
-import StorageBus (OffloadState (..), StorageBlocker (..), StorageCapacity (..), StorageRevision (..), parseStorageCapacity, revisionMovable)
+import StepEvaluations (CachedStep (..), EvaluationRecord, RevisionKind (..), StepEvaluations, decodeEvaluationLog, emptyStepEvaluations, encodeEvaluationRecords, recordEvaluation, stepAtCommit, stepRevisionRoots)
+import StorageBus (OffloadState (..), StorageBlocker (..), StorageCapacity (..), StorageRevision (..), deletionRefusals, parseStorageCapacity, revisionMovable)
 import StorageGraph (PathInfo (..), RevisionAccount (..), StoreAccounting (..), accountStore)
 import StorageHistory (ColdSummary (..), RevisionSeed (..), parseHistory, revisionsFromHistory, summarizeCold)
+import StorageReclaim (keptOutputMessage, pendingReclaims, reclaimPending, scheduleReclaims)
 
 main :: IO ()
 main = withSystemTempDirectory "storage-center-test" $ \home -> do
@@ -57,16 +57,15 @@ main = withSystemTempDirectory "storage-center-test" $ \home -> do
     checkRunningClosures home
     checkCold
     checkUploadCold
-    checkColdCopyDeletion
-    checkDeletionProtection
-    checkDeletionQueryFailure
+    checkReclaim home
+    checkLiveOutputs
+    checkRevisionRoots
     checkUploadPreservation
     checkRevisionMovable
     checkCapacity
     checkCertificationRequiresOutput
     checkValidityBatchSkipsNonStorePaths
     checkRevisionBlockScope
-    checkStoreDeletionSequence
     checkStoreReleaseArgs
     checkSettleArgs
     checkHoldRetry
@@ -123,7 +122,7 @@ checkEvaluationLog :: IO ()
 checkEvaluationLog = do
     let (evaluations, records) = evaluationsOf sampleHistory
         encoded = encodeEvaluationRecords records
-        tornRecord = LBS.take 9 (encodeEvaluationRecords (snd (recordEvaluation (commit 5) (Map.singleton 3 (CachedStep "New" (Just "/nix/store/z") Derived)) evaluations)))
+        tornRecord = LBS.take 9 (encodeEvaluationRecords (snd (recordEvaluation (commit 5) (Map.singleton 3 (CachedStep "New" (Just "/nix/store/z") Derived (Just "/nix/store/z-cert") (Just "/nix/store/z-extras"))) evaluations)))
         kindlessStep = LBS.pack "\2\0\0\0\0\0"
     assertEqual "the log reloads to the same evaluations" (evaluations, LBS.length encoded) (decodeEvaluationLog encoded)
     assertEqual "a torn last record is dropped and only the valid prefix counts" (evaluations, LBS.length encoded) (decodeEvaluationLog (encoded <> tornRecord))
@@ -552,254 +551,118 @@ checkUploadCold = do
         (ColdSummary "cold" 0 500 0 0 Nothing)
         (Storage.revisionColdSummary True colds sameDataset Map.empty infos aliasOnly)
 
-checkColdCopyDeletion :: IO ()
-checkColdCopyDeletion = do
-    unconfigured <- runColdCopyDeletion False (Left "unused") (Right ())
-    assertEqual
-        "cold copy deletion is skipped when cold storage is not configured"
-        (Right (), [])
-        unconfigured
-    empty <- runColdCopyDeletion True (Right (statusBytes (ColdStatus [] Nothing Nothing))) (Right ())
-    assertEqual
-        "an empty cold status still deletes the provider's copy"
-        (Right (), ["/nix/store/out"])
-        empty
-    offloaded <- runColdCopyDeletion True (Right (statusBytes (ColdStatus [ColdFile "big.bin" 10 Offloaded] Nothing Nothing))) (Right ())
-    assertEqual
-        "an offloaded output deletes the provider's copy"
-        (Right (), ["/nix/store/out"])
-        offloaded
-    offloading <- runColdCopyDeletion True (Right (statusBytes (ColdStatus [ColdFile "big.bin" 10 (Offloading 1 10)] Nothing Nothing))) (Right ())
-    assertEqual
-        "a freezing output is refused without deleting its cold copy"
-        (Left (), [])
-        offloading
-    unavailable <- runColdCopyDeletion True (Left "status unavailable") (Right ())
-    assertEqual
-        "an unreadable cold status is refused without deleting its cold copy"
-        (Left (), [])
-        unavailable
-    failed <- runColdCopyDeletion True (Right (statusBytes (ColdStatus [ColdFile "big.bin" 10 Offloaded] Nothing Nothing))) (Left "provider down")
-    assertEqual
-        "a provider failure reports no deletion"
-        (Left (), ["/nix/store/out"])
-        failed
-  where
-    statusBytes = LBS.toStrict . encode
+checkReclaim :: FilePath -> IO ()
+checkReclaim home = do
+    let sharedOut = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-shared-out"
+        sharedCert = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-shared-cert"
+    scheduleReclaims (Map.fromList [(sharedOut, sharedOut), (sharedCert, sharedOut)])
+    shared <- runReclaim True True (Just (Set.fromList [sharedOut, sharedCert])) (Set.fromList [sharedOut, sharedCert]) coldReject coldReject
+    assertEqual "a shared reclaim deletes the whole batch with one nix store delete" [("delete", [sharedOut, sharedCert])] (reclaimNix shared)
+    assertEqual "a shared reclaim never contacts the cold provider" [] (reclaimCold shared)
+    assertEqual "a shared reclaim releases every deleted path" [sharedOut, sharedCert] (map T.pack (reclaimReleased shared))
+    assertEqual "a shared reclaim marks deleted paths released" True =<< isReleased (T.unpack sharedOut)
+    assertEqual "a finished reclaim leaves nothing pending" Map.empty =<< pendingReclaims
 
-runColdCopyDeletion :: Bool -> Either Text ByteString -> Either Text () -> IO (Either () (), [Text])
-runColdCopyDeletion configured statusResult deleteResult = do
-    deleted <- newIORef []
-    outcome <-
-        runEff $
-            runColdStorageTest deleted configured statusResult deleteResult
-                (runExceptT (deleteColdCopy "/nix/store/out"))
-    recorded <- readIORef deleted
-    pure (either (const (Left ())) Right outcome, recorded)
-
-runColdStorageTest :: (IOE :> es) => IORef [Text] -> Bool -> Either Text ByteString -> Either Text () -> Eff (ColdStorage : es) a -> Eff es a
-runColdStorageTest deleted configured statusResult deleteResult =
-    interpret $ \_ operation -> case operation of
-        ColdStorageConfigured -> pure configured
-        ColdStorageStatus _ -> pure statusResult
-        ColdStorageOnload _ _ -> pure (Right ())
-        ColdStorageOffload _ _ -> pure (Right ())
-        ColdStorageDelete outPath -> do
-            liftIO (modifyIORef' deleted (outPath :))
-            pure deleteResult
-
-checkStoreDeletionSequence :: IO ()
-checkStoreDeletionSequence = do
-    calls <- newIORef []
-    deleted <- runEff $ runNixTest calls (const (Right True)) (deleteStorePaths ["/nix/store/a", "/nix/store/b", "/nix/store/c"])
-    assertEqual "paths are deleted one per call in order" ["/nix/store/a", "/nix/store/b", "/nix/store/c"] =<< readIORef calls
-    assertEqual "a successful delete deletes every path" (Right ()) deleted
-    refusedCalls <- newIORef []
-    refused <- runEff $ runNixTest refusedCalls (\path -> Right (path /= "/nix/store/b")) (deleteStorePaths ["/nix/store/a", "/nix/store/b", "/nix/store/c"])
-    assertEqual "a refused path does not stop later deletes" ["/nix/store/a", "/nix/store/b", "/nix/store/c"] =<< readIORef refusedCalls
-    assertEqual "a refused path reports Nix's error line" (Left "error: this path is still alive") refused
-
-runNixTest :: (IOE :> es) => IORef [FilePath] -> (FilePath -> Either String Bool) -> Eff (Nix : es) a -> Eff es a
-runNixTest calls validity = interpret $ \_ operation -> case operation of
-    RunNixStoreCli ["--delete", path] -> do
-        liftIO (modifyIORef' calls (++ [path]))
-        pure $ case validity path of
-            Right True -> (ExitSuccess, "", "")
-            _ -> (ExitFailure 1, "", "error: this path is still alive")
-    PathValid path -> do
-        liftIO (modifyIORef' calls (++ [path]))
-        pure $ case validity path of
-            Right valid -> Right valid
-            Left message -> Left (LBS.pack message)
-    _ -> error "unexpected nix operation"
-
-checkDeletionProtection :: IO ()
-checkDeletionProtection = do
-    let out = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-delete-out"
-        cert = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-delete-cert"
-    nixTrace <- newIORef []
-    coldTrace <- newIORef []
-    released <- newIORef []
-    shared <-
-        runDeletion
-            True
-            True
-            nixTrace
-            coldTrace
-            released
-            (const (Right True))
-            (const (Right ()))
-            coldReject
-            coldReject
-            [out, cert, out]
-    assertEqual "a shared delete succeeds" (Right ()) shared
-    assertEqual "a shared delete never contacts the cold provider" [] =<< readIORef coldTrace
+    let aliveOut = "/nix/store/cccccccccccccccccccccccccccccccc-alive-out"
+        aliveCert = "/nix/store/dddddddddddddddddddddddddddddddd-alive-cert"
+    scheduleReclaims (Map.fromList [(aliveOut, aliveOut), (aliveCert, aliveOut)])
+    alive <- runReclaim True True (Just (Set.fromList [aliveOut, aliveCert])) (Set.singleton aliveCert) coldReject coldReject
     assertEqual
-        "a shared delete removes the output before its secondary paths"
-        [("delete", out), ("delete", cert)]
-        =<< readIORef nixTrace
-    assertEqual "a shared delete releases every deleted path" [out, cert] =<< readIORef released
-    Released.clearReleased [out, cert]
+        "an output Nix keeps alive is rooted again while the rest of the batch is deleted"
+        [("delete", [aliveOut, aliveCert]), ("root", [aliveOut])]
+        (reclaimNix alive)
+    assertEqual "only the paths Nix deleted are released" [aliveCert] (map T.pack (reclaimReleased alive))
+    assertEqual "a kept output is not marked released" False =<< isReleased (T.unpack aliveOut)
+    refusals <- deletionRefusals
+    assertEqual "a kept output shows why it was kept" (Just keptOutputMessage) (Map.lookup aliveOut refusals)
+    assertEqual "a deleted secondary path reports nothing" Nothing (Map.lookup aliveCert refusals)
 
-    let refusedOut = "/nix/store/dddddddddddddddddddddddddddddddd-refused-out"
-        refusedCert = "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-refused-cert"
-    refusedTrace <- newIORef []
-    refusedCold <- newIORef []
-    refusedReleased <- newIORef []
-    refused <-
-        runDeletion
-            True
-            True
-            refusedTrace
-            refusedCold
-            refusedReleased
-            (const (Right False))
-            (const (Right ()))
-            coldReject
-            coldReject
-            [refusedOut, refusedCert]
-    assertEqual "a refused shared output fails the delete" (Left ()) refused
+    let coldOut = "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-cold-out"
+        coldCert = "/nix/store/ffffffffffffffffffffffffffffffff-cold-cert"
+    scheduleReclaims (Map.fromList [(coldOut, coldOut), (coldCert, coldOut)])
+    coldRefused <- runReclaim False True (Just (Set.fromList [coldOut, coldCert])) (Set.fromList [coldOut, coldCert]) coldReady (\path -> if path == coldOut then Left "provider down" else Right ())
+    assertEqual "a refused cold copy deletes nothing locally" [("root", [coldOut]), ("root", [coldCert])] (reclaimNix coldRefused)
+    assertEqual "a refused output cold copy stops before its secondary paths" [("status", coldOut), ("delete", coldOut)] (reclaimCold coldRefused)
     assertEqual
-        "a refused output stops before deleting its secondary paths"
-        [("delete", refusedOut), ("root", refusedOut), ("root", refusedCert)]
-        =<< readIORef refusedTrace
-    assertEqual "a refused shared output makes no cold calls" [] =<< readIORef refusedCold
-    assertEqual "a refused shared output releases nothing" [] =<< readIORef refusedReleased
-    assertEqual "a refused shared output is not marked released" False =<< isReleased refusedOut
+        "the output shows the cold provider's refusal"
+        (Just "Could not delete the output from cold storage: provider down")
+        . Map.lookup coldOut
+        =<< deletionRefusals
 
-    let localOut = "/nix/store/ffffffffffffffffffffffffffffffff-local-out"
-        localCert = "/nix/store/11111111111111111111111111111111-local-cert"
+    let localOut = "/nix/store/11111111111111111111111111111111-local-out"
         localExtras = "/nix/store/22222222222222222222222222222222-local-extras"
-    localNixTrace <- newIORef []
-    localColdTrace <- newIORef []
-    localReleased <- newIORef []
-    localRefused <-
-        runDeletion
+    scheduleReclaims (Map.fromList [(localOut, localOut), (localExtras, localOut)])
+    local <-
+        runReclaim
             False
             True
-            localNixTrace
-            localColdTrace
-            localReleased
-            (\path -> Right (path /= localOut))
+            (Just (Set.fromList [localOut, localExtras]))
+            (Set.fromList [localOut, localExtras])
+            (\path -> if path == localExtras then Right (LBS.toStrict (encode (ColdStatus [ColdFile "big.bin" 10 Offloaded] Nothing Nothing))) else coldReady path)
             (const (Right ()))
-            (\path ->
-                if path == T.pack localExtras
-                    then Right (LBS.toStrict (encode (ColdStatus [ColdFile "big.bin" 10 Offloaded] Nothing Nothing)))
-                    else coldReady path)
-            (const (Right ()))
-            [localOut, localCert, localExtras]
-    assertEqual "a refused local output fails the delete" (Left ()) localRefused
     assertEqual
-        "a refused local output deletes only its own cold copy"
-        [("status", T.pack localOut), ("delete", T.pack localOut)]
-        =<< readIORef localColdTrace
-    assertEqual
-        "a refused local output keeps its secondary paths"
-        [("delete", localOut), ("root", localOut), ("root", localCert), ("root", localExtras)]
-        =<< readIORef localNixTrace
-    assertEqual "a refused local output releases nothing" [] =<< readIORef localReleased
+        "cold copies go before the local delete, output first"
+        [("status", localOut), ("delete", localOut), ("status", localExtras), ("delete", localExtras)]
+        (reclaimCold local)
+    assertEqual "a local reclaim deletes the batch once" [("delete", [localOut, localExtras])] (reclaimNix local)
+    assertEqual "a local reclaim releases nothing" [] (reclaimReleased local)
 
-    let keptOut = "/nix/store/33333333333333333333333333333333-kept-out"
-        keptCert = "/nix/store/44444444444444444444444444444444-kept-cert"
-        keptExtras = "/nix/store/55555555555555555555555555555555-kept-extras"
-    keptNixTrace <- newIORef []
-    keptColdTrace <- newIORef []
-    keptReleased <- newIORef []
-    kept <-
-        runDeletion
-            False
-            True
-            keptNixTrace
-            keptColdTrace
-            keptReleased
-            (\path -> Right (path /= keptExtras))
-            (const (Right ()))
-            coldReady
-            (const (Right ()))
-            [keptOut, keptCert, keptExtras]
-    assertEqual "a deleted output still succeeds when an extra is refused" (Right ()) kept
-    assertEqual
-        "secondary cold copies are removed only after the output is deleted"
-        [ ("status", T.pack keptOut)
-        , ("delete", T.pack keptOut)
-        , ("status", T.pack keptCert)
-        , ("delete", T.pack keptCert)
-        , ("status", T.pack keptExtras)
-        , ("delete", T.pack keptExtras)
-        ]
-        =<< readIORef keptColdTrace
-    assertEqual
-        "a refused extra is re-rooted after the output is deleted"
-        [("delete", keptOut), ("delete", keptCert), ("delete", keptExtras), ("root", keptExtras)]
-        =<< readIORef keptNixTrace
-    assertEqual "a local delete releases nothing" [] =<< readIORef keptReleased
+    let unknownOut = "/nix/store/33333333333333333333333333333333-unknown-out"
+    scheduleReclaims (Map.singleton unknownOut unknownOut)
+    unknown <- runReclaim True False Nothing Set.empty coldReject coldReject
+    assertEqual "unknown validity deletes nothing" [] (reclaimNix unknown)
+    assertEqual "unknown validity keeps the path pending" [unknownOut] . Map.keys =<< pendingReclaims
+    retried <- runReclaim True False (Just (Set.singleton unknownOut)) (Set.singleton unknownOut) coldReject coldReject
+    assertEqual "a later pass deletes the pending path" [("delete", [unknownOut])] (reclaimNix retried)
+    assertEqual "the retried path leaves the journal" Map.empty =<< pendingReclaims
+
+    let rebuiltOut = "/nix/store/44444444444444444444444444444444-rebuilt-out"
+        goneOut = "/nix/store/55555555555555555555555555555555-gone-out"
+        rootDirectory = home ++ "/.local/state/pointy/gc-roots"
+    scheduleReclaims (Map.fromList [(rebuiltOut, rebuiltOut), (goneOut, goneOut)])
+    createDirectoryIfMissing True rootDirectory
+    createFileLink (T.unpack rebuiltOut) (rootDirectory ++ "/" ++ T.unpack (T.takeWhileEnd (/= '/') rebuiltOut))
+    untouched <- runReclaim True False (Just Set.empty) Set.empty coldReject coldReject
+    assertEqual "a path rooted again or already gone is never deleted" [] (reclaimNix untouched)
+    assertEqual "rooted and gone paths leave the journal" Map.empty =<< pendingReclaims
+    removePathForcibly rootDirectory
+    Released.clearReleased (map T.unpack [sharedOut, sharedCert, aliveCert, unknownOut])
   where
     coldReady _ = Right (LBS.toStrict (encode (ColdStatus [] Nothing Nothing)))
     coldReject _ = Left "deleting from shared storage is disabled on Pointy Cloud"
 
-runDeletion ::
-    Bool ->
-    Bool ->
-    IORef [(String, FilePath)] ->
-    IORef [(String, Text)] ->
-    IORef [FilePath] ->
-    (FilePath -> Either String Bool) ->
-    (FilePath -> Either String ()) ->
-    (Text -> Either Text ByteString) ->
-    (Text -> Either Text ()) ->
-    [FilePath] ->
-    IO (Either () ())
-runDeletion shared coldConfigured nixTrace coldTrace released deletable rootable coldStatus coldDelete paths =
-    either (const (Left ())) Right
-        <$> runEff
-            ( runDeletionRelease released True
-                ( runDeletionCold coldTrace coldConfigured coldStatus coldDelete
-                    ( runDeletionNix nixTrace deletable rootable
-                        (runExceptT (Storage.deleteRevisionPaths shared paths))
-                    )
-                )
-            )
+data ReclaimTrace = ReclaimTrace
+    { reclaimNix :: [(String, [Text])]
+    , reclaimCold :: [(String, Text)]
+    , reclaimReleased :: [FilePath]
+    }
 
-runDeletionNix :: (IOE :> es) => IORef [(String, FilePath)] -> (FilePath -> Either String Bool) -> (FilePath -> Either String ()) -> Eff (Nix : es) a -> Eff es a
-runDeletionNix trace deletable rootable = interpret $ \_ operation -> case operation of
-    RunNixStoreCli ["--delete", path] -> do
-        liftIO (modifyIORef' trace (++ [("delete", path)]))
-        pure $ case deletable path of
-            Right True -> (ExitSuccess, "", "")
-            _ -> (ExitFailure 1, "", "error: this path is still alive")
-    RunNixCli args -> do
-        liftIO (modifyIORef' trace (++ [("nix", unwords args)]))
-        pure (ExitFailure 1, "", "unexpected store query")
-    PathValid path -> do
-        liftIO (modifyIORef' trace (++ [("valid", path)]))
-        pure (Right True)
+runReclaim :: Bool -> Bool -> Maybe (Set.Set Text) -> Set.Set Text -> (Text -> Either Text ByteString) -> (Text -> Either Text ()) -> IO ReclaimTrace
+runReclaim shared coldConfigured valid dead coldStatus coldDelete = do
+    nixTrace <- newIORef []
+    coldTrace <- newIORef []
+    released <- newIORef []
+    runEff $
+        runReclaimRelease released shared $
+            runReclaimCold coldTrace coldConfigured coldStatus coldDelete $
+                runReclaimNix nixTrace valid dead reclaimPending
+    ReclaimTrace <$> readIORef nixTrace <*> readIORef coldTrace <*> readIORef released
+
+runReclaimNix :: (IOE :> es) => IORef [(String, [Text])] -> Maybe (Set.Set Text) -> Set.Set Text -> Eff (Nix : es) a -> Eff es a
+runReclaimNix trace valid dead = interpret $ \_ operation -> case operation of
+    RunNixCli ("path-info" : "--offline" : "--json" : paths) -> pure $ case valid of
+        Nothing -> (ExitFailure 1, "", "daemon disconnected")
+        Just known -> (ExitSuccess, LBS.toStrict (encode (Map.fromList [(path, if T.pack path `Set.member` known then object [] else Null) | path <- paths])), "")
+    RunNixCli ("store" : "delete" : "--skip-alive" : paths) -> do
+        liftIO (modifyIORef' trace (++ [("delete", map T.pack paths)]))
+        pure (ExitSuccess, "", LBS.toStrict (LBS.pack (unlines (["finding garbage collector roots...", "deleting garbage within specified paths..."] ++ ["deleting '" ++ path ++ "'" | path <- paths, T.pack path `Set.member` dead] ++ ["deleting unused links..."]))))
     RegisterGcRoot _ path -> do
-        liftIO (modifyIORef' trace (++ [("root", path)]))
-        pure (rootable path)
+        liftIO (modifyIORef' trace (++ [("root", [T.pack path])]))
+        pure (Right ())
     _ -> error "unexpected nix operation"
 
-runDeletionCold :: (IOE :> es) => IORef [(String, Text)] -> Bool -> (Text -> Either Text ByteString) -> (Text -> Either Text ()) -> Eff (ColdStorage : es) a -> Eff es a
-runDeletionCold trace configured coldStatus coldDelete = interpret $ \_ operation -> case operation of
+runReclaimCold :: (IOE :> es) => IORef [(String, Text)] -> Bool -> (Text -> Either Text ByteString) -> (Text -> Either Text ()) -> Eff (ColdStorage : es) a -> Eff es a
+runReclaimCold trace configured coldStatus coldDelete = interpret $ \_ operation -> case operation of
     ColdStorageConfigured -> pure configured
     ColdStorageStatus path -> do
         liftIO (modifyIORef' trace (++ [("status", path)]))
@@ -810,8 +673,8 @@ runDeletionCold trace configured coldStatus coldDelete = interpret $ \_ operatio
     ColdStorageOnload _ _ -> pure (Right ())
     ColdStorageOffload _ _ -> pure (Right ())
 
-runDeletionRelease :: (IOE :> es) => IORef [FilePath] -> Bool -> Eff (StoreRelease : es) a -> Eff es a
-runDeletionRelease released configured = interpret $ \_ operation -> case operation of
+runReclaimRelease :: (IOE :> es) => IORef [FilePath] -> Bool -> Eff (StoreRelease : es) a -> Eff es a
+runReclaimRelease released configured = interpret $ \_ operation -> case operation of
     StoreReleaseConfigured -> pure configured
     StoreReleasePaths paths -> do
         liftIO (modifyIORef' released (++ map T.unpack paths))
@@ -821,17 +684,62 @@ runDeletionRelease released configured = interpret $ \_ operation -> case operat
     StoreReleaseSettleJobs _ -> pure (Right ())
     StoreReleaseSettleUpload _ -> pure (Right ())
 
-checkDeletionQueryFailure :: IO ()
-checkDeletionQueryFailure = do
-    result <-
-        runEff $
-            interpret
-                ( \_ operation -> case operation of
-                    PathValid _ -> pure (Left "the store is unreachable")
-                    _ -> error "a deletion must not mutate when validity is unknown"
-                )
-                (runExceptT (Storage.validDeletionPaths ["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-query-out"]))
-    assertEqual "an unreadable store validity refuses the delete" True (isLeft result)
+checkLiveOutputs :: IO ()
+checkLiveOutputs = do
+    let infos =
+            Map.fromList
+                [ ("/nix/store/old", PathInfo 10 [])
+                , ("/nix/store/old-cert", PathInfo 1 ["/nix/store/old"])
+                , ("/nix/store/used", PathInfo 10 [])
+                , ("/nix/store/downstream", PathInfo 10 ["/nix/store/used"])
+                ]
+        roots = Set.fromList ["/nix/store/old", "/nix/store/old-cert", "/nix/store/used", "/nix/store/downstream"]
+        old = Storage.RevisionDeletion "/nix/store/old" ["/nix/store/old", "/nix/store/old-cert"]
+        used = Storage.RevisionDeletion "/nix/store/used" ["/nix/store/used"]
+    assertEqual
+        "an output a kept root references is refused, the rest is deleted with its own roots"
+        ([("a", old)], ["b"])
+        (Storage.withoutLiveOutputs infos roots [("a", old), ("b", used)])
+    let chainInfos =
+            Map.fromList
+                [ ("/nix/store/first", PathInfo 10 [])
+                , ("/nix/store/second", PathInfo 10 [])
+                , ("/nix/store/second-cert", PathInfo 1 ["/nix/store/first"])
+                , ("/nix/store/keeper", PathInfo 1 ["/nix/store/second"])
+                ]
+        chainRoots = Set.fromList ["/nix/store/first", "/nix/store/second", "/nix/store/second-cert", "/nix/store/keeper"]
+        first = Storage.RevisionDeletion "/nix/store/first" ["/nix/store/first"]
+        second = Storage.RevisionDeletion "/nix/store/second" ["/nix/store/second", "/nix/store/second-cert"]
+    assertEqual
+        "a refused revision keeps its roots, so outputs only they reference are refused too"
+        ([], ["second", "first"])
+        (Storage.withoutLiveOutputs chainInfos chainRoots [("first", first), ("second", second)])
+    let keeperInfos = Map.insert "/nix/store/keeps-downstream" (PathInfo 1 ["/nix/store/downstream"]) infos
+        keeperRoots = Set.insert "/nix/store/keeps-downstream" roots
+        withDownstream = Storage.RevisionDeletion "/nix/store/old" ["/nix/store/old", "/nix/store/old-cert", "/nix/store/downstream"]
+    assertEqual
+        "a secondary path another root still reaches stays rooted"
+        ([("a", old)], [])
+        (Storage.withoutLiveOutputs keeperInfos keeperRoots [("a", withDownstream)])
+
+checkRevisionRoots :: IO ()
+checkRevisionRoots = do
+    let step path certificate extras = CachedStep "S" (Just path) Derived (Just certificate) extras
+        (evaluations, _) =
+            evaluationsOf
+                [ (commit 3, time 3, Map.fromList [(1, step "/nix/store/b" "/nix/store/c3" Nothing), (2, step "/nix/store/a" "/nix/store/z" Nothing)])
+                , (commit 2, time 2, Map.singleton 1 (step "/nix/store/a" "/nix/store/c2" (Just "/nix/store/e2")))
+                , (commit 1, time 1, Map.singleton 1 (step "/nix/store/a" "/nix/store/c1" Nothing))
+                ]
+    assertEqual
+        "every certificate and extras recorded for a step's output belongs to that revision, and no other step's"
+        ( Map.fromList
+            [ ("/nix/store/a", Set.fromList ["/nix/store/c1", "/nix/store/c2", "/nix/store/e2"])
+            , ("/nix/store/b", Set.singleton "/nix/store/c3")
+            ]
+        )
+        (stepRevisionRoots 1 evaluations)
+    assertEqual "a step's output is found at the commit that recorded it" (Just "/nix/store/c2") (cachedStepCertificate =<< stepAtCommit (commit 2) 1 evaluations)
 
 checkUploadPreservation :: IO ()
 checkUploadPreservation = do
@@ -883,10 +791,6 @@ checkUploadPreservation = do
         "a non-upload path is never protected"
         Set.empty
         (Storage.uploadPathsStillUsed Nothing sharedSteps hashes [other])
-    assertEqual
-        "deletion drops protected uploads and alias duplicates"
-        [other]
-        (Storage.deletableRevisionPaths [other, upload, other] (Set.singleton upload))
 
 checkStoreReleaseArgs :: IO ()
 checkStoreReleaseArgs = do
@@ -1131,7 +1035,7 @@ atCommit :: Integer -> [(Int, Text, RevisionKind, Maybe Text)] -> (Text, UTCTime
 atCommit seconds steps =
     ( commit seconds
     , time seconds
-    , Map.fromList [(stepId, CachedStep name path kind) | (stepId, name, kind, path) <- steps]
+    , Map.fromList [(stepId, CachedStep name path kind (fmap (<> "-cert") path) Nothing) | (stepId, name, kind, path) <- steps]
     )
 
 evaluationsOf :: [(Text, UTCTime, Map Int CachedStep)] -> (StepEvaluations, [EvaluationRecord])

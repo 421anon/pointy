@@ -231,12 +231,13 @@ in
       default = null;
       description = ''
         Executable that asks a shared store to free deleted paths, exported as
-        POINTY_STORE_RELEASE_COMMAND. The backend runs `<command> release <path>...`
-        with every path of a revision it deleted that is still valid, after removing
-        the revision's GC roots and deleting each path locally. When set, revision
-        delete does not call the cold storage provider, and uploads are rooted at
-        ingest. Null keeps standalone behavior: delete calls the cold provider and
-        runs nix-store --delete on the output alone.
+        POINTY_STORE_RELEASE_COMMAND. After a revision delete removes its GC roots,
+        the backend's reclaimer deletes the paths locally with one
+        `nix store delete --skip-alive` and runs `<command> release <path>...` with
+        every path it deleted. When set, revision delete does not call the cold
+        storage provider, and uploads are rooted at ingest. Null keeps standalone
+        behavior: the reclaimer asks the cold provider to delete cold copies before
+        the local delete.
       '';
       example = "/run/current-system/sw/bin/pointy-cloud-account-release";
     };

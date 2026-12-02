@@ -11,16 +11,16 @@ module StepEvaluations (
     evaluatedCommit,
     commitEvaluation,
     internedStep,
+    stepAtCommit,
+    stepRevisionRoots,
     encodeEvaluationRecords,
     decodeEvaluationLog,
     loadStepEvaluations,
     appendEvaluationRecords,
-    writeStepEvaluations,
-    stepEvaluationsPath,
 ) where
 
 import Control.Exception (onException)
-import Control.Monad (unless)
+import Control.Monad (unless, when)
 import Data.Aeson (FromJSON (..), withText)
 import Data.Binary.Get (Get, getByteString, getInt32le, getWord32le, getWord8, runGetOrFail)
 import Data.Binary.Put (Put, putByteString, putInt32le, putWord32le, putWord8, runPut)
@@ -29,14 +29,18 @@ import qualified Data.ByteString.Lazy as BL
 import Data.Int (Int32, Int64)
 import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IntMap
+import qualified Data.IntSet as IntSet
 import Data.List (mapAccumL, sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (catMaybes)
+import Data.Set (Set)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Vector.Unboxed as VU
-import System.Directory (createDirectoryIfMissing, doesFileExist, getHomeDirectory, renameFile)
+import System.Directory (createDirectoryIfMissing, doesFileExist, getHomeDirectory, removeFile)
 import System.FilePath (takeDirectory, (</>))
 import System.IO (IOMode (ReadWriteMode), SeekMode (SeekFromEnd), hFileSize, hSeek, hSetFileSize, withBinaryFile)
 
@@ -59,6 +63,8 @@ data CachedStep = CachedStep
     { cachedStepName :: !Text
     , cachedStepPath :: !(Maybe Text)
     , cachedStepKind :: !RevisionKind
+    , cachedStepCertificate :: !(Maybe Text)
+    , cachedStepExtras :: !(Maybe Text)
     }
     deriving (Eq, Ord, Show)
 
@@ -111,6 +117,29 @@ commitEvaluation commit = Map.lookup commit . commitEvaluations
 internedStep :: StepEvaluations -> Int32 -> CachedStep
 internedStep evaluations stepRef = internedSteps evaluations IntMap.! fromIntegral stepRef
 
+stepAtCommit :: Text -> Int -> StepEvaluations -> Maybe CachedStep
+stepAtCommit commit stepId evaluations = do
+    entries <- commitEvaluation commit evaluations
+    (_, stepRef) <- VU.find ((== fromIntegral stepId) . fst) entries
+    pure (internedStep evaluations stepRef)
+
+stepRevisionRoots :: Int -> StepEvaluations -> Map Text (Set Text)
+stepRevisionRoots stepId evaluations =
+    Map.fromListWith
+        Set.union
+        [ (path, Set.fromList (catMaybes [cachedStepCertificate step, cachedStepExtras step]))
+        | stepRef <- IntSet.toList stepRefs
+        , let step = internedStep evaluations (fromIntegral stepRef)
+        , Just path <- [cachedStepPath step]
+        ]
+  where
+    stepRefs =
+        IntSet.fromList
+            [ fromIntegral stepRef
+            | entries <- Map.elems (commitEvaluations evaluations)
+            , Just (_, stepRef) <- [VU.find ((== fromIntegral stepId) . fst) entries]
+            ]
+
 encodeEvaluationRecords :: [EvaluationRecord] -> BL.ByteString
 encodeEvaluationRecords = runPut . mapM_ putRecord
 
@@ -119,8 +148,10 @@ putRecord record = case record of
     InternedStep step -> do
         putWord8 0
         putText (cachedStepName step)
-        maybe (putWord8 0) (\path -> putWord8 1 >> putText path) (cachedStepPath step)
+        putOptionalText (cachedStepPath step)
         putText (kindLabel (cachedStepKind step))
+        putOptionalText (cachedStepCertificate step)
+        putOptionalText (cachedStepExtras step)
     EvaluatedCommit commit entries -> do
         putWord8 1
         putText commit
@@ -132,6 +163,9 @@ putText text = do
     let bytes = TE.encodeUtf8 text
     putWord32le (fromIntegral (BS.length bytes))
     putByteString bytes
+
+putOptionalText :: Maybe Text -> Put
+putOptionalText = maybe (putWord8 0) (\text -> putWord8 1 >> putText text)
 
 getRecord :: Get EvaluationRecord
 getRecord = do
@@ -148,14 +182,20 @@ getRecord = do
 getStep :: Get CachedStep
 getStep = do
     name <- getText
-    hasPath <- getWord8
-    path <- case hasPath of
-        0 -> pure Nothing
-        1 -> Just <$> getText
-        _ -> fail "invalid step path marker"
+    path <- getOptionalText
     label <- getText
     kind <- maybe (fail "invalid step kind") pure (kindFromLabel label)
-    pure (CachedStep name path kind)
+    certificate <- getOptionalText
+    extras <- getOptionalText
+    pure (CachedStep name path kind certificate extras)
+
+getOptionalText :: Get (Maybe Text)
+getOptionalText = do
+    marker <- getWord8
+    case marker of
+        0 -> pure Nothing
+        1 -> Just <$> getText
+        _ -> fail "invalid optional text marker"
 
 getText :: Get Text
 getText = do
@@ -174,12 +214,16 @@ decodeEvaluationLog = go emptyStepEvaluations 0
                  in next `seq` go next (consumed + used) rest
 
 stepEvaluationsPath :: IO FilePath
-stepEvaluationsPath = do
+stepEvaluationsPath = (</> "evaluations-v2.bin") <$> storageStateDirectory
+
+storageStateDirectory :: IO FilePath
+storageStateDirectory = do
     home <- getHomeDirectory
-    pure (home </> ".local" </> "state" </> "pointy" </> "storage" </> "evaluations.bin")
+    pure (home </> ".local" </> "state" </> "pointy" </> "storage")
 
 loadStepEvaluations :: IO StepEvaluations
 loadStepEvaluations = do
+    removeLegacyEvaluations
     path <- stepEvaluationsPath
     present <- doesFileExist path
     if not present
@@ -191,6 +235,13 @@ loadStepEvaluations = do
                 withBinaryFile path ReadWriteMode (`hSetFileSize` fromIntegral valid)
             pure evaluations
 
+removeLegacyEvaluations :: IO ()
+removeLegacyEvaluations = do
+    directory <- storageStateDirectory
+    let legacy = directory </> "evaluations.bin"
+    present <- doesFileExist legacy
+    when present (removeFile legacy)
+
 appendEvaluationRecords :: [EvaluationRecord] -> IO ()
 appendEvaluationRecords records = do
     path <- stepEvaluationsPath
@@ -199,11 +250,3 @@ appendEvaluationRecords records = do
         size <- hFileSize handle
         hSeek handle SeekFromEnd 0
         BL.hPut handle (encodeEvaluationRecords records) `onException` hSetFileSize handle size
-
-writeStepEvaluations :: [EvaluationRecord] -> IO FilePath
-writeStepEvaluations records = do
-    path <- stepEvaluationsPath
-    createDirectoryIfMissing True (takeDirectory path)
-    BL.writeFile (path ++ ".tmp") (encodeEvaluationRecords records)
-    renameFile (path ++ ".tmp") path
-    pure path

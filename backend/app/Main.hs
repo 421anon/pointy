@@ -16,6 +16,7 @@ import Handlers.Statuses (restoreRunningStatuses)
 import Interpreters.Production (runProduction)
 import RunLedger (initRunLedger)
 import SlurmWatch (startSlurmWatch)
+import StorageReclaim (runReclaimer)
 import Data.Maybe (fromMaybe)
 import System.Environment (lookupEnv)
 import System.IO (BufferMode (..), hSetBuffering, stdout)
@@ -66,6 +67,7 @@ main = do
             runProduction restoreRunningStatuses
             putStrLn "Running statuses restored."
         _ <- forkIO holdGcRootsUntilHeld
+        _ <- forkIO runReclaimer
         _ <- forkIO $ forever $ do
             threadDelay settleRetryMicros
             runProduction retryPendingReleases

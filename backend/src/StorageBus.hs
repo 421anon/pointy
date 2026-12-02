@@ -27,6 +27,9 @@ module StorageBus (
     recordOffloadProgress,
     endOffload,
     offloadStates,
+    recordDeletionRefusals,
+    clearDeletionRefusals,
+    deletionRefusals,
     publishView,
     currentView,
     viewAndSubscribe,
@@ -287,6 +290,10 @@ coldCapacityVar = unsafePerformIO (newTVarIO Nothing)
 offloadsVar :: TVar (Map Text OffloadState)
 offloadsVar = unsafePerformIO (newTVarIO Map.empty)
 
+{-# NOINLINE deletionRefusalsVar #-}
+deletionRefusalsVar :: TVar (Map Text Text)
+deletionRefusalsVar = unsafePerformIO (newTVarIO Map.empty)
+
 {-# NOINLINE viewVar #-}
 viewVar :: TVar (Maybe StorageView)
 viewVar = unsafePerformIO (newTVarIO Nothing)
@@ -406,6 +413,22 @@ endOffload path outcome = atomically $ do
 
 offloadStates :: IO (Map Text OffloadState)
 offloadStates = readTVarIO offloadsVar
+
+recordDeletionRefusals :: Map Text Text -> IO ()
+recordDeletionRefusals refusals = unless (Map.null refusals) $ atomically $ do
+    modifyTVar' deletionRefusalsVar (Map.union refusals)
+    invalidateSTM mempty{invalidView = True}
+
+clearDeletionRefusals :: Set Text -> IO ()
+clearDeletionRefusals outputs = atomically $ do
+    refusals <- readTVar deletionRefusalsVar
+    let remaining = Map.withoutKeys refusals outputs
+    when (Map.size remaining /= Map.size refusals) $ do
+        writeTVar deletionRefusalsVar remaining
+        invalidateSTM mempty{invalidView = True}
+
+deletionRefusals :: IO (Map Text Text)
+deletionRefusals = readTVarIO deletionRefusalsVar
 
 publishView :: Bool -> StorageView -> IO ()
 publishView broadcast view = atomically $ do

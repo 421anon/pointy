@@ -17,7 +17,7 @@ nix develop .#frontend
 nix run .#dev-vm
 ```
 
-`nix build .#backend` produces the `backend`, `generate-openapi`, `pointy-fixture-server`, `pointy-migrate-project-tree`, and `pointy-migrate-storage-history` executables. The migration tools convert a user repository to the folder format ([Migrating to the folder format](user-repo-setup.md#migrating-to-the-folder-format)) and convert legacy JSON storage-history caches to binary ([Upgrading](upgrading.md)).
+`nix build .#backend` produces the `backend`, `generate-openapi`, `pointy-fixture-server`, and `pointy-migrate-project-tree` executables. The migration tool converts a user repository to the folder format ([Migrating to the folder format](user-repo-setup.md#migrating-to-the-folder-format)).
 
 `generate-openapi` writes the specification used by the generated [API Reference](api/); [API](api-guide.md), [Streams](streams.md), and [Files](files.md) cover the streaming and raw-response contracts around it.
 

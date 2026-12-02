@@ -39,6 +39,7 @@ module Effects (
     registerGcRoot,
     rootStorePath,
     unrootStorePath,
+    storePathRooted,
     rootDerivationForJob,
     unrootDerivationRoot,
     unrootDerivationRootsForJob,
@@ -81,7 +82,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime)
 import qualified Data.Vector.Unboxed as VU
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getHomeDirectory, getSymbolicLinkTarget, listDirectory, removeFile, removePathForcibly)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getHomeDirectory, getSymbolicLinkTarget, listDirectory, pathIsSymbolicLink, removeFile, removePathForcibly)
 import System.Exit (ExitCode)
 import System.FilePath (isRelative, takeFileName, (</>))
 import System.IO (hClose, openTempFile)
@@ -301,6 +302,11 @@ unrootStorePath :: (IOE :> es) => FilePath -> Eff es ()
 unrootStorePath path = do
     gcRootPath <- liftIO $ gcRootPathFor path
     liftIO $ ignoreMissing $ removeFile gcRootPath
+
+storePathRooted :: FilePath -> IO Bool
+storePathRooted path = do
+    gcRootPath <- gcRootPathFor path
+    either (const False) id <$> try @IOException (pathIsSymbolicLink gcRootPath)
 
 rootDerivationForJob :: (Nix :> es, IOE :> es) => String -> FilePath -> Eff es (Either String FilePath)
 rootDerivationForJob jobName drvPath = do
