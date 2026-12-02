@@ -4,6 +4,8 @@ module StepEvaluations (
     RevisionKind (..),
     kindLabel,
     CachedStep (..),
+    KeyedSteps,
+    evaluateKeyedSteps,
     StepEvaluations,
     EvaluationRecord,
     emptyStepEvaluations,
@@ -31,6 +33,7 @@ import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IntMap
 import qualified Data.IntSet as IntSet
 import Data.List (mapAccumL, sortOn)
+import qualified Data.Map.Merge.Strict as Merge
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes)
@@ -68,6 +71,21 @@ data CachedStep = CachedStep
     }
     deriving (Eq, Ord, Show)
 
+type KeyedSteps = Map Int (Text, CachedStep)
+
+evaluateKeyedSteps :: Monad m => KeyedSteps -> Map Int (Maybe Text) -> ([Int] -> m (Map Int CachedStep)) -> m (Map Int CachedStep, KeyedSteps)
+evaluateKeyedSteps previous keys evaluateMissing = do
+    let hits = matchKeys reuse previous
+    fresh <- evaluateMissing (Map.keys (Map.difference keys hits))
+    let steps = Map.union hits fresh
+    pure (steps, matchKeys remember steps)
+  where
+    matchKeys match = Merge.merge Merge.dropMissing Merge.dropMissing (Merge.zipWithMaybeMatched (\_ -> match)) keys
+    reuse (Just key) (oldKey, step) | key == oldKey = Just step
+    reuse _ _ = Nothing
+    remember (Just key) step | Just _ <- cachedStepPath step, Just _ <- cachedStepCertificate step = Just (key, step)
+    remember _ _ = Nothing
+
 data StepEvaluations = StepEvaluations
     { internedSteps :: !(IntMap CachedStep)
     , internedStepIds :: !(Map CachedStep Int)
@@ -86,22 +104,26 @@ emptyStepEvaluations = StepEvaluations IntMap.empty Map.empty Map.empty
 recordEvaluation :: Text -> Map Int CachedStep -> StepEvaluations -> (StepEvaluations, [EvaluationRecord])
 recordEvaluation commit steps evaluations = (foldl' applyRecord evaluations records, records)
   where
+    firstFresh = nextStepRef evaluations
     (newSteps, entries) = mapAccumL intern Map.empty (Map.toAscList steps)
     intern pending (stepId, step) = case Map.lookup step (internedStepIds evaluations) of
         Just existing -> (pending, (fromIntegral stepId, fromIntegral existing))
         Nothing -> case Map.lookup step pending of
             Just fresh -> (pending, (fromIntegral stepId, fromIntegral fresh))
             Nothing ->
-                let fresh = IntMap.size (internedSteps evaluations) + Map.size pending
+                let fresh = firstFresh + Map.size pending
                  in (Map.insert step fresh pending, (fromIntegral stepId, fromIntegral fresh))
     records =
         map (InternedStep . fst) (sortOn snd (Map.toList newSteps))
             ++ [EvaluatedCommit commit (VU.fromList entries)]
 
+nextStepRef :: StepEvaluations -> Int
+nextStepRef = maybe 0 ((+ 1) . fst) . IntMap.lookupMax . internedSteps
+
 applyRecord :: StepEvaluations -> EvaluationRecord -> StepEvaluations
 applyRecord evaluations record = case record of
     InternedStep step ->
-        let fresh = IntMap.size (internedSteps evaluations)
+        let fresh = nextStepRef evaluations
          in evaluations
                 { internedSteps = IntMap.insert fresh step (internedSteps evaluations)
                 , internedStepIds = Map.insert step fresh (internedStepIds evaluations)

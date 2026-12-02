@@ -37,7 +37,7 @@ import System.Environment (setEnv)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Exit (ExitCode (..))
 import BuildRunner (JobComment (..), buildKeyForOutPath, encodeJobComment, parseSlurmJobLine, unBuildKey)
-import StepEvaluations (CachedStep (..), EvaluationRecord, RevisionKind (..), StepEvaluations, decodeEvaluationLog, emptyStepEvaluations, encodeEvaluationRecords, recordEvaluation, stepAtCommit, stepRevisionRoots)
+import StepEvaluations (CachedStep (..), EvaluationRecord, RevisionKind (..), StepEvaluations, decodeEvaluationLog, emptyStepEvaluations, encodeEvaluationRecords, evaluateKeyedSteps, recordEvaluation, stepAtCommit, stepRevisionRoots)
 import StorageBus (OffloadState (..), StorageBlocker (..), StorageCapacity (..), StorageRevision (..), deletionRefusals, parseStorageCapacity, revisionMovable)
 import StorageGraph (PathInfo (..), RevisionAccount (..), StoreAccounting (..), accountStore)
 import StorageHistory (ColdSummary (..), RevisionSeed (..), parseHistory, revisionsFromHistory, summarizeCold)
@@ -49,6 +49,7 @@ main = withSystemTempDirectory "storage-center-test" $ \home -> do
     checkHistoryParsing
     checkRevisions
     checkEvaluationLog
+    checkKeyedHistory
     checkHeadSteps
     checkStoreAccounting
     checkNonOutputRootAccounting
@@ -128,6 +129,25 @@ checkEvaluationLog = do
     assertEqual "the log reloads to the same evaluations" (evaluations, LBS.length encoded) (decodeEvaluationLog encoded)
     assertEqual "a torn last record is dropped and only the valid prefix counts" (evaluations, LBS.length encoded) (decodeEvaluationLog (encoded <> tornRecord))
     assertEqual "a step recorded without its kind ends the valid log, so the commits after it are scanned again" (evaluations, LBS.length encoded) (decodeEvaluationLog (encoded <> kindlessStep <> encoded))
+
+checkKeyedHistory :: IO ()
+checkKeyedHistory = do
+    let old = CachedStep "Old" (Just "/nix/store/out") Upload (Just "/nix/store/cert") Nothing
+        new = old{cachedStepName = "New", cachedStepCertificate = Just "/nix/store/new-cert", cachedStepExtras = Just "/nix/store/extras"}
+        oldKeys = Map.fromList [(1, Just "a"), (2, Just "b"), (3, Nothing), (4, Just "d"), (5, Just "e")]
+        newKeys = Map.insert 6 (Just "b") (Map.insert 2 (Just "changed") (Map.delete 5 oldKeys))
+        oldRows = Map.insert 4 old{cachedStepCertificate = Nothing} (Map.map (const old) oldKeys)
+        select rows ids = pure (Map.restrictKeys rows (Set.fromList ids))
+    (before, cache) <- evaluateKeyedSteps Map.empty oldKeys (select oldRows)
+    (after, _) <- evaluateKeyedSteps cache newKeys $ \ids -> do
+        assertEqual "only matching step ids with usable paths and matching keys skip evaluation" [2, 3, 4, 6] ids
+        select (Map.map (const new) newKeys) ids
+    assertEqual "a removed step stays absent and an unchanged step keeps its own metadata"
+        (Map.insert 1 old (Map.map (const new) newKeys)) after
+    let (history, _) = recordEvaluation (commit 2) after (fst (recordEvaluation (commit 1) before emptyStepEvaluations))
+    assertEqual "a changed key retains both revisions' deletion roots even when the output is unchanged"
+        (Map.singleton "/nix/store/out" (Set.fromList ["/nix/store/cert", "/nix/store/new-cert", "/nix/store/extras"]))
+        (stepRevisionRoots 2 history)
 
 checkHeadSteps :: IO ()
 checkHeadSteps = do

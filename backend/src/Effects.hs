@@ -89,7 +89,7 @@ import System.IO (hClose, openTempFile)
 import Effectful (Dispatch (Dynamic), DispatchOf, Eff, Effect, IOE, type (:>))
 import Effectful.Dispatch.Dynamic (send)
 import Ingest (IngestResult)
-import NixEvaluator (EvalFailure, RepoSource)
+import NixEvaluator (EvalFailure, HistoryEvaluator, RepoSource)
 import ProviderHttp (JudgeTask)
 import qualified Released
 import Servant.Server (ServerError)
@@ -108,7 +108,7 @@ data Eval :: Effect where
     EvalJson :: RepoSource -> String -> Eval m (Either String ByteString)
     EvalRaw :: RepoSource -> String -> Eval m (Either String ByteString)
     EvalJsonApply :: RepoSource -> String -> String -> Eval m (Either String ByteString)
-    EvalHistoryJsonApply :: RepoSource -> String -> String -> Eval m (Either EvalFailure ByteString)
+    EvalHistoryJsonApply :: HistoryEvaluator -> RepoSource -> String -> String -> Eval m (Either EvalFailure ByteString)
     EvalExpr :: String -> Eval m (Either String ByteString)
 
 type instance DispatchOf Eval = Dynamic
@@ -188,8 +188,8 @@ evalRaw source attr = send (EvalRaw source attr)
 evalJsonApply :: (Eval :> es) => RepoSource -> String -> String -> Eff es (Either String ByteString)
 evalJsonApply source applyExpr attr = send (EvalJsonApply source applyExpr attr)
 
-evalHistoryJsonApply :: (Eval :> es) => RepoSource -> String -> String -> Eff es (Either EvalFailure ByteString)
-evalHistoryJsonApply source applyExpr attr = send (EvalHistoryJsonApply source applyExpr attr)
+evalHistoryJsonApply :: (Eval :> es) => HistoryEvaluator -> RepoSource -> String -> String -> Eff es (Either EvalFailure ByteString)
+evalHistoryJsonApply evaluator source applyExpr attr = send (EvalHistoryJsonApply evaluator source applyExpr attr)
 
 evalExpr :: (Eval :> es) => String -> Eff es (Either String ByteString)
 evalExpr = send . EvalExpr

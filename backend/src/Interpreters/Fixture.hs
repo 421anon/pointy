@@ -192,7 +192,7 @@ runEvalFixture state = interpret $ \_ -> \case
     EvalJsonApply ref applyExpr attr -> do
         document <- liftIO $ documentForRef state ref
         pure (fmap bytes (appliedAnswer document applyExpr attr))
-    EvalHistoryJsonApply ref applyExpr attr -> do
+    EvalHistoryJsonApply _ ref applyExpr attr -> do
         document <- liftIO $ documentForRef state ref
         pure (first EvalError (fmap bytes (appliedAnswer document applyExpr attr)))
     EvalExpr expression -> liftIO $ evalNixExpression expression

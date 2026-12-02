@@ -17,6 +17,8 @@ Git preserves definitions, not all the data. A useful backup covers:
 
 The diff reports under `/home/backend/.local/state/pointy/diff-reports/`, the certificate store under `/home/backend/.local/state/pointy/certificates/`, the embedding caches under `/home/backend/.local/state/pointy/embeddings/` and `/home/backend/.local/state/pointy/chat-embeddings/`, the storage history cache at `/home/backend/.local/state/pointy/storage/evaluations.bin`, and `/home/backend/.pi` can be regenerated; they are not substitutes for the inputs above. Preserve Nix logs too if you need historical failure diagnostics.
 
+On a large history, backing up `evaluations.bin` saves the time of a full rescan. Restore it with the backend stopped, for the same repository and a [compatible cache layout](upgrading.md#storage-history-cache). Without it, the backend rebuilds the index; historical revisions appear in the Storage panel and become eligible for deletion as the scan reaches them.
+
 For a consistent recovery point, stop new edits and agent turns, allow or stop scheduled builds, then snapshot the repository, sessions, and store using your normal system backup tooling. A filesystem copy of `/nix/store` alone is not a complete Nix store backup: preserve its database and registrations, or export/import the required closures through Nix.
 
 Test restoration on a separate instance with the same paths and ownership. Check an old shared result, a reviewed step, an uploaded input, and a saved chat before considering the backup usable. Do not let a recovery test push changes to the production branch.

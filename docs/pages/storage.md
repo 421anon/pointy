@@ -97,11 +97,11 @@ Opening the panel triggers a refresh and pushes a `storage` event even when noth
 
 #### History scan
 
-The backend builds the storage view from Git history by scanning every commit reachable from the current branch, evaluating each step's output, certificate, and extras paths at those commits, and appending the results to `~/.local/state/pointy/storage/evaluations.bin`. Deleting a revision reads its paths from this file instead of evaluating the commit again.
+The backend scans every commit reachable from the current branch and appends each step's output, certificate, and extras paths to `~/.local/state/pointy/storage/evaluations.bin`. This is a rebuildable index, not a copy of the outputs or a GC root. Keeping it across restarts lets the backend scan only missing commits. Deleting a revision uses the indexed paths instead of evaluating the historical commit again.
 
-- The scan evaluates twelve commits at a time on dedicated Nix evaluators, separate from the app's request evaluators.
+- Up to twelve dedicated Nix evaluators scan in parallel, separate from request handling. For repositories with `pointy.schemaVersion = 1`, the scanner checks each revision's published step keys. If the step ID and input key match a cached evaluation with known output and certificate paths, it reuses that step's record. Older revisions and steps without usable keys are evaluated directly.
 - The first scan runs in the background, newest commit first, and streams progress to the panel; until it finishes, totals and revisions reflect the commits evaluated so far. Scanning every reachable commit can take a while on a large repository.
-- A commit whose flake does not evaluate is cached as having no outputs. Transient failures (such as a failed download or crashed evaluator) are not cached; the panel shows the reason and the scan resumes after a minute.
+- If one step breaks a batch, the scanner splits the batch to recover the other steps. A commit whose flake does not evaluate is cached as having no outputs. Transient failures (such as a failed download or crashed evaluator) are not cached; the panel shows the reason and the scan resumes after a minute.
 - Sizes are the NAR sizes Nix records for the output paths, read once and refreshed after builds finish.
 
 #### Cold-input guards before runs

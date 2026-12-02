@@ -8,8 +8,7 @@ module NixEvaluator (
     RepoExpression,
     EvalFailure (..),
     defaultNixEvaluator,
-    historyEvaluatorWorkers,
-    historyNixEvaluator,
+    historyEvaluators,
     jsonExpression,
     rawExpression,
     jsonAppliedExpression,
@@ -22,7 +21,7 @@ import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar)
 import Control.Concurrent.STM (TQueue, TMVar, atomically, check, isEmptyTQueue, newEmptyTMVarIO, newTQueueIO, orElse, putTMVar, readTQueue, readTVar, registerDelay, takeTMVar, writeTQueue)
 import Control.Exception (SomeException, catch, try)
-import Control.Monad (forever, replicateM_, void, when)
+import Control.Monad (forever, replicateM, void, when)
 import Data.ByteString (ByteString)
 import Data.Char (toLower)
 import Data.List (isInfixOf)
@@ -65,9 +64,6 @@ data QueuedEval = QueuedEval NixEvalRequest (TMVar (Either EvalFailure ByteStrin
 replMemoryLimitBytes :: Integer
 replMemoryLimitBytes = 2 * 1024 * 1024 * 1024
 
-historyEvaluatorWorkers :: Int
-historyEvaluatorWorkers = 12
-
 historySessionIdleSeconds :: Int
 historySessionIdleSeconds = 60
 
@@ -91,19 +87,11 @@ defaultNixEvaluator :: NixEvaluator
 defaultNixEvaluator = unsafePerformIO newNixEvaluator
 
 newNixEvaluator :: IO NixEvaluator
-newNixEvaluator = do
-    pureQueue <- newTQueueIO
-    NixEvaluator <$> newWorker PureRepl pureQueue ReleaseWhenIdle
+newNixEvaluator = NixEvaluator <$> newWorker PureRepl ReleaseWhenIdle
 
-{-# NOINLINE historyNixEvaluator #-}
-historyNixEvaluator :: HistoryEvaluator
-historyNixEvaluator = unsafePerformIO newHistoryEvaluator
-
-newHistoryEvaluator :: IO HistoryEvaluator
-newHistoryEvaluator = do
-    queue <- newTQueueIO
-    replicateM_ historyEvaluatorWorkers $ newWorker PureRepl queue ReleaseAfterRequest
-    pure $ HistoryEvaluator queue
+{-# NOINLINE historyEvaluators #-}
+historyEvaluators :: [HistoryEvaluator]
+historyEvaluators = unsafePerformIO $ replicateM 12 (HistoryEvaluator . replWorkerQueue <$> newWorker PureRepl ReleaseAfterRequest)
 
 jsonExpression :: String -> RepoExpression
 jsonExpression = expression EvalJson Nothing
@@ -150,8 +138,9 @@ enqueueEval queue request = do
     atomically $ writeTQueue queue (QueuedEval request response)
     atomically $ takeTMVar response
 
-newWorker :: ReplKind -> TQueue QueuedEval -> ReleasePolicy -> IO ReplWorker
-newWorker kind queue release = do
+newWorker :: ReplKind -> ReleasePolicy -> IO ReplWorker
+newWorker kind release = do
+    queue <- newTQueueIO
     session <- newMVar Nothing
     let worker = ReplWorker kind session queue release
     void $ forkIO $ replWorkerLoop worker

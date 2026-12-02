@@ -47,7 +47,7 @@ import qualified Data.Text.Encoding as TE
 import Effectful (Eff, IOE, (:>))
 import Effectful.Exception (bracket, finally)
 import Effects (Eval (..), Nix (..), evalHistoryJsonApply, evalJson, evalJsonApply, evalRaw, runNixCli)
-import NixEvaluator (EvalFailure, RepoSource (..))
+import NixEvaluator (EvalFailure, HistoryEvaluator, RepoSource (..))
 import StorageBus (headMoved)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getHomeDirectory, removeDirectoryRecursive, removeFile, renameDirectory)
 import System.Environment (getEnvironment)
@@ -95,8 +95,8 @@ runNixEvalRawInRepo ctx attr = ExceptT $ evalRaw (evaluatorSource ctx) attr
 runNixEvalJsonApplyInRepo :: (RepoContext ctx, Eval :> es) => ctx -> String -> String -> ExceptT String (Eff es) ByteString
 runNixEvalJsonApplyInRepo ctx applyExpr attr = ExceptT $ evalJsonApply (evaluatorSource ctx) applyExpr attr
 
-runHistoryEvalJsonApplyInRepo :: (RepoContext ctx, Eval :> es) => ctx -> String -> String -> Eff es (Either EvalFailure ByteString)
-runHistoryEvalJsonApplyInRepo ctx applyExpr attr = evalHistoryJsonApply (evaluatorSource ctx) applyExpr attr
+runHistoryEvalJsonApplyInRepo :: (RepoContext ctx, Eval :> es) => HistoryEvaluator -> ctx -> String -> String -> Eff es (Either EvalFailure ByteString)
+runHistoryEvalJsonApplyInRepo evaluator ctx = evalHistoryJsonApply evaluator (evaluatorSource ctx)
 
 userRepoPath :: IO FilePath
 userRepoPath = do

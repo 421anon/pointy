@@ -18,6 +18,8 @@ module Fixture.Document (
     pseudoHash,
 ) where
 
+import Control.Applicative ((<|>))
+import Crypto.Hash (Digest, SHA256, hashlazy)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), eitherDecode, object, toJSON, withObject, (.!=), (.:), (.:?), (.=))
 import qualified Data.Aeson as A
 import qualified Data.Aeson.Key as Key
@@ -184,6 +186,8 @@ appliedAnswer document applyExpr attr
     | "pointy.root or null" `isInfixOf` applyExpr = Right (encodeValue (object ["missing" .= ("linked-data" :: Text)]))
     | "flake.outPath + \"/steps\"" `isInfixOf` applyExpr = Right (encodeValue (object []))
     | "attrNames" `isInfixOf` applyExpr, attr == "#pointy.projects" = Right (encodeValue (toJSON (projectIds document)))
+    | "builtins.tryEval (s.key or null)" `isInfixOf` applyExpr, attr == "#pointy" =
+        Right (encodeValue (toJSON (Map.mapWithKey (\stepId _ -> fixtureKey document stepId) (documentOutPaths document))))
     | "builtins.mapAttrs (id: s:" `isInfixOf` applyExpr = Right (encodeValue (headStepsValue document))
     | "attrNames" `isInfixOf` applyExpr, attr == "#pointy.steps", "builtins.tryEval (toString s.outPath)" `isInfixOf` applyExpr = Right (encodeValue (stepEvaluationsValue document (Map.keys (documentOutPaths document))))
     | "builtins.tryEval (toString s.outPath)" `isInfixOf` applyExpr = Right (encodeValue (stepEvaluationsValue document (idsIn applyExpr)))
@@ -206,8 +210,8 @@ appliedAnswer document applyExpr attr
     | stepEntries "p" `isInfixOf` applyExpr = Right (encodeValue (projectStepIdsAnswer (toJSON (map stepIdNumber (projectStepIds document (fromMaybe "" (listToMaybe (idsIn applyExpr))))))))
     | "reviewedRevision" `isInfixOf` applyExpr = Right (encodeValue (toJSON (map (\id_ -> [entryOf (documentReviews document) id_]) (idsIn applyExpr))))
     | "isProject" `isInfixOf` applyExpr = Right (encodeValue (rawProjectFiles document))
-    | "toString id" `isInfixOf` applyExpr = Right (encodeValue (versioned (toJSON (Map.fromList [(stepId, fixtureKey stepId) | stepId <- idsIn applyExpr]))))
-    | ".key); in if t.success" `isInfixOf` applyExpr = Right (encodeValue (keyAnswer applyExpr))
+    | "toString id" `isInfixOf` applyExpr = Right (encodeValue (versioned (toJSON (Map.fromList [(stepId, fixtureKey document stepId) | stepId <- idsIn applyExpr]))))
+    | ".key); in if t.success" `isInfixOf` applyExpr = Right (encodeValue (versioned (maybe Null (fixtureKey document) (listToMaybe (idsIn applyExpr)))))
     | "certificate.success" `isInfixOf` applyExpr = Right (encodeValue (toJSON (map (stepPathsValue document) (idsIn applyExpr))))
     | "certificate" `isInfixOf` applyExpr = Right (encodeValue (toJSON (map (maybe Null String . statusPathOf document) (idsIn applyExpr))))
     | "tryEval" `isInfixOf` applyExpr = Right (encodeValue (toJSON (map (pathOf (documentOutPaths document)) (idsIn applyExpr))))
@@ -255,13 +259,9 @@ appliedAnswer document applyExpr attr
     stepDefName _ = Nothing
     drvOf path = maybe (path <> ".drv") T.pack (derivationAnswer document (T.unpack path))
 
-keyAnswer :: String -> Value
-keyAnswer applyExpr = versioned (maybe Null fixtureKey (listToMaybe (idsIn applyExpr)))
-  where
-    versioned value = object ["version" .= (1 :: Int), "value" .= value]
-
-fixtureKey :: String -> Value
-fixtureKey stepId = String ("fixture-key-" <> T.pack stepId)
+fixtureKey :: FixtureDocument -> String -> Value
+fixtureKey document stepId =
+    String (T.pack (show (hashlazy (A.encode (stepEvaluationsValue document [stepId])) :: Digest SHA256)))
 
 projectStepIds :: FixtureDocument -> String -> [String]
 projectStepIds document pid =
@@ -412,6 +412,8 @@ stepEvaluationsValue document stepIds =
             , "name" .= stepNameFromJson document stepId
             , "kind" .= stepKindFromJson document stepId
             , "path" .= Map.lookup stepId (documentOutPaths document)
+            , "certificate" .= (statusPathOf document stepId <|> Map.lookup stepId (documentOutPaths document))
+            , "extras" .= Map.findWithDefault Nothing stepId (documentExtrasOutPaths document)
             ]
         | stepId <- stepIds
         ]
