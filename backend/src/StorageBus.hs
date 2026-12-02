@@ -6,6 +6,8 @@ module StorageBus (
     parseStorageCapacity,
     StorageBlocker (..),
     StorageRevision (..),
+    RevisionBatch (..),
+    RevisionRefusal (..),
     Invalidation (..),
     ColdRecheck (..),
     OffloadState (..),
@@ -114,6 +116,32 @@ instance ToJSON StorageRevision where
 
 revisionMovable :: StorageRevision -> Bool
 revisionMovable revision = revisionState revision == "local"
+
+data RevisionRefusal = RevisionRefusal
+    { refusedCommit :: Text
+    , refusedReason :: Text
+    }
+    deriving (Eq, Show)
+
+instance ToJSON RevisionRefusal where
+    toJSON refusal =
+        object
+            [ "revision" .= refusedCommit refusal
+            , "message" .= refusedReason refusal
+            ]
+
+data RevisionBatch = RevisionBatch
+    { batchApplied :: [Text]
+    , batchRefused :: [RevisionRefusal]
+    }
+    deriving (Eq, Show)
+
+instance ToJSON RevisionBatch where
+    toJSON batch =
+        object
+            [ "applied" .= batchApplied batch
+            , "refused" .= batchRefused batch
+            ]
 
 data StorageCapacity = StorageCapacity
     { capacityKind :: Text

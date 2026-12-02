@@ -35,7 +35,7 @@ import Handlers.ChatSearch (chatSearchHandler)
 import Handlers.Steps (noticesHandler, patchStepHandler, postStepHandler)
 import Control.Concurrent (forkIO)
 import Control.Monad (void)
-import Handlers.Storage (deleteRevisionHandler, offloadHandler, offloadStepHandler, onloadRevisionHandler, onloadStepHandler, runStorageCenter, storageHandler)
+import Handlers.Storage (deleteRevisionHandler, deleteRevisionsHandler, offloadHandler, offloadRevisionsHandler, offloadStepHandler, onloadRevisionHandler, onloadStepHandler, runStorageCenter, storageHandler)
 import Handlers.Store (stepBundleHandler, stepDownloadHandler, stepExtrasHandler, stepListHandler, stepRawHandler, stepSeekHandler)
 import Handlers.Upload (uploadHandler)
 import Data.String (fromString)
@@ -126,9 +126,11 @@ server =
         :<|> storageHandler
         :<|> offloadHandler
         :<|> offloadStepHandler
+        :<|> offloadRevisionsHandler
         :<|> onloadStepHandler
         :<|> onloadRevisionHandler
         :<|> deleteRevisionHandler
+        :<|> deleteRevisionsHandler
 
 corsPolicy :: Request -> Maybe CorsResourcePolicy
 corsPolicy req = case pathInfo req of

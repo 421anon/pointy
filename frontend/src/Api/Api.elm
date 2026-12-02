@@ -7,6 +7,7 @@ module Api.Api exposing
     , createStep
     , deleteSrcFile
     , deleteStorageRevision
+    , deleteStorageRevisions
     , fetchAutocomplete
     , fetchColdStatus
     , fetchCommitHash
@@ -33,6 +34,7 @@ module Api.Api exposing
     , fetchTokenSession
     , fetchUserRepoInfo
     , offloadStorage
+    , offloadStorageRevisions
     , offloadStorageStep
     , onloadStorageRevision
     , onloadStorageStep
@@ -65,7 +67,7 @@ import Http
 import Json.Decode
 import Json.Encode
 import Maybe.Extra as Maybe
-import Model.Core exposing (BaseRecord, ColdInputs, ColdStatus, DirectoryItem, FileChunk, Notice, ProjectRecord, ProjectRollup, ReviewComparison, ReviewDraft, ReviewReport, ScratchListing, StepLog, StepRecord, StorageView, TreeOp)
+import Model.Core exposing (BaseRecord, ColdInputs, ColdStatus, DirectoryItem, FileChunk, Notice, ProjectRecord, ProjectRollup, ReviewComparison, ReviewDraft, ReviewReport, ScratchListing, StepLog, StepRecord, StorageBatch, StorageView, TreeOp)
 import Model.Shadow exposing (Presets, StepConfig, StepType)
 import Model.TableSpec as TableSpec exposing (TableSpec)
 import Url.Builder as UrlBuilder
@@ -682,3 +684,23 @@ deleteStorageRevision stepId revision =
     request "POST"
         ("/backend/storage/delete?id=" ++ String.fromInt stepId ++ "&commit=" ++ revision)
         Http.emptyBody
+
+
+deleteStorageRevisions : Int -> List String -> Flow s (Result Http.Error StorageBatch)
+deleteStorageRevisions =
+    storageRevisionBatch "delete-revisions"
+
+
+offloadStorageRevisions : Int -> List String -> Flow s (Result Http.Error StorageBatch)
+offloadStorageRevisions =
+    storageRevisionBatch "offload-revisions"
+
+
+storageRevisionBatch : String -> Int -> List String -> Flow s (Result Http.Error StorageBatch)
+storageRevisionBatch action stepId revisions =
+    Flow.lift <|
+        Http.post
+            { url = "/backend/storage/" ++ action ++ "?id=" ++ String.fromInt stepId
+            , body = Http.jsonBody (Json.Encode.list Json.Encode.string revisions)
+            , expect = Http.expectStringResponse identity (jsonResponse Decode.storageBatch)
+            }

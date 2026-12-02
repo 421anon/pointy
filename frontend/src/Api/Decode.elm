@@ -1182,6 +1182,20 @@ storageBlocker =
             )
 
 
+storageBatch : Decoder Model.StorageBatch
+storageBatch =
+    Decode.succeed Model.StorageBatch
+        |> required "applied" (Decode.list Decode.string)
+        |> required "refused" (Decode.list storageRefusal)
+
+
+storageRefusal : Decoder Model.StorageRefusal
+storageRefusal =
+    Decode.succeed Model.StorageRefusal
+        |> required "revision" Decode.string
+        |> required "message" Decode.string
+
+
 storageKind : String -> Decoder Model.StorageKind
 storageKind kind =
     case kind of

@@ -7,12 +7,14 @@
 module Handlers.Storage (
     deleteColdCopy,
     deleteRevisionHandler,
+    deleteRevisionsHandler,
     deleteRevisionPaths,
     deleteStorePaths,
     deletableRevisionPaths,
     HeadUpload (..),
     offloadHandler,
     offloadStepHandler,
+    offloadRevisionsHandler,
     onloadRevisionHandler,
     onloadStepHandler,
     pathInfos,
@@ -65,7 +67,6 @@ import Effectful (Eff, IOE, UnliftStrategy (SeqUnlift), liftIO, withEffToIO, (:>
 import EvalOutput (evalOutputText)
 import Effects (AppEffects, AppM, ColdStorage, Eval, Nix, SlurmQuery (..), StoreRelease, coldStorageConfigured, coldStorageDelete, coldStorageOffload, currentGcRootTargets, derivationRootTargets, pathPresentValidity, pathValid, pathValidity, querySlurm, releaseDeletedStorePaths, rootStorePath, runNixCli, runNixStoreCli, storeReleaseConfigured, unrootStorePath)
 import Handlers.Cold (clearRefusalsAndBroadcast, coldStatusFor, isOffloadingFile, mapColdProvider, onloadable, startOnload)
-import Handlers.RunStep (ExtrasTarget (..), getExtrasTarget)
 import Handlers.StepOutput (resolveStepOutPath)
 import Ingest (storeRefName)
 import NixEvaluator (EvalFailure (..), historyEvaluatorWorkers)
@@ -74,7 +75,7 @@ import Processes (cli)
 import qualified Released
 import Servant (NoContent (..), ServerError (..), err400, err409, err500, err502, err503)
 import StepEvaluations (CachedStep (..), RevisionKind (..), StepEvaluations, appendEvaluationRecords, evaluatedCommit, kindLabel, loadStepEvaluations, recordEvaluation)
-import StorageBus (ColdRecheck (..), Invalidation (..), OffloadState (..), StorageBlocker (..), StorageCapacity (..), StorageRevision (..), StorageView (..), beginOffload, clearOffloadError, currentView, endOffload, invalidate, knownColdCapacity, knownColdDatasets, knownColdStatuses, offloadStates, parseStorageCapacity, publishView, recordOffloadProgress, recheckCold, revisionMovable, takeInvalidation, trackPaths, viewInputsChanged)
+import StorageBus (ColdRecheck (..), Invalidation (..), OffloadState (..), RevisionBatch (..), RevisionRefusal (..), StorageBlocker (..), StorageCapacity (..), StorageRevision (..), StorageView (..), beginOffload, clearOffloadError, currentView, endOffload, invalidate, knownColdCapacity, knownColdDatasets, knownColdStatuses, offloadStates, parseStorageCapacity, publishView, recordOffloadProgress, recheckCold, revisionMovable, takeInvalidation, trackPaths, viewInputsChanged)
 import StorageGraph (PathInfo (..), RevisionAccount (..), StoreAccounting (..), accountStore)
 import StorageHistory (ColdSummary (..), RevisionSeed (..), combineCold, parseHistory, revisionsFromHistory, summarizeCold)
 import System.Environment (lookupEnv)
@@ -196,40 +197,40 @@ storageHandler = liftIO $ do
 
 offloadHandler :: Int -> Maybe Text -> AppM NoContent
 offloadHandler stepId mCommit = do
-    configured <- lift coldStorageConfigured
-    unless configured $ throwError err400{errBody = "Cold storage is not configured."}
-    outPath <- resolveStepOutPath stepId mCommit
-    withStorageMutationLock $ do
-        paths <- rootedPathsFor outPath
-        mapM_ refusePathBusy paths
-        unless (null paths) $
-            liftIO $ void $ forkIO $ mapM_ offloadPath paths
-        pure NoContent
-  where
-    offloadPath outPath = do
-        outcome <- runAppEffects (runExceptT (withStorageMutationLock $ do
-            refusePathBusy outPath
-            liftIO (beginOffload outPath)))
-        case outcome of
-            Left _ -> pure ()
-            Right started -> when started $ do
-                result <- try (runAppEffects (coldStorageOffload outPath (recordOffloadProgress outPath)))
-                endOffload outPath (either (\(err :: SomeException) -> Left (T.pack (displayException err))) id result)
+    requireColdStorage
+    paths <- withStorageMutationLock (offloadableRevisionPaths stepId mCommit)
+    liftIO (startOffloads paths)
+    pure NoContent
+
+offloadRevisionsHandler :: Int -> [Text] -> AppM RevisionBatch
+offloadRevisionsHandler stepId commits = do
+    requireColdStorage
+    (paths, batch) <- withStorageMutationLock (revisionBatch commits (offloadableRevisionPaths stepId . Just))
+    liftIO (startOffloads (concat paths))
+    pure batch
 
 offloadStepHandler :: Int -> AppM NoContent
 offloadStepHandler stepId = do
-    configured <- lift coldStorageConfigured
-    unless configured $ throwError err400{errBody = "Cold storage is not configured."}
-    withStorageMutationLock $ do
-        paths <- liftIO (Map.findWithDefault Set.empty stepId <$> readTVarIO movablePathsVar)
-        mapM_ refusePathBusy (Set.toList paths)
-        unless (Set.null paths) $
-            liftIO $ void $ forkIO $ mapM_ offloadPath (Set.toList paths)
-        pure NoContent
+    requireColdStorage
+    paths <- withStorageMutationLock $ do
+        paths <- liftIO (Set.toList . Map.findWithDefault Set.empty stepId <$> readTVarIO movablePathsVar)
+        refusePathsBusy paths
+        pure paths
+    liftIO (startOffloads paths)
+    pure NoContent
+
+offloadableRevisionPaths :: Int -> Maybe Text -> AppM [Text]
+offloadableRevisionPaths stepId mCommit = do
+    paths <- rootedPathsFor =<< resolveStepOutPath stepId mCommit
+    refusePathsBusy paths
+    pure paths
+
+startOffloads :: [Text] -> IO ()
+startOffloads paths = unless (null paths) $ void $ forkIO $ mapM_ offloadPath (nub paths)
   where
     offloadPath outPath = do
         outcome <- runAppEffects (runExceptT (withStorageMutationLock $ do
-            refusePathBusy outPath
+            refusePathsBusy [outPath]
             liftIO (beginOffload outPath)))
         case outcome of
             Left _ -> pure ()
@@ -239,22 +240,25 @@ offloadStepHandler stepId = do
 
 onloadRevisionHandler :: Int -> Maybe Text -> AppM NoContent
 onloadRevisionHandler stepId mCommit = do
-    configured <- lift coldStorageConfigured
-    unless configured $ throwError err400{errBody = "Cold storage is not configured."}
+    requireColdStorage
     outPath <- resolveStepOutPath stepId mCommit
     onloadOutPaths =<< rootedPathsFor outPath
 
 onloadStepHandler :: Int -> AppM NoContent
 onloadStepHandler stepId = do
-    configured <- lift coldStorageConfigured
-    unless configured $ throwError err400{errBody = "Cold storage is not configured."}
+    requireColdStorage
     paths <- liftIO (Set.toList . Map.findWithDefault Set.empty stepId <$> readTVarIO rewarmablePathsVar)
     onloadOutPaths paths
+
+requireColdStorage :: AppM ()
+requireColdStorage = do
+    configured <- lift coldStorageConfigured
+    unless configured $ throwError err400{errBody = "Cold storage is not configured."}
 
 onloadOutPaths :: [Text] -> AppM NoContent
 onloadOutPaths paths = do
     withStorageMutationLock $ do
-        mapM_ refusePathBusy paths
+        refusePathsBusy paths
         mapM_ refuseOffloadRunning paths
     statuses <- lift $ mapColdProvider (\outPath -> fmap ((,) outPath) (coldStatusFor outPath)) paths
     when (any (isNothing . snd) statuses) $
@@ -275,6 +279,22 @@ onloadOutPaths paths = do
         throwError err502{errBody = LBS.fromStrict (TE.encodeUtf8 ("Could not start rewarming: " <> T.intercalate "; " failures))}
     pure NoContent
 
+revisionBatch :: [Text] -> (Text -> AppM a) -> AppM ([a], RevisionBatch)
+revisionBatch commits action = do
+    outcomes <- forM (nub commits) $ \commit -> (,) commit <$> lift (runExceptT (action commit))
+    pure
+        ( [result | (_, Right result) <- outcomes]
+        , RevisionBatch
+            { batchApplied = [commit | (commit, Right _) <- outcomes]
+            , batchRefused = [RevisionRefusal commit (serverErrorMessage err) | (commit, Left err) <- outcomes]
+            }
+        )
+
+serverErrorMessage :: ServerError -> Text
+serverErrorMessage err = case T.strip (TE.decodeUtf8Lenient (LBS.toStrict (errBody err))) of
+    "" -> T.pack (errReasonPhrase err)
+    message -> message
+
 rootedPathsFor :: Text -> AppM [Text]
 rootedPathsFor outPath = do
     snapshot <- currentStore
@@ -286,49 +306,89 @@ rootedPathsFor outPath = do
 
 deleteRevisionHandler :: Int -> Maybe Text -> AppM NoContent
 deleteRevisionHandler stepId mCommit = do
-    withStorageMutationLock $ do
-        targetCommit <- case mCommit of
-            Just commit -> pure commit
-            Nothing -> do
-                repoPath <- liftIO userRepoPath
-                headResult <- liftIO (repoHead repoPath)
-                case headResult of
-                    Left message -> throwError err503{errBody = LBS.fromStrict (TE.encodeUtf8 ("Cannot read the user repository's HEAD: " <> message))}
-                    Right headCommit -> pure headCommit
-        outPath <- resolveStepOutPath stepId (Just targetCommit)
-        mExtrasPath <- extrasPathAtRevision stepId (Just targetCommit)
-        snapshot <- currentStore
-        store <- case snapshot of
-            Left message -> throwError err503{errBody = LBS.fromStrict (TE.encodeUtf8 message)}
-            Right store -> pure store
-        certificate <- certificateForPath stepId (Just targetCommit) outPath
-        let accounting = snapshotAccounting store
-            rooted = case Map.lookup outPath (accountingRevisions accounting) of
-                Just account -> map T.unpack (accountRooted account)
-                Nothing -> []
-            baseRoots = [T.unpack outPath, T.unpack certificate] ++ maybe [] pure mExtrasPath
-            candidates = nub (rooted ++ baseRoots)
-        valid <- validDeletionPaths candidates
-        let outputPath = T.unpack outPath
-            paths = case filter (== outputPath) valid of
-                [] -> []
-                _ -> outputPath : filter (/= outputPath) valid
-        case paths of
-            [] -> pure ()
-            _ -> do
-                protected <- protectedUploadPaths stepId targetCommit outPath paths
-                when (outputPath `Set.member` protected) $
-                    throwError err409{errBody = "This output is still needed by another step at the branch head. It has been kept."}
-                let deletion = deletableRevisionPaths paths protected
-                mapM_ refusePathBusy (map T.pack deletion)
-                mapM_ refuseOffloadRunning (map T.pack deletion)
-                shared <- lift storeReleaseConfigured
-                deleteRevisionPaths shared deletion
-        liftIO $ do
-            clearRefusalsAndBroadcast outPath
-            recheckCold outPath
-            invalidate mempty{invalidOutputs = True}
-        pure NoContent
+    withStorageMutationLock (deleteRevision stepId =<< maybe headCommit pure mCommit)
+    pure NoContent
+  where
+    headCommit = do
+        repoPath <- liftIO userRepoPath
+        headResult <- liftIO (repoHead repoPath)
+        case headResult of
+            Left message -> throwError err503{errBody = LBS.fromStrict (TE.encodeUtf8 ("Cannot read the user repository's HEAD: " <> message))}
+            Right commit -> pure commit
+
+deleteRevisionsHandler :: Int -> [Text] -> AppM RevisionBatch
+deleteRevisionsHandler stepId commits =
+    snd <$> withStorageMutationLock (revisionBatch commits (deleteRevision stepId))
+
+deleteRevision :: Int -> Text -> AppM ()
+deleteRevision stepId commit = do
+    roots <- revisionRootsAt stepId commit
+    let outPath = rootsOutput roots
+    snapshot <- currentStore
+    store <- case snapshot of
+        Left message -> throwError err503{errBody = LBS.fromStrict (TE.encodeUtf8 message)}
+        Right store -> pure store
+    let accounting = snapshotAccounting store
+        rooted = case Map.lookup outPath (accountingRevisions accounting) of
+            Just account -> accountRooted account
+            Nothing -> []
+        candidates = map T.unpack (nub (rooted ++ [outPath, rootsCertificate roots] ++ maybe [] pure (rootsExtras roots)))
+    valid <- validDeletionPaths candidates
+    let outputPath = T.unpack outPath
+        paths = case filter (== outputPath) valid of
+            [] -> []
+            _ -> outputPath : filter (/= outputPath) valid
+    case paths of
+        [] -> pure ()
+        _ -> do
+            protected <- protectedUploadPaths stepId commit outPath paths
+            when (outputPath `Set.member` protected) $
+                throwError err409{errBody = "This output is still needed by another step at the branch head. It has been kept."}
+            let deletion = deletableRevisionPaths paths protected
+            refusePathsBusy (map T.pack deletion)
+            mapM_ refuseOffloadRunning (map T.pack deletion)
+            shared <- lift storeReleaseConfigured
+            deleteRevisionPaths shared deletion
+    liftIO $ do
+        clearRefusalsAndBroadcast outPath
+        recheckCold outPath
+        invalidate mempty{invalidOutputs = True}
+
+data RevisionRoots = RevisionRoots
+    { rootsOutput :: Text
+    , rootsCertificate :: Text
+    , rootsExtras :: Maybe Text
+    }
+
+instance FromJSON RevisionRoots where
+    parseJSON = withObject "revision roots" $ \fields ->
+        RevisionRoots
+            <$> fields .: "output"
+            <*> fields .: "certificate"
+            <*> fields .:? "extras"
+
+revisionRootsAt :: Int -> Text -> AppM RevisionRoots
+revisionRootsAt stepId commit = do
+    repoPath <- liftIO userRepoPath
+    evaluated <- lift $ runExceptT $ do
+        ctx <- commitContextEff repoPath commit
+        runNixEvalJsonApplyInRepo ctx revisionRootsExpression ("#pointy.steps." ++ show stepId)
+    case evaluated >>= eitherDecodeStrict' of
+        Left message -> throwError err500{errBody = LBS.fromStrict (TE.encodeUtf8 ("Cannot resolve the revision's output: " <> T.pack message))}
+        Right roots -> pure roots
+
+revisionRootsExpression :: String
+revisionRootsExpression =
+    unlines
+        [ "step:"
+        , "let certificate = builtins.tryEval ((step.certificate or step).outPath);"
+        , "    extras = builtins.tryEval (step.meta.pointy.extras.outPath or null);"
+        , "in {"
+        , "  output = step.outPath;"
+        , "  certificate = if certificate.success then certificate.value else step.outPath;"
+        , "  extras = if extras.success then extras.value else null;"
+        , "}"
+        ]
 
 validDeletionPaths :: (Nix :> es) => [FilePath] -> ExceptT ServerError (Eff es) [FilePath]
 validDeletionPaths candidates = do
@@ -514,24 +574,6 @@ refusalMessage :: FilePath -> Maybe Text -> Text
 refusalMessage _ (Just message) = "The store refused to delete this output: " <> message
 refusalMessage _ Nothing = "This output could not be deleted because it is still shared elsewhere. It has been kept."
 
-extrasPathAtRevision :: Int -> Maybe Text -> AppM (Maybe FilePath)
-extrasPathAtRevision stepId mCommit = do
-    commit <- case mCommit of
-        Just revision -> pure (Just revision)
-        Nothing -> cachedHead <$> liftIO (readTVarIO cachesVar)
-    case commit of
-        Nothing -> pure Nothing
-        Just revision -> do
-            repoPath <- liftIO userRepoPath
-            resolved <- lift $ runExceptT $ do
-                ctx <- commitContextEff repoPath revision
-                target <- getExtrasTarget ctx stepId
-                pure (extrasTargetPath <$> target)
-            case resolved of
-                Left _ -> pure Nothing
-                Right Nothing -> pure Nothing
-                Right (Just path) -> pure (Just path)
-
 deleteColdCopy :: (ColdStorage :> es, IOE :> es) => Text -> ExceptT ServerError (Eff es) ()
 deleteColdCopy outPath = do
     configured <- lift coldStorageConfigured
@@ -600,26 +642,9 @@ storeErrorLine stderr =
 removeStoreRoots :: IOE :> es => [FilePath] -> Eff es ()
 removeStoreRoots = mapM_ unrootStorePath
 
-certificatePreparationError :: String -> ServerError
-certificatePreparationError reason = err500{errBody = LBS.fromStrict (TE.encodeUtf8 ("Cannot prepare the output's certificate revision: " <> T.pack reason))}
-
-certificateForPath :: Int -> Maybe Text -> Text -> AppM Text
-certificateForPath stepId mCommit outPath = case mCommit of
-    Just commit -> do
-        repoPath <- liftIO userRepoPath
-        ctx <- ExceptT $ either (Left . certificatePreparationError) Right <$> runExceptT (commitContextEff repoPath commit)
-        result <- lift $ runExceptT $ runNixEvalRawInRepo ctx ("#pointy.steps." ++ show stepId ++ ".certificate.outPath")
-        either (const (pure outPath)) (pure . evalOutputText) result
-    Nothing -> do
-        caches <- liftIO (readTVarIO cachesVar)
-        case cachedHeadSteps caches of
-            Left err -> throwError err503{errBody = LBS.fromStrict (TE.encodeUtf8 err)}
-            Right steps -> case headStepCertificate <$> Map.lookup stepId steps of
-                Just certificate -> pure certificate
-                Nothing -> throwError err503{errBody = "Cannot resolve the output's certificate."}
-
-refusePathBusy :: Text -> AppM ()
-refusePathBusy outPath = do
+refusePathsBusy :: [Text] -> AppM ()
+refusePathsBusy [] = pure ()
+refusePathsBusy outPaths = do
     caches <- liftIO (readTVarIO cachesVar)
     running <- runningSteps
     case (cachedHeadSteps caches, running) of
@@ -627,9 +652,9 @@ refusePathBusy outPath = do
         (_, Left err) -> throwError err503{errBody = LBS.fromStrict (TE.encodeUtf8 err)}
         (Right steps, Right states) -> do
             closures <- lift (stepInputClosures states)
-            case runningRefusal steps states closures outPath of
-                Just blocker -> throwError err409{errBody = LBS.fromStrict (TE.encodeUtf8 (storageBlockerMessage blocker))}
-                Nothing -> pure ()
+            case mapMaybe (runningRefusal steps states closures) outPaths of
+                blocker : _ -> throwError err409{errBody = LBS.fromStrict (TE.encodeUtf8 (storageBlockerMessage blocker))}
+                [] -> pure ()
 
 refuseOffloadRunning :: Text -> AppM ()
 refuseOffloadRunning outPath = do

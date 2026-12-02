@@ -6652,16 +6652,11 @@ confirmStorageStepFreezeOld stepId name revisions =
                 ]
             , confirmLabel = "Freeze old"
             , isDanger = False
-            , onConfirm = freezeRevisionsSequentially revisions
+            , onConfirm = freezeStorageRevisions stepId revisions
             }
     in
     Flow.modify (\(Model.Model m) -> Model.Model { m | modalConfirm = config })
         |> Flow.seq (openDialog "modal-confirm")
-
-
-freezeRevisionsSequentially : List Model.StorageRevision -> Flow Model ()
-freezeRevisionsSequentially =
-    List.foldl (\revision acc -> acc |> Flow.seq (offloadStorageRevision revision)) (Flow.pure ())
 
 
 confirmStorageStepDeleteOld : Int -> String -> List Model.StorageRevision -> Flow Model ()
@@ -6695,46 +6690,73 @@ confirmStorageStepDeleteOld stepId name revisions =
                 ]
             , confirmLabel = "Delete old"
             , isDanger = True
-            , onConfirm = deleteRevisionsSequentially revisions
+            , onConfirm = deleteStorageRevisions stepId revisions
             }
     in
     Flow.modify (\(Model.Model m) -> Model.Model { m | modalConfirm = config })
         |> Flow.seq (openDialog "modal-confirm")
 
 
-deleteRevisionsSequentially : List Model.StorageRevision -> Flow Model ()
-deleteRevisionsSequentially =
-    List.foldl (\revision acc -> acc |> Flow.seq (deleteStorageRevisionImmediately revision)) (Flow.pure ())
+freezeStorageRevisions : Int -> List Model.StorageRevision -> Flow Model ()
+freezeStorageRevisions stepId =
+    runStorageRevisionBatch
+        { pendingKey = Model.storageRevisionKey
+        , send = Api.offloadStorageRevisions stepId
+        , onApplied = always (Flow.pure ())
+        , errorMessage = Http.errorMessage
+        }
 
 
-deleteStorageRevisionImmediately : Model.StorageRevision -> Flow Model ()
-deleteStorageRevisionImmediately revision =
-    let
-        requestKey =
-            storageDeleteRequestKey revision
-    in
+deleteStorageRevisions : Int -> List Model.StorageRevision -> Flow Model ()
+deleteStorageRevisions stepId =
+    runStorageRevisionBatch
+        { pendingKey = storageDeleteRequestKey
+        , send = Api.deleteStorageRevisions stepId
+        , onApplied = \applied -> Flow.over storageView (\view -> List.foldl (storageViewWithoutRevision stepId) view applied)
+        , errorMessage = storageDeleteErrorMessage
+        }
+
+
+runStorageRevisionBatch :
+    { pendingKey : Model.StorageRevision -> String
+    , send : List String -> Flow Model (Result Http.Error Model.StorageBatch)
+    , onApplied : List String -> Flow Model ()
+    , errorMessage : Http.Error -> String
+    }
+    -> List Model.StorageRevision
+    -> Flow Model ()
+runStorageRevisionBatch batch revisions =
     Flow.get
         |> Flow.andThen
             (\model ->
-                if storageRevisionActionPending model revision then
-                    Flow.pure ()
+                let
+                    ready =
+                        List.filter (not << storageRevisionActionPending model) revisions
 
-                else
-                    Flow.over storageMoving (Set.insert requestKey)
-                        |> Flow.seq (Api.deleteStorageRevision revision.step revision.revision)
+                    keys =
+                        Set.fromList (List.map batch.pendingKey ready)
+
+                    toastRefusal refusal =
+                        addToast False ("Revision " ++ String.left 7 refusal.revision ++ ": " ++ refusal.message)
+                in
+                Flow.when (not (List.isEmpty ready))
+                    (Flow.over storageMoving (Set.union keys)
+                        |> Flow.seq (batch.send (List.map .revision ready))
                         |> Flow.andThen
                             (\result ->
-                                Flow.over storageMoving (Set.remove requestKey)
+                                Flow.over storageMoving (\pending -> Set.diff pending keys)
                                     |> Flow.seq
                                         (case result of
-                                            Ok () ->
-                                                Flow.over storageView
-                                                    (storageViewWithoutRevision revision.step revision.revision)
+                                            Ok outcome ->
+                                                batch.onApplied outcome.applied
+                                                    |> Flow.seq (Flow.traverse toastRefusal outcome.refused)
+                                                    |> Flow.map (always ())
 
                                             Err error ->
-                                                addToast False (storageDeleteErrorMessage error)
+                                                addToast False (batch.errorMessage error)
                                         )
                             )
+                    )
             )
 
 

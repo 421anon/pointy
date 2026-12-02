@@ -195,6 +195,7 @@ appliedAnswer document applyExpr attr
     | "removeAttrs" `isInfixOf` applyExpr = jsonAnswer document attr
     | "project.certificates or project.outPaths" `isInfixOf` applyExpr = Right (encodeValue (projectStatusPaths document key))
     | "genericClosure" `isInfixOf` applyExpr = Right (encodeValue (toJSON [stepBuildValue stepId path | stepId <- Map.keys (documentOutPaths document), Just path <- [statusPathOf document stepId]]))
+    | "step.meta.pointy.extras.outPath or null" `isInfixOf` applyExpr = maybe (Left ("fixture has no output for " ++ attr)) (Right . encodeValue . revisionRootsValue) (Map.lookup key (documentOutPaths document))
     | "step.certificate or step" `isInfixOf` applyExpr, attr == "#pointy.steps" = maybe (Left "fixture has no build target for one of the steps") (Right . encodeValue . toJSON . map stepTarget) (traverse (statusPathOf document) (idsIn applyExpr))
     | "step.certificate or step" `isInfixOf` applyExpr = maybe (Left ("fixture has no build target for " ++ attr)) (Right . encodeValue . stepTarget) (statusPathOf document key)
     | "srcFiles" `isInfixOf` applyExpr = Right (either (const (encodeValue Null)) id (jsonAnswer document ("#pointy.steps." ++ fromMaybe "" (listToMaybe (idsIn applyExpr)) ++ ".srcFiles")))
@@ -225,6 +226,12 @@ appliedAnswer document applyExpr attr
     extrasValue = case Map.lookup key (documentExtrasOutPaths document) of
         Just (Just path) -> String path
         _ -> Null
+    revisionRootsValue output =
+        object
+            [ "output" .= output
+            , "certificate" .= fromMaybe output (statusPathOf document key)
+            , "extras" .= extrasValue
+            ]
     extrasTargetValue = case Map.lookup key (documentExtrasOutPaths document) of
         Just (Just path) ->
             object

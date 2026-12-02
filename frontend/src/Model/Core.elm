@@ -266,6 +266,18 @@ type alias StorageRevision =
     }
 
 
+type alias StorageBatch =
+    { applied : List String
+    , refused : List StorageRefusal
+    }
+
+
+type alias StorageRefusal =
+    { revision : String
+    , message : String
+    }
+
+
 type StorageKind
     = StorageDerived
     | StorageDownload

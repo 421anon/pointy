@@ -33,7 +33,7 @@ import Handlers.SrcFiles (UserRepoInfo)
 import Handlers.StepReview (ReviewRequest, StepComparison, StepReviewReport)
 import Handlers.ChatSearch (ChatSearchRequest, ChatSearchResponse)
 import Handlers.StepSearch (StepSearchInfo, StepSearchRequest, StepSearchResponse)
-import StorageBus (StorageBlocker, StorageCapacity, StorageRevision, StorageView)
+import StorageBus (RevisionBatch, RevisionRefusal, StorageBlocker, StorageCapacity, StorageRevision, StorageView)
 import Handlers.Store (ByteOffset, DirEntry, FileChunk, LineOffset)
 import Network.HTTP.Media ((//))
 import Servant
@@ -387,6 +387,25 @@ instance ToSchema StorageView where
                 , ("revisions", arrayOf revisionSchema)
                 , ("error", nullableField OpenApiString)
                 , ("updatedAt", stringField)
+                ]
+
+instance ToSchema RevisionRefusal where
+    declareNamedSchema _ =
+        pure $
+            objectSchema
+                "RevisionRefusal"
+                [ ("revision", stringField)
+                , ("message", stringField)
+                ]
+
+instance ToSchema RevisionBatch where
+    declareNamedSchema _ = do
+        refusalSchema <- declareSchemaRef (Proxy :: Proxy RevisionRefusal)
+        pure $
+            objectSchema
+                "RevisionBatch"
+                [ ("applied", arrayOf stringField)
+                , ("refused", arrayOf refusalSchema)
                 ]
 
 instance ToSchema StepLogView where

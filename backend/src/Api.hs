@@ -21,7 +21,7 @@ import Handlers.StepInputs (ColdInputsView)
 import Handlers.ChatSearch (ChatSearchRequest, ChatSearchResponse)
 import Handlers.StepSearch (StepSearchInfo, StepSearchRequest, StepSearchResponse)
 import Handlers.Store (DirEntry, FileChunk)
-import StorageBus (StorageView)
+import StorageBus (RevisionBatch, StorageView)
 import Servant
 import Servant.Multipart (MultipartData, MultipartForm, Tmp)
 import Servant.Types.SourceT (SourceT)
@@ -532,6 +532,14 @@ type OffloadStorageStep =
         :> ReqId
         :> Post '[JSON] NoContent
 
+type OffloadStorageRevisions =
+    "storage"
+        :> "offload-revisions"
+        :> Description "Starts freezing the listed revisions (commit hashes) of a step's outputs, one output after another in a single background thread, and returns which revisions it started and which it refused with the reason, such as a step that directly reads the output running or queued. Progress, completion and the provider's failure reason arrive as storage events on /events. Returns 400 when cold storage is not configured."
+        :> ReqId
+        :> ReqBody '[JSON] [Text]
+        :> Post '[JSON] RevisionBatch
+
 type OnloadStorageStep =
     "storage"
         :> "onload-step"
@@ -554,6 +562,14 @@ type DeleteStorageRevision =
         :> ReqId
         :> QueryParam "commit" Text
         :> Post '[JSON] NoContent
+
+type DeleteStorageRevisions =
+    "storage"
+        :> "delete-revisions"
+        :> Description "Deletes the listed revisions (commit hashes) of a step's outputs one after another, each exactly like /storage/delete, and returns which revisions it deleted and which it kept with the reason. A refused revision does not stop the others."
+        :> ReqId
+        :> ReqBody '[JSON] [Text]
+        :> Post '[JSON] RevisionBatch
 
 type ArtifactRdf =
     "rdf"
@@ -658,6 +674,8 @@ type API =
         :<|> GetStorage
         :<|> OffloadStorage
         :<|> OffloadStorageStep
+        :<|> OffloadStorageRevisions
         :<|> OnloadStorageStep
         :<|> OnloadStorageRevision
         :<|> DeleteStorageRevision
+        :<|> DeleteStorageRevisions
