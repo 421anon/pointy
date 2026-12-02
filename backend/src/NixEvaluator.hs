@@ -66,7 +66,7 @@ replMemoryLimitBytes :: Integer
 replMemoryLimitBytes = 2 * 1024 * 1024 * 1024
 
 historyEvaluatorWorkers :: Int
-historyEvaluatorWorkers = 4
+historyEvaluatorWorkers = 12
 
 historySessionIdleSeconds :: Int
 historySessionIdleSeconds = 60

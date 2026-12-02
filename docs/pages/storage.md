@@ -99,7 +99,7 @@ Opening the panel triggers a refresh and pushes a `storage` event even when noth
 
 The backend builds the storage view from Git history by scanning every commit reachable from the current branch, evaluating each step's output, certificate, and extras paths at those commits, and appending the results to `~/.local/state/pointy/storage/evaluations.bin`. Deleting a revision reads its paths from this file instead of evaluating the commit again.
 
-- The scan evaluates four commits at a time on dedicated Nix evaluators, separate from the app's request evaluators.
+- The scan evaluates twelve commits at a time on dedicated Nix evaluators, separate from the app's request evaluators.
 - The first scan runs in the background, newest commit first, and streams progress to the panel; until it finishes, totals and revisions reflect the commits evaluated so far. Scanning every reachable commit can take a while on a large repository.
 - A commit whose flake does not evaluate is cached as having no outputs. Transient failures (such as a failed download or crashed evaluator) are not cached; the panel shows the reason and the scan resumes after a minute.
 - Sizes are the NAR sizes Nix records for the output paths, read once and refreshed after builds finish.
