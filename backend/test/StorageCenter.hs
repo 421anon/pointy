@@ -13,6 +13,7 @@ import qualified Data.Aeson.Key as Key
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Lazy.Char8 as LBS
 import Data.Either (isLeft)
+import Data.List (nub)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -556,20 +557,32 @@ checkReclaim home = do
     let sharedOut = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-shared-out"
         sharedCert = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-shared-cert"
     scheduleReclaims (Map.fromList [(sharedOut, sharedOut), (sharedCert, sharedOut)])
-    shared <- runReclaim True True (Just (Set.fromList [sharedOut, sharedCert])) (Set.fromList [sharedOut, sharedCert]) coldReject coldReject
-    assertEqual "a shared reclaim deletes the whole batch with one nix store delete" [("delete", [sharedOut, sharedCert])] (reclaimNix shared)
+    shared <- runReclaim True True (Just (Set.fromList [sharedOut, sharedCert])) (Map.singleton sharedOut [sharedCert]) (Set.fromList [sharedOut, sharedCert]) coldReject coldReject
+    assertEqual "a shared reclaim deletes the whole batch with one nix store delete, referrers first" [("delete", [sharedCert, sharedOut])] (reclaimNix shared)
     assertEqual "a shared reclaim never contacts the cold provider" [] (reclaimCold shared)
-    assertEqual "a shared reclaim releases every deleted path" [sharedOut, sharedCert] (map T.pack (reclaimReleased shared))
+    assertEqual "a shared reclaim releases every deleted path" [sharedCert, sharedOut] (map T.pack (reclaimReleased shared))
     assertEqual "a shared reclaim marks deleted paths released" True =<< isReleased (T.unpack sharedOut)
     assertEqual "a finished reclaim leaves nothing pending" Map.empty =<< pendingReclaims
+
+    let uploadOut = "/nix/store/66666666666666666666666666666666-store-ref"
+        staleScript = "/nix/store/77777777777777777777777777777777-trotter-script-body"
+        staleCertificate = "/nix/store/88888888888888888888888888888888-pointy-certificate"
+    scheduleReclaims (Map.singleton uploadOut uploadOut)
+    garbageReferrers <- runReclaim True True (Just (Set.singleton uploadOut)) (Map.singleton uploadOut [staleScript, staleCertificate]) (Set.fromList [uploadOut, staleScript, staleCertificate]) coldReject coldReject
+    assertEqual
+        "unrooted paths that refer to an output are deleted with it, before it"
+        [("delete", [staleCertificate, staleScript, uploadOut])]
+        (reclaimNix garbageReferrers)
+    assertEqual "an output freed from its stale referrers shows no error" Nothing . Map.lookup uploadOut =<< deletionRefusals
+    assertEqual "stale referrers are released with the output" [staleCertificate, staleScript, uploadOut] (map T.pack (reclaimReleased garbageReferrers))
 
     let aliveOut = "/nix/store/cccccccccccccccccccccccccccccccc-alive-out"
         aliveCert = "/nix/store/dddddddddddddddddddddddddddddddd-alive-cert"
     scheduleReclaims (Map.fromList [(aliveOut, aliveOut), (aliveCert, aliveOut)])
-    alive <- runReclaim True True (Just (Set.fromList [aliveOut, aliveCert])) (Set.singleton aliveCert) coldReject coldReject
+    alive <- runReclaim True True (Just (Set.fromList [aliveOut, aliveCert])) Map.empty (Set.singleton aliveCert) coldReject coldReject
     assertEqual
         "an output Nix keeps alive is rooted again while the rest of the batch is deleted"
-        [("delete", [aliveOut, aliveCert]), ("root", [aliveOut])]
+        [("delete", [aliveCert, aliveOut]), ("root", [aliveOut])]
         (reclaimNix alive)
     assertEqual "only the paths Nix deleted are released" [aliveCert] (map T.pack (reclaimReleased alive))
     assertEqual "a kept output is not marked released" False =<< isReleased (T.unpack aliveOut)
@@ -580,7 +593,7 @@ checkReclaim home = do
     let coldOut = "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-cold-out"
         coldCert = "/nix/store/ffffffffffffffffffffffffffffffff-cold-cert"
     scheduleReclaims (Map.fromList [(coldOut, coldOut), (coldCert, coldOut)])
-    coldRefused <- runReclaim False True (Just (Set.fromList [coldOut, coldCert])) (Set.fromList [coldOut, coldCert]) coldReady (\path -> if path == coldOut then Left "provider down" else Right ())
+    coldRefused <- runReclaim False True (Just (Set.fromList [coldOut, coldCert])) Map.empty (Set.fromList [coldOut, coldCert]) coldReady (\path -> if path == coldOut then Left "provider down" else Right ())
     assertEqual "a refused cold copy deletes nothing locally" [("root", [coldOut]), ("root", [coldCert])] (reclaimNix coldRefused)
     assertEqual "a refused output cold copy stops before its secondary paths" [("status", coldOut), ("delete", coldOut)] (reclaimCold coldRefused)
     assertEqual
@@ -597,6 +610,7 @@ checkReclaim home = do
             False
             True
             (Just (Set.fromList [localOut, localExtras]))
+            Map.empty
             (Set.fromList [localOut, localExtras])
             (\path -> if path == localExtras then Right (LBS.toStrict (encode (ColdStatus [ColdFile "big.bin" 10 Offloaded] Nothing Nothing))) else coldReady path)
             (const (Right ()))
@@ -604,15 +618,15 @@ checkReclaim home = do
         "cold copies go before the local delete, output first"
         [("status", localOut), ("delete", localOut), ("status", localExtras), ("delete", localExtras)]
         (reclaimCold local)
-    assertEqual "a local reclaim deletes the batch once" [("delete", [localOut, localExtras])] (reclaimNix local)
+    assertEqual "a local reclaim deletes the batch once" [("delete", [localExtras, localOut])] (reclaimNix local)
     assertEqual "a local reclaim releases nothing" [] (reclaimReleased local)
 
     let unknownOut = "/nix/store/33333333333333333333333333333333-unknown-out"
     scheduleReclaims (Map.singleton unknownOut unknownOut)
-    unknown <- runReclaim True False Nothing Set.empty coldReject coldReject
+    unknown <- runReclaim True False Nothing Map.empty Set.empty coldReject coldReject
     assertEqual "unknown validity deletes nothing" [] (reclaimNix unknown)
     assertEqual "unknown validity keeps the path pending" [unknownOut] . Map.keys =<< pendingReclaims
-    retried <- runReclaim True False (Just (Set.singleton unknownOut)) (Set.singleton unknownOut) coldReject coldReject
+    retried <- runReclaim True False (Just (Set.singleton unknownOut)) Map.empty (Set.singleton unknownOut) coldReject coldReject
     assertEqual "a later pass deletes the pending path" [("delete", [unknownOut])] (reclaimNix retried)
     assertEqual "the retried path leaves the journal" Map.empty =<< pendingReclaims
 
@@ -622,11 +636,11 @@ checkReclaim home = do
     scheduleReclaims (Map.fromList [(rebuiltOut, rebuiltOut), (goneOut, goneOut)])
     createDirectoryIfMissing True rootDirectory
     createFileLink (T.unpack rebuiltOut) (rootDirectory ++ "/" ++ T.unpack (T.takeWhileEnd (/= '/') rebuiltOut))
-    untouched <- runReclaim True False (Just Set.empty) Set.empty coldReject coldReject
+    untouched <- runReclaim True False (Just Set.empty) Map.empty Set.empty coldReject coldReject
     assertEqual "a path rooted again or already gone is never deleted" [] (reclaimNix untouched)
     assertEqual "rooted and gone paths leave the journal" Map.empty =<< pendingReclaims
     removePathForcibly rootDirectory
-    Released.clearReleased (map T.unpack [sharedOut, sharedCert, aliveCert, unknownOut])
+    Released.clearReleased (map T.unpack [sharedOut, sharedCert, uploadOut, staleScript, staleCertificate, aliveCert, unknownOut])
   where
     coldReady _ = Right (LBS.toStrict (encode (ColdStatus [] Nothing Nothing)))
     coldReject _ = Left "deleting from shared storage is disabled on Pointy Cloud"
@@ -637,22 +651,25 @@ data ReclaimTrace = ReclaimTrace
     , reclaimReleased :: [FilePath]
     }
 
-runReclaim :: Bool -> Bool -> Maybe (Set.Set Text) -> Set.Set Text -> (Text -> Either Text ByteString) -> (Text -> Either Text ()) -> IO ReclaimTrace
-runReclaim shared coldConfigured valid dead coldStatus coldDelete = do
+runReclaim :: Bool -> Bool -> Maybe (Set.Set Text) -> Map.Map Text [Text] -> Set.Set Text -> (Text -> Either Text ByteString) -> (Text -> Either Text ()) -> IO ReclaimTrace
+runReclaim shared coldConfigured valid referrers dead coldStatus coldDelete = do
     nixTrace <- newIORef []
     coldTrace <- newIORef []
     released <- newIORef []
     runEff $
         runReclaimRelease released shared $
             runReclaimCold coldTrace coldConfigured coldStatus coldDelete $
-                runReclaimNix nixTrace valid dead reclaimPending
+                runReclaimNix nixTrace valid referrers dead reclaimPending
     ReclaimTrace <$> readIORef nixTrace <*> readIORef coldTrace <*> readIORef released
 
-runReclaimNix :: (IOE :> es) => IORef [(String, [Text])] -> Maybe (Set.Set Text) -> Set.Set Text -> Eff (Nix : es) a -> Eff es a
-runReclaimNix trace valid dead = interpret $ \_ operation -> case operation of
+runReclaimNix :: (IOE :> es) => IORef [(String, [Text])] -> Maybe (Set.Set Text) -> Map.Map Text [Text] -> Set.Set Text -> Eff (Nix : es) a -> Eff es a
+runReclaimNix trace valid referrers dead = interpret $ \_ operation -> case operation of
     RunNixCli ("path-info" : "--offline" : "--json" : paths) -> pure $ case valid of
         Nothing -> (ExitFailure 1, "", "daemon disconnected")
         Just known -> (ExitSuccess, LBS.toStrict (encode (Map.fromList [(path, if T.pack path `Set.member` known then object [] else Null) | path <- paths])), "")
+    RunNixStoreCli ("--query" : "--referrers-closure" : paths) ->
+        let closure = nub (concat [path : map T.unpack (Map.findWithDefault [] (T.pack path) referrers) | path <- paths])
+         in pure (ExitSuccess, LBS.toStrict (LBS.pack (unlines closure)), "")
     RunNixCli ("store" : "delete" : "--skip-alive" : paths) -> do
         liftIO (modifyIORef' trace (++ [("delete", map T.pack paths)]))
         pure (ExitSuccess, "", LBS.toStrict (LBS.pack (unlines (["finding garbage collector roots...", "deleting garbage within specified paths..."] ++ ["deleting '" ++ path ++ "'" | path <- paths, T.pack path `Set.member` dead] ++ ["deleting unused links..."]))))
