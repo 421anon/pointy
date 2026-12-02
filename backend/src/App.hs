@@ -291,7 +291,7 @@ corsPolicy req = case pathInfo req of
 multipartOptions :: MultipartOptions Tmp
 multipartOptions =
     let opts = defaultMultipartOptions (Proxy :: Proxy Tmp)
-        parserOpts = setMaxRequestNumFiles 100 (generalOptions opts)
+        parserOpts = setMaxRequestNumFiles 1000 (generalOptions opts)
         backendOpts = backendOptions opts
      in opts{generalOptions = parserOpts, backendOptions = backendOpts{getTmpDir = uploadStagingRoot}}
 

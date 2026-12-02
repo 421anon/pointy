@@ -67,7 +67,7 @@ While a step is running, **Stop** appears in place of **Run**; you can also stop
 
 File-upload steps have **Upload files** instead of **Run**. The file picker shows the formats accepted by that template.
 
-You can submit one or more files at a time, follow the transfer progress, and cancel an upload in progress. A single submission accepts at most 100 files; larger sets should be packaged as a zip archive or divided among several file-upload steps.
+You can submit one or more files at a time, follow the transfer progress, and cancel an upload in progress. A single submission accepts at most 1000 files; larger sets should be packaged as a zip archive or divided among several file-upload steps.
 
 After the transfer, Pointy indexes the uploaded files and shows the progress on the step row. When indexing finishes, the page runs the step; keep the page open until the run starts. Each upload **replaces** the step's data rather than adding to it, so upload everything a step needs in one go.
 
