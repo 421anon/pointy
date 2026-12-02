@@ -20,7 +20,7 @@ module StepEvaluations (
 ) where
 
 import Control.Exception (onException)
-import Control.Monad (unless, when)
+import Control.Monad (unless)
 import Data.Aeson (FromJSON (..), withText)
 import Data.Binary.Get (Get, getByteString, getInt32le, getWord32le, getWord8, runGetOrFail)
 import Data.Binary.Put (Put, putByteString, putInt32le, putWord32le, putWord8, runPut)
@@ -40,7 +40,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Vector.Unboxed as VU
-import System.Directory (createDirectoryIfMissing, doesFileExist, getHomeDirectory, removeFile)
+import System.Directory (createDirectoryIfMissing, doesFileExist, getHomeDirectory)
 import System.FilePath (takeDirectory, (</>))
 import System.IO (IOMode (ReadWriteMode), SeekMode (SeekFromEnd), hFileSize, hSeek, hSetFileSize, withBinaryFile)
 
@@ -214,16 +214,12 @@ decodeEvaluationLog = go emptyStepEvaluations 0
                  in next `seq` go next (consumed + used) rest
 
 stepEvaluationsPath :: IO FilePath
-stepEvaluationsPath = (</> "evaluations-v2.bin") <$> storageStateDirectory
-
-storageStateDirectory :: IO FilePath
-storageStateDirectory = do
+stepEvaluationsPath = do
     home <- getHomeDirectory
-    pure (home </> ".local" </> "state" </> "pointy" </> "storage")
+    pure (home </> ".local" </> "state" </> "pointy" </> "storage" </> "evaluations.bin")
 
 loadStepEvaluations :: IO StepEvaluations
 loadStepEvaluations = do
-    removeLegacyEvaluations
     path <- stepEvaluationsPath
     present <- doesFileExist path
     if not present
@@ -234,13 +230,6 @@ loadStepEvaluations = do
             unless (valid == fromIntegral (BS.length bytes)) $
                 withBinaryFile path ReadWriteMode (`hSetFileSize` fromIntegral valid)
             pure evaluations
-
-removeLegacyEvaluations :: IO ()
-removeLegacyEvaluations = do
-    directory <- storageStateDirectory
-    let legacy = directory </> "evaluations.bin"
-    present <- doesFileExist legacy
-    when present (removeFile legacy)
 
 appendEvaluationRecords :: [EvaluationRecord] -> IO ()
 appendEvaluationRecords records = do

@@ -8,9 +8,9 @@ description: "Upgrade Pointy safely and migrate older repositories."
 
 Back up first and let active agent turns finish. Pin a matching notebook, stdlib, and language revision, then evaluate the user repository and build a representative step before deploying the new frontend and backend together. Keep the old configuration and input lock files so you can reproduce the previous state.
 
-## Storage history rescan
+## Storage history cache
 
-The storage panel keeps its history evaluations in `~/.local/state/pointy/storage/evaluations-v2.bin`, which also records each revision's certificate and extras paths so deletion needs no evaluation. A backend that finds the older `evaluations.bin` deletes it and rescans Git history in the background. Until the scan reaches a commit, the panel does not list that commit's revisions, so they cannot be deleted yet. Legacy JSON caches (`evaluations-*.json`) in that directory are not read; remove them.
+The storage panel keeps its history evaluations in `~/.local/state/pointy/storage/evaluations.bin`, which records each revision's certificate and extras paths so deletion needs no evaluation. A cache written before this was recorded has a different layout and is not detected: delete `evaluations.bin` (and any legacy `evaluations-*.json`) in that directory before the new backend starts. The backend then rescans Git history in the background, and until the scan reaches a commit, the panel does not list that commit's revisions, so they cannot be deleted yet.
 
 ## Folder tree (`children`) migration
 
