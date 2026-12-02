@@ -30,6 +30,8 @@ module Handlers.Storage (
     withStorageMutationLockEff,
 ) where
 
+import Bisect (bisectBatch)
+import BuildLog (DrvSpec (..), decodeDrvSpecs, validPaths)
 import BuildRunner (BuildKey (..), JobComment (..), SlurmJob (..), buildKeyForOutPath, decodeJobComment, isRunningState, parseSlurmJobLine, unBuildKey)
 import ClusterBus (latestSlurmJobs)
 import ColdProvider (ColdFile (..), ColdStatus (..), OffloadProgress (..))
@@ -675,24 +677,181 @@ runningStepStates jobs =
         | otherwise = new
 
 stepInputClosures :: (Nix :> es, IOE :> es) => Map RunningJobKey RunningJob -> Eff es (Map RunningJobKey (Maybe (Set Text)))
-stepInputClosures states = fmap Map.fromList $ forM (Map.toList states) $ \(key, job) -> do
-    roots <- liftIO $ try @IOException (derivationRootTargets (unBuildKey (buildKeyForOutPath (runningJobOutPath job))))
-    closure <- case roots of
-        Left _ -> pure Nothing
-        Right targets -> closureOfPaths targets
-    pure (key, closure)
+stepInputClosures states
+    | Map.null states = pure Map.empty
+    | otherwise = do
+        jobTargets <- fmap Map.fromList $ forM (Map.toList states) $ \(key, job) -> do
+            roots <- liftIO $ try @IOException (derivationRootTargets (unBuildKey (buildKeyForOutPath (runningJobOutPath job))))
+            pure (key, either (const Nothing) nonEmptyTargets roots)
+        let allTargets = Set.toList (Set.fromList [target | Just targets <- Map.elems jobTargets, target <- targets])
+        if null allTargets
+            then pure (Map.map (const Nothing) jobTargets)
+            else resolveJobInputSets states jobTargets allTargets
+  where
+    nonEmptyTargets [] = Nothing
+    nonEmptyTargets targets = Just targets
 
-closureOfPaths :: (Nix :> es) => [FilePath] -> Eff es (Maybe (Set Text))
-closureOfPaths [] = pure Nothing
-closureOfPaths targets = do
-    (code, output, _) <- runNixStoreCli (["--query", "--requisites", "--include-outputs", "--"] ++ targets)
-    pure $ case code of
-        ExitSuccess ->
-            let closure = Set.fromList (T.lines (TE.decodeUtf8Lenient output))
-             in if all (`Set.member` closure) (map T.pack targets)
-                    then Just closure
-                    else Nothing
-        ExitFailure _ -> Nothing
+resolveJobInputSets :: (Nix :> es, IOE :> es) => Map RunningJobKey RunningJob -> Map RunningJobKey (Maybe [FilePath]) -> [FilePath] -> Eff es (Map RunningJobKey (Maybe (Set Text)))
+resolveJobInputSets states jobTargets allTargets = do
+    initialDrvs <- fetchDrvSpecs allTargets
+    let initialMissing = Set.fromList allTargets `Set.difference` Map.keysSet initialDrvs
+        initialFrontier = Map.keysSet initialDrvs
+    graphOutcome <- collectBuildGraph initialDrvs initialMissing Set.empty Set.empty initialFrontier initialFrontier
+    pure $ case graphOutcome of
+        Nothing -> Map.map (const Nothing) jobTargets
+        Just (drvCache, missing, validSet) ->
+            Map.mapWithKey (jobInputs drvCache missing validSet) jobTargets
+  where
+    jobInputs _ _ _ _ Nothing = Nothing
+    jobInputs drvCache missing validSet key (Just targets) =
+        case Map.lookup key states of
+            Nothing -> Nothing
+            Just job -> collectJobInputSet drvCache missing validSet states jobTargets key job targets
+
+collectBuildGraph ::
+    (Nix :> es, IOE :> es) =>
+    Map FilePath DrvSpec ->
+    Set FilePath ->
+    Set FilePath ->
+    Set FilePath ->
+    Set FilePath ->
+    Set FilePath ->
+    Eff es (Maybe (Map FilePath DrvSpec, Set FilePath, Set FilePath))
+collectBuildGraph drvCache missing checked validSet inspected frontier
+    | Set.null frontier = pure (Just (drvCache, missing, validSet))
+    | otherwise = do
+        let depPairs =
+                [ (depDrv, reqNames)
+                | drv <- Set.toList frontier
+                , Just spec <- [Map.lookup drv drvCache]
+                , (depDrv, reqNames) <- Map.toList (drvInputDrvs spec)
+                ]
+            neededSpecs = Set.toList (Set.fromList (map fst depPairs) `Set.difference` Map.keysSet drvCache `Set.difference` missing)
+        freshSpecs <- if null neededSpecs then pure Map.empty else fetchDrvSpecs neededSpecs
+        let drvCache' = Map.union drvCache freshSpecs
+            missing' = Set.union missing (Set.fromList neededSpecs `Set.difference` Map.keysSet freshSpecs)
+            candidateOutPaths =
+                Set.toList $
+                    Set.fromList
+                        [ path
+                        | (depDrv, reqNames) <- depPairs
+                        , Just depSpec <- [Map.lookup depDrv drvCache']
+                        , Just reqOutPaths <- [requestedOutputs depSpec reqNames]
+                        , path <- reqOutPaths
+                        ]
+                        `Set.difference` checked
+        mFreshValid <- if null candidateOutPaths then pure (Just Set.empty) else validPathsChunked candidateOutPaths
+        case mFreshValid of
+            Nothing -> pure Nothing
+            Just freshValid ->
+                let validSet' = Set.union validSet freshValid
+                    checked' = Set.union checked (Set.fromList candidateOutPaths)
+                    nextTargets =
+                        Set.fromList
+                            [ depDrv
+                            | (depDrv, reqNames) <- depPairs
+                            , Map.member depDrv drvCache'
+                            , not (isBuiltDep drvCache' validSet' depDrv reqNames)
+                            ]
+                    newFrontier = nextTargets `Set.difference` inspected
+                    inspected' = Set.union inspected newFrontier
+                 in collectBuildGraph drvCache' missing' checked' validSet' inspected' newFrontier
+
+collectJobInputSet ::
+    Map FilePath DrvSpec ->
+    Set FilePath ->
+    Set FilePath ->
+    Map RunningJobKey RunningJob ->
+    Map RunningJobKey (Maybe [FilePath]) ->
+    RunningJobKey ->
+    RunningJob ->
+    [FilePath] ->
+    Maybe (Set Text)
+collectJobInputSet drvCache missing validSet states jobTargets key job targets = go Set.empty Set.empty targets
+  where
+    directInputsOf ts =
+        Set.fromList
+            [ dep
+            | target <- ts
+            , Just spec <- [Map.lookup target drvCache]
+            , dep <- Map.keys (drvInputDrvs spec)
+            ]
+    ownDirectInputs = directInputsOf targets
+    otherClaims =
+        [ (otherJob, otherTargets, directInputsOf otherTargets)
+        | (otherKey, Just otherTargets) <- Map.toList jobTargets
+        , otherKey /= key
+        , Just otherJob <- [Map.lookup otherKey states]
+        ]
+    ownedByOther depDrv =
+        depDrv `notElem` targets
+            && any (claims depDrv) otherClaims
+    claims depDrv (otherJob, otherTargets, otherDirectInputs) =
+        depDrv `elem` otherTargets
+            || ( runningJobKind otherJob == "step"
+                    && Set.member depDrv otherDirectInputs
+                    && not (runningJobKind job == "step" && Set.member depDrv ownDirectInputs)
+               )
+    go _ acc [] = Just acc
+    go seen acc (drv : rest)
+        | Set.member drv seen = go seen acc rest
+        | Set.member drv missing = Nothing
+        | otherwise = case Map.lookup drv drvCache of
+            Nothing -> Nothing
+            Just spec ->
+                let ownOutputs = [T.pack path | Just path <- Map.elems (drvOutputs spec)]
+                    ownSrcs = map T.pack (drvInputSrcs spec)
+                 in case resolveDeps (Map.toList (drvInputDrvs spec)) of
+                        Nothing -> Nothing
+                        Just (depPaths, toRecurse) ->
+                            let acc' = Set.unions [acc, Set.singleton (T.pack drv), Set.fromList ownOutputs, Set.fromList ownSrcs, Set.fromList depPaths]
+                             in go (Set.insert drv seen) acc' (toRecurse ++ rest)
+    resolveDeps [] = Just ([], [])
+    resolveDeps ((depDrv, reqNames) : deps)
+        | Set.member depDrv missing = Nothing
+        | otherwise = case Map.lookup depDrv drvCache of
+            Nothing -> Nothing
+            Just depSpec -> do
+                let reqOutPaths = requestedOutputs depSpec reqNames
+                    outTexts = maybe [] (map T.pack) reqOutPaths
+                    alreadyBuilt = isBuiltDep drvCache validSet depDrv reqNames
+                    recurse = not alreadyBuilt && not (ownedByOther depDrv)
+                (restPaths, restRecurse) <- resolveDeps deps
+                pure (outTexts ++ restPaths, if recurse then depDrv : restRecurse else restRecurse)
+
+requestedOutputs :: DrvSpec -> [Text] -> Maybe [FilePath]
+requestedOutputs _ [] = Nothing
+requestedOutputs spec reqNames =
+    let resolved = [path | name <- reqNames, Just (Just path) <- [Map.lookup name (drvOutputs spec)]]
+     in if length resolved == length reqNames then Just resolved else Nothing
+
+isBuiltDep :: Map FilePath DrvSpec -> Set FilePath -> FilePath -> [Text] -> Bool
+isBuiltDep drvCache validSet depDrv reqNames =
+    case Map.lookup depDrv drvCache >>= (`requestedOutputs` reqNames) of
+        Just reqOutPaths -> all (`Set.member` validSet) reqOutPaths
+        Nothing -> False
+
+fetchDrvSpecs :: (Nix :> es) => [FilePath] -> Eff es (Map FilePath DrvSpec)
+fetchDrvSpecs paths = fmap Map.unions $ forM (chunksOf pathInfoChunkSize paths) $ \chunk ->
+    bisectBatch showDrvs (\_ _ -> pure Map.empty) chunk
+  where
+    showDrvs batch = do
+        (code, output, _) <- runNixCli ("derivation" : "show" : batch)
+        pure $ case code of
+            ExitSuccess -> maybe (Left ()) Right (decodeDrvSpecs output)
+            ExitFailure _ -> Left ()
+
+validPathsChunked :: (Nix :> es, IOE :> es) => [FilePath] -> Eff es (Maybe (Set FilePath))
+validPathsChunked [] = pure (Just Set.empty)
+validPathsChunked paths =
+    fmap (fmap Set.unions . sequence) $
+        forM (chunksOf pathInfoChunkSize (Set.toList (Set.fromList paths))) validPaths
+
+chunksOf :: Int -> [a] -> [[a]]
+chunksOf _ [] = []
+chunksOf size xs =
+    let (chunk, rest) = splitAt size xs
+     in chunk : chunksOf size rest
 
 runningRefusal :: Map Int HeadStep -> Map RunningJobKey RunningJob -> Map RunningJobKey (Maybe (Set Text)) -> Text -> Maybe StorageBlocker
 runningRefusal headSteps running closures outPath =

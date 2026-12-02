@@ -3,8 +3,10 @@
 {-# LANGUAGE TypeOperators #-}
 
 module BuildLog (
+    DrvSpec (..),
     ResolvedLog (..),
     LogAccess (..),
+    decodeDrvSpecs,
     resolveBuildLog,
     validPaths,
     isStorePath,
@@ -27,7 +29,7 @@ import Control.Exception (IOException, try)
 import Control.Monad (forM_, join, unless, when, (>=>))
 import Control.Monad.Except (runExceptT)
 import Control.Monad.IO.Class (liftIO)
-import Data.Aeson (FromJSON (..), Object, Value (Null, Object), eitherDecodeStrict, withObject, (.:), (.:?), (.!=))
+import Data.Aeson (FromJSON (..), Object, Value (Array, Null, Object), eitherDecodeStrict, withObject, (.:), (.:?), (.!=))
 import Data.Aeson.Types (Parser, parseEither)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -36,7 +38,7 @@ import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef,
 import Data.List (isPrefixOf, sort)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, isJust)
+import Data.Maybe (catMaybes, fromMaybe, isJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text, pack, unpack)
@@ -283,35 +285,66 @@ localStoreLogLine drv = do
                             return value
                         Left _ -> return Nothing
 
+data DrvSpec = DrvSpec
+    { drvOutputs :: Map Text (Maybe FilePath)
+    , drvInputDrvs :: Map FilePath [Text]
+    , drvInputSrcs :: [FilePath]
+    }
+    deriving (Eq, Show)
+
 data DrvNode = DrvNode
     { dnOutputs :: [FilePath]
     , dnInputs :: [FilePath]
     }
 
+drvSpecNode :: DrvSpec -> DrvNode
+drvSpecNode spec =
+    DrvNode
+        { dnOutputs = catMaybes (Map.elems (drvOutputs spec))
+        , dnInputs = sort (Map.keys (drvInputDrvs spec))
+        }
+
+decodeDrvSpecs :: ByteString -> Maybe (Map FilePath DrvSpec)
+decodeDrvSpecs = either (const Nothing) Just . (eitherDecodeStrict >=> parseEither parseDrvSpecs)
+
 parseDerivationShow :: Value -> Parser (Map FilePath DrvNode)
-parseDerivationShow = withObject "nix derivation show" $ \obj -> do
+parseDerivationShow = fmap (Map.map drvSpecNode) . parseDrvSpecs
+
+parseDrvSpecs :: Value -> Parser (Map FilePath DrvSpec)
+parseDrvSpecs = withObject "nix derivation show" $ \obj -> do
     version <- obj .:? "version"
     case version :: Maybe Int of
         Just 4 -> do
             derivations <- obj .: "derivations"
-            Map.mapKeys inStore <$> traverse (parseDrvNode inStore inputDrvsV4) (derivations :: Map FilePath Value)
-        _ -> traverse (parseDrvNode id (.:? "inputDrvs")) =<< parseJSON (Object obj)
+            Map.mapKeys inStore <$> traverse (parseDrvSpec inStore inputDrvsV4 inputSrcsV4) (derivations :: Map FilePath Value)
+        _ -> traverse (parseDrvSpec id (.:? "inputDrvs") (.:? "inputSrcs")) =<< parseJSON (Object obj)
   where
     -- Nix 2.33 nests derivations under "derivations", moves inputDrvs to inputs.drvs and names paths by base name: https://releases.nixos.org/nix/nix-2.33.0/manual/release-notes/rl-2.33.html
-    inStore name = "/nix/store/" ++ name
+    inStore name
+        | isStorePath name = name
+        | otherwise = "/nix/store/" ++ name
     inputDrvsV4 obj = fmap join . traverse (.:? "drvs") =<< obj .:? "inputs"
+    inputSrcsV4 obj = fmap join . traverse (.:? "srcs") =<< obj .:? "inputs"
 
-parseDrvNode :: (FilePath -> FilePath) -> (Object -> Parser (Maybe (Map FilePath Value))) -> Value -> Parser DrvNode
-parseDrvNode toStorePath inputDrvsOf = withObject "derivation" $ \obj -> do
+parseDrvSpec :: (FilePath -> FilePath) -> (Object -> Parser (Maybe (Map FilePath Value))) -> (Object -> Parser (Maybe [FilePath])) -> Value -> Parser DrvSpec
+parseDrvSpec toStorePath inputDrvsOf inputSrcsOf = withObject "derivation" $ \obj -> do
     outputs <- obj .:? "outputs" .!= (Map.empty :: Map Text (Maybe OutputInfo))
     inputs <- inputDrvsOf obj .!= Map.empty
+    srcs <- inputSrcsOf obj .!= []
+    parsedInputs <- traverse parseInputOutputs inputs
     return
-        DrvNode
-            { dnOutputs = [toStorePath path | Just (OutputInfo (Just path)) <- Map.elems outputs]
-            , dnInputs = sort (map toStorePath (Map.keys inputs))
+        DrvSpec
+            { drvOutputs = Map.map (fmap toStorePath . (>>= outputInfoPath)) outputs
+            , drvInputDrvs = Map.mapKeys toStorePath parsedInputs
+            , drvInputSrcs = map toStorePath srcs
             }
 
-newtype OutputInfo = OutputInfo (Maybe FilePath)
+parseInputOutputs :: Value -> Parser [Text]
+parseInputOutputs (Array values) = parseJSON (Array values)
+parseInputOutputs (Object obj) = fromMaybe ["out"] <$> (obj .:? "outputs")
+parseInputOutputs _ = pure ["out"]
+
+newtype OutputInfo = OutputInfo {outputInfoPath :: Maybe FilePath}
 
 instance FromJSON OutputInfo where
     parseJSON = withObject "derivation output" $ \obj -> OutputInfo <$> obj .:? "path"

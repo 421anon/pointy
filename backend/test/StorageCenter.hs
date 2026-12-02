@@ -9,7 +9,8 @@ import BuildLog (buildStepStore, rawStatusesBatched, validPaths)
 import BuildStatus (StepPaths (..), checkStatus)
 import ColdProvider (ColdFile (..), ColdFileState (..), ColdStatus (..), OffloadProgress (..))
 import Control.Monad.Except (runExceptT)
-import Data.Aeson (eitherDecode, encode, object, toJSON, (.=))
+import Data.Aeson (Value (..), eitherDecode, encode, object, toJSON, (.=))
+import qualified Data.Aeson.Key as Key
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Lazy.Char8 as LBS
 import Data.Either (isLeft)
@@ -339,32 +340,144 @@ checkRunningBlocker = do
 
 checkRunningClosures :: FilePath -> IO ()
 checkRunningClosures home = do
-    let outPath = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-running-out"
-        key = (2, outPath)
-        job = RunningJob "RUNNING" "step" 2 outPath
-        states = Map.singleton key job
-        roots = home ++ "/.local/state/pointy/gc-roots/derivations/" ++ unBuildKey (buildKeyForOutPath outPath)
-        drv = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-running.drv"
-        owner = "/nix/store/cccccccccccccccccccccccccccccccc-owner-out"
-    missing <- runEff $ runNixClosureTest (error "missing job roots must not query Nix") (stepInputClosures states)
-    assertEqual "job inputs are unknown without derivation roots" (Map.singleton key Nothing) missing
-    createDirectoryIfMissing True roots
-    createFileLink drv (roots ++ "/root-one")
-    failed <- runEff $ runNixClosureTest (ExitFailure 1, "", "cannot query") (stepInputClosures states)
-    assertEqual "a failed closure query leaves job inputs unknown" (Map.singleton key Nothing) failed
-    partial <- runEff $ runNixClosureTest (ExitSuccess, LBS.toStrict (LBS.pack (owner ++ "\n")), "") (stepInputClosures states)
-    assertEqual "a closure query that omits the job root leaves inputs unknown" (Map.singleton key Nothing) partial
-    known <- runEff $ runNixClosureTest (ExitSuccess, LBS.toStrict (LBS.pack (drv ++ "\n" ++ owner ++ "\n")), "") (stepInputClosures states)
+    let step1Out = "/nix/store/11111111111111111111111111111111-step1-out"
+        step1Drv = "/nix/store/11111111111111111111111111111111-step1.drv"
+        step1Cert = "/nix/store/11111111111111111111111111111111-step1-cert"
+        step1CertDrv = "/nix/store/11111111111111111111111111111111-step1-cert.drv"
+        step2Out = "/nix/store/22222222222222222222222222222222-step2-out"
+        step2Drv = "/nix/store/22222222222222222222222222222222-step2.drv"
+        step2Cert = "/nix/store/22222222222222222222222222222222-step2-cert"
+        step2CertDrv = "/nix/store/22222222222222222222222222222222-step2-cert.drv"
+        step3Out = "/nix/store/33333333333333333333333333333333-step3-out"
+        step3Drv = "/nix/store/33333333333333333333333333333333-step3.drv"
+        step3Cert = "/nix/store/33333333333333333333333333333333-step3-cert"
+        step3CertDrv = "/nix/store/33333333333333333333333333333333-step3-cert.drv"
+        helperOut = "/nix/store/44444444444444444444444444444444-helper-out"
+        helperDrv = "/nix/store/44444444444444444444444444444444-helper.drv"
+        srcInput = "/nix/store/55555555555555555555555555555555-source-input"
+        rootFor outPath = home ++ "/.local/state/pointy/gc-roots/derivations/" ++ unBuildKey (buildKeyForOutPath outPath)
+        key3 = (3, step3Cert)
+        job3 = RunningJob "RUNNING" "step" 3 step3Cert
+        states3 = Map.singleton key3 job3
+        job1Pending = RunningJob "PENDING" "step" 1 step3Cert
+        key2 = (2, step2Cert)
+        job2Running = RunningJob "RUNNING" "step" 2 step2Cert
+        drvs =
+            Map.fromList
+                [ (step3CertDrv, (step3Cert, [step3Drv], []))
+                , (step3Drv, (step3Out, [step2Drv, helperDrv], [srcInput]))
+                , (helperDrv, (helperOut, [step2Drv], []))
+                , (step2CertDrv, (step2Cert, [step2Drv], []))
+                , (step2Drv, (step2Out, [step1Drv], []))
+                , (step1CertDrv, (step1Cert, [step1Drv], []))
+                , (step1Drv, (step1Out, [], []))
+                ]
+        linkRoot outPath drv = do
+            createDirectoryIfMissing True (rootFor outPath)
+            createFileLink drv (rootFor outPath ++ "/root-one")
+
+    missing <- runEff $ runNixClosureTest drvs Set.empty True True (stepInputClosures states3)
+    assertEqual "job inputs are unknown without derivation roots" (Map.singleton key3 Nothing) missing
+
+    linkRoot step3Cert step3CertDrv
+
+    failedShow <- runEff $ runNixClosureTest drvs Set.empty False True (stepInputClosures states3)
+    assertEqual "a failed derivation show leaves job inputs unknown" (Map.singleton key3 Nothing) failedShow
+
+    failedValid <- runEff $ runNixClosureTest drvs Set.empty True False (stepInputClosures states3)
+    assertEqual "a failed store validity check leaves job inputs unknown" (Map.singleton key3 Nothing) failedValid
+
+    builtDirect <- runEff $ runNixClosureTest drvs (Set.fromList [step2Out, step1Out]) True True (stepInputClosures states3)
     assertEqual
-        "a readable job root yields its input closure"
-        (Map.singleton key (Just (Set.fromList [T.pack drv, T.pack owner])))
-        known
+        "an unbuilt step reads its direct built input and unbuilt helper, not transitive dependencies"
+        (Map.singleton key3 (Just (Set.fromList (map T.pack [step3CertDrv, step3Cert, step3Drv, step3Out, helperDrv, helperOut, step2Out, srcInput]))))
+        builtDirect
+
+    builtSelf <- runEff $ runNixClosureTest drvs (Set.fromList [step3Out, step2Out, step1Out]) True True (stepInputClosures states3)
+    assertEqual
+        "a built-not-certified job reads only its own output, not its inputs"
+        (Map.singleton key3 (Just (Set.fromList (map T.pack [step3CertDrv, step3Cert, step3Out]))))
+        builtSelf
+
+    linkRoot step2Cert step2CertDrv
+    let twoJobs = Map.fromList [((1, step3Cert), job1Pending), (key2, job2Running)]
+    splitJobs <- runEff $ runNixClosureTest drvs (Set.singleton step1Out) True True (stepInputClosures twoJobs)
+    assertEqual
+        "a queued downstream job does not claim the upstream running job's inputs"
+        ( Map.fromList
+            [ ((1, step3Cert), Just (Set.fromList (map T.pack [step3CertDrv, step3Cert, step3Drv, step3Out, helperDrv, helperOut, step2Out, srcInput])))
+            , (key2, Just (Set.fromList (map T.pack [step2CertDrv, step2Cert, step2Drv, step2Out, step1Out])))
+            ]
+        )
+        splitJobs
+    let headSteps =
+            Map.fromList
+                [ (1, HeadStep "consumer" "/nix/store/consumer-out" (T.pack step3Cert))
+                , (2, HeadStep "middle" (T.pack step2Out) (T.pack step2Cert))
+                , (3, HeadStep "cold-source" (T.pack step1Out) (T.pack step1Cert))
+                ]
+    assertEqual
+        "the upstream running job, not the queued downstream job with a lower step id, blocks the upstream input"
+        (Just (StorageBlockerStep 2 "middle" "running"))
+        (runningRefusal headSteps twoJobs splitJobs (T.pack step1Out))
+    assertEqual
+        "a cold transitive output is not blocked when only a downstream consumer runs"
+        Nothing
+        (runningRefusal headSteps states3 builtDirect (T.pack step1Out))
+
     removePathForcibly (home ++ "/.local/state/pointy/gc-roots/derivations")
 
-runNixClosureTest :: (IOE :> es) => (ExitCode, ByteString, ByteString) -> Eff (Nix : es) a -> Eff es a
-runNixClosureTest result = interpret $ \_ operation -> case operation of
-    RunNixStoreCli _ -> pure result
+runNixClosureTest ::
+    (IOE :> es) =>
+    Map FilePath (FilePath, [FilePath], [FilePath]) ->
+    Set.Set FilePath ->
+    Bool ->
+    Bool ->
+    Eff (Nix : es) a ->
+    Eff es a
+runNixClosureTest drvs validSet allowShow allowPathInfo = interpret $ \_ operation -> case operation of
+    RunNixCli ("derivation" : "show" : paths)
+        | not allowShow -> pure (ExitFailure 1, "", "cannot show derivation")
+        | otherwise ->
+            pure
+                ( ExitSuccess
+                , LBS.toStrict $
+                    encode $
+                        object
+                            [ "version" .= (4 :: Int)
+                            , "derivations"
+                                .= object
+                                    [ Key.fromString (storeName drv)
+                                        .= object
+                                            [ "outputs" .= object ["out" .= object ["path" .= storeName out]]
+                                            , "inputs"
+                                                .= object
+                                                    [ "drvs" .= object [Key.fromString (storeName dep) .= object ["outputs" .= (["out"] :: [Text]), "dynamicOutputs" .= object []] | dep <- deps]
+                                                    , "srcs" .= map storeName srcs
+                                                    ]
+                                            ]
+                                    | drv <- paths
+                                    , Just (out, deps, srcs) <- [Map.lookup drv drvs]
+                                    ]
+                            ]
+                , ""
+                )
+    RunNixCli ("path-info" : "--offline" : "--json" : paths)
+        | not allowPathInfo -> pure (ExitFailure 1, "", "store unavailable")
+        | otherwise ->
+            pure
+                ( ExitSuccess
+                , LBS.toStrict $
+                    encode $
+                        object
+                            [ Key.fromString path .= if Set.member path validSet then object ["valid" .= True] else Null
+                            | path <- paths
+                            ]
+                , ""
+                )
     _ -> error "unexpected nix operation"
+  where
+    storeName = T.unpack . snd . T.breakOnEnd "/" . T.pack
 
 checkCold :: IO ()
 checkCold = do
