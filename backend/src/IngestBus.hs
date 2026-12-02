@@ -3,7 +3,10 @@
 module IngestBus (
     IngestJob (..),
     IngestJobState (..),
+    IngestRefusal (..),
     reserveJob,
+    beginDrainingIngests,
+    awaitIngestsDrain,
     recordProgress,
     recordSuccess,
     recordFailure,
@@ -12,7 +15,7 @@ module IngestBus (
     snapshotAndSubscribe,
 ) where
 
-import Control.Concurrent.STM (TChan, TVar, atomically, dupTChan, newBroadcastTChanIO, newTVarIO, readTVar, readTVarIO, writeTChan, writeTVar)
+import Control.Concurrent.STM (TChan, TVar, atomically, check, dupTChan, newBroadcastTChanIO, newTVarIO, readTVar, readTVarIO, writeTChan, writeTVar)
 import Data.Aeson (ToJSON (..), encode, object, (.=))
 import qualified Data.ByteString.Lazy as LBS
 import Data.List (sortOn)
@@ -23,6 +26,8 @@ import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
 import System.IO.Unsafe (unsafePerformIO)
 
 data IngestJobState = JobRunning | JobSucceeded | JobFailed deriving (Eq, Show)
+
+data IngestRefusal = IngestAlreadyRunning | IngestDraining deriving (Eq, Show)
 
 data IngestJob = IngestJob
     { jobId :: Int
@@ -59,6 +64,10 @@ jobsVar = unsafePerformIO (newTVarIO Map.empty)
 nextJobIdVar :: TVar Int
 nextJobIdVar = unsafePerformIO (newTVarIO 1)
 
+{-# NOINLINE drainingVar #-}
+drainingVar :: TVar Bool
+drainingVar = unsafePerformIO (newTVarIO False)
+
 {-# NOINLINE ingestChanVar #-}
 ingestChanVar :: TChan (Map Int IngestJob)
 ingestChanVar = unsafePerformIO newBroadcastTChanIO
@@ -66,13 +75,15 @@ ingestChanVar = unsafePerformIO newBroadcastTChanIO
 progressInterval :: NominalDiffTime
 progressInterval = 1
 
-reserveJob :: Int -> Text -> Maybe Text -> IO (Maybe Int)
+reserveJob :: Int -> Text -> Maybe Text -> IO (Either IngestRefusal Int)
 reserveJob stepId source path = do
     now <- getCurrentTime
     atomically $ do
+        draining <- readTVar drainingVar
         jobs <- readTVar jobsVar
         case Map.lookup stepId jobs of
-            Just job | jobState job == JobRunning -> pure Nothing
+            _ | draining -> pure (Left IngestDraining)
+            Just job | jobState job == JobRunning -> pure (Left IngestAlreadyRunning)
             _ -> do
                 ident <- readTVar nextJobIdVar
                 writeTVar nextJobIdVar (ident + 1)
@@ -80,7 +91,15 @@ reserveJob stepId source path = do
                     updated = Map.insert stepId job jobs
                 writeTVar jobsVar updated
                 writeTChan ingestChanVar updated
-                pure (Just ident)
+                pure (Right ident)
+
+beginDrainingIngests :: IO ()
+beginDrainingIngests = atomically $ writeTVar drainingVar True
+
+awaitIngestsDrain :: IO ()
+awaitIngestsDrain = atomically $ do
+    jobs <- readTVar jobsVar
+    check (all ((/= JobRunning) . jobState) jobs)
 
 recordProgress :: Int -> Integer -> Integer -> IO ()
 recordProgress ident done total = do

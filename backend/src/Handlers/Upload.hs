@@ -15,8 +15,8 @@ import qualified Data.Text.Lazy.Encoding as TLE
 import Data.Text (Text)
 import Effects (AppM)
 import Handlers.StepReview (requireStepUnreviewed)
-import IngestJobs (IngestRequest (..), discardDirectory, startIngestJob)
-import Servant (err400, err409, err500, errBody, throwError)
+import IngestJobs (IngestRequest (..), discardDirectory, ingestRefusalError, startIngestJob)
+import Servant (err400, err500, errBody, throwError)
 import Servant.Multipart (FileData (fdFileName, fdPayload), MultipartData (files), Tmp)
 import Storage (uploadStagingRoot)
 import System.Directory (createDirectoryIfMissing, renameFile)
@@ -51,7 +51,7 @@ uploadHandler stepId multipartData = do
                             , ingestRequestStaging = Just staging
                             }
             case started of
-                Nothing -> do
+                Left refusal -> do
                     liftIO $ discardDirectory staging
-                    throwError err409{errBody = "An ingest job is already running for this step."}
-                Just _ -> pure "Ingest job started"
+                    throwError (ingestRefusalError refusal)
+                Right _ -> pure "Ingest job started"

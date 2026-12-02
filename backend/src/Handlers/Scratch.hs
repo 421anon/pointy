@@ -22,8 +22,8 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Effects (AppM)
 import Handlers.StepReview (requireStepUnreviewed)
-import IngestJobs (IngestRequest (..), startIngestJob)
-import Servant (ServerError (..), err400, err403, err404, err409, errBody, throwError)
+import IngestJobs (IngestRequest (..), ingestRefusalError, startIngestJob)
+import Servant (ServerError (..), err400, err403, err404, errBody, throwError)
 import Storage (scratchDirectory)
 import System.Directory (canonicalizePath, doesDirectoryExist, getFileSize, listDirectory)
 import System.FilePath (addTrailingPathSeparator, isAbsolute, makeRelative, (</>))
@@ -107,8 +107,8 @@ scratchWrapHandler stepId request = do
                     , ingestRequestStaging = Nothing
                     }
     case started of
-        Nothing -> throwError err409{errBody = "An ingest job is already running for this step."}
-        Just _ -> pure "Ingest job started"
+        Left refusal -> throwError (ingestRefusalError refusal)
+        Right _ -> pure "Ingest job started"
 
 requireScratchRoot :: AppM FilePath
 requireScratchRoot = do

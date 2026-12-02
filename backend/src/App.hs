@@ -38,6 +38,7 @@ import Control.Monad (void)
 import Handlers.Storage (deleteRevisionHandler, deleteRevisionsHandler, offloadHandler, offloadRevisionsHandler, offloadStepHandler, onloadRevisionHandler, onloadStepHandler, runStorageCenter, storageHandler)
 import Handlers.Store (stepBundleHandler, stepDownloadHandler, stepExtrasHandler, stepListHandler, stepRawHandler, stepSeekHandler)
 import Handlers.Upload (uploadHandler)
+import IngestBus (awaitIngestsDrain, beginDrainingIngests)
 import Data.String (fromString)
 import Network.Wai (Application, Request, pathInfo)
 import Network.Wai.Handler.Warp (Settings, defaultSettings, runSettings, setBeforeMainLoop, setGracefulShutdownTimeout, setHost, setInstallShutdownHandler, setPort)
@@ -343,7 +344,8 @@ installDrainShutdown closeSocket = do
 drainThenClose :: IO () -> IO ()
 drainThenClose closeSocket = do
     beginDrainingRunners
-    void $ timeout drainTimeoutMicros awaitRunnersDrain
+    beginDrainingIngests
+    void $ timeout drainTimeoutMicros (awaitRunnersDrain >> awaitIngestsDrain)
     closeSocket
 
 drainTimeoutMicros :: Int

@@ -7,6 +7,7 @@
 module IngestJobs (
     IngestRequest (..),
     discardDirectory,
+    ingestRefusalError,
     startIngestJob,
     updateStepNixFile,
 ) where
@@ -30,6 +31,7 @@ import qualified IngestBus
 import Certificates (withWriteRepoTransaction)
 import System.Directory (removeDirectoryRecursive)
 import System.IO.Error (catchIOError)
+import Servant (ServerError, err409, err503, errBody)
 import UserRepo (WriteRepoContext (..), commitRepoChanges, pushRepoChanges, snapshotWriteRepo)
 
 data IngestRequest = IngestRequest
@@ -40,14 +42,18 @@ data IngestRequest = IngestRequest
     , ingestRequestStaging :: Maybe FilePath
     }
 
-startIngestJob :: IngestRequest -> IO (Maybe Int)
+startIngestJob :: IngestRequest -> IO (Either IngestBus.IngestRefusal Int)
 startIngestJob request = do
     reserved <- IngestBus.reserveJob (ingestRequestStepId request) (sourceName request) (ingestRequestPath request)
     case reserved of
-        Nothing -> pure Nothing
-        Just ident -> do
+        Left refusal -> pure (Left refusal)
+        Right ident -> do
             void $ forkIO (runJob ident request)
-            pure (Just ident)
+            pure (Right ident)
+
+ingestRefusalError :: IngestBus.IngestRefusal -> ServerError
+ingestRefusalError IngestBus.IngestAlreadyRunning = err409{errBody = "An ingest job is already running for this step."}
+ingestRefusalError IngestBus.IngestDraining = err503{errBody = "The server is restarting. Try again in a few minutes."}
 
 sourceName :: IngestRequest -> Text
 sourceName request = maybe "upload" (const "scratch") (ingestRequestPath request)

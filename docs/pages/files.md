@@ -55,7 +55,7 @@ Absolute, empty, or `.`/`..` paths are rejected with 400 `Invalid source file pa
 
 Submit at least one file; zero gives 400 `No files found`. A request with more than **100** files fails request parsing with an internal server error. The backend itself enforces no file-size limit, but the supplied nginx vhost inherits nginx's default **10 MiB** `client_max_body_size`, so larger request bodies fail at the proxy unless you raise it. Do not assume unlimited uploads.
 
-Neither the upload nor the job runs the resulting step. Pointy's UI waits for the job to succeed, then requests a build; a custom client should do the same if it wants the output realized. An upload to a reviewed step is refused, and so is a new upload or wrap while a job for that step is still running (409 `An ingest job is already running for this step.`).
+Neither the upload nor the job runs the resulting step. Pointy's UI waits for the job to succeed, then requests a build; a custom client should do the same if it wants the output realized. An upload to a reviewed step is refused, and so is a new upload or wrap while a job for that step is still running (409 `An ingest job is already running for this step.`). Once the backend receives SIGTERM, it refuses new uploads and wraps with 503 `The server is restarting. Try again in a few minutes.` and waits for running jobs to finish, together with agent turns, for at most 270 seconds before it stops; a job still running after that is killed and never commits.
 
 ### Wrapping scratch directories
 
