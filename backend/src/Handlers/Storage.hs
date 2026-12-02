@@ -43,7 +43,7 @@ import Control.Exception (IOException, SomeException, bracket_, displayException
 import Control.Monad (forM, join, unless, void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.Trans.Class (lift)
-import Data.Aeson (FromJSON (..), eitherDecodeStrict', withObject, (.!=), (.:), (.:?))
+import Data.Aeson (FromJSON (..), Value (..), eitherDecodeStrict', withObject, (.!=), (.:), (.:?))
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Bifunctor (first)
@@ -1155,31 +1155,32 @@ loadStore cached roots outputs = case cached of
                     }
 
 pathInfos :: (Nix :> es) => [Text] -> Eff es (Either Text (Map Text PathInfo))
-pathInfos = go False
+pathInfos paths = fmap Map.unions . sequence <$> mapM chunkInfos (chunksOf pathInfoChunkSize paths)
   where
-    go _ [] = pure (Right Map.empty)
-    go filtered remaining = do
-        let (chunk, rest) = splitAt pathInfoChunkSize remaining
-        (code, output, err) <- query chunk
+    chunkInfos chunk = do
+        (code, output, _) <- closureQuery chunk
         case code of
-            ExitSuccess -> do
-                restOutcome <- go filtered rest
-                pure $ Map.union <$> decodePathInfos output <*> restOutcome
-            ExitFailure _
-                | filtered -> pure (Left ("Cannot read store sizes: " <> T.strip (TE.decodeUtf8Lenient err)))
-                | otherwise -> do
-                    valid <- allValidPaths
-                    case valid of
-                        Left message -> pure (Left message)
-                        Right paths -> go True (filter (`Set.member` paths) remaining)
-    query chunk = runNixCli (["--offline", "path-info", "--json", "--json-format", "1", "-r"] ++ map T.unpack chunk)
+            ExitSuccess -> pure (decodePathInfos output)
+            ExitFailure _ -> do
+                present <- presentPaths chunk
+                case present of
+                    Left message -> pure (Left message)
+                    Right [] -> pure (Right Map.empty)
+                    Right valid -> do
+                        (retryCode, retryOutput, retryErr) <- closureQuery valid
+                        pure $ case retryCode of
+                            ExitSuccess -> decodePathInfos retryOutput
+                            ExitFailure _ -> Left ("Cannot read store sizes: " <> T.strip (TE.decodeUtf8Lenient retryErr))
+    closureQuery chunk = runNixCli (["--offline", "path-info", "--json", "--json-format", "1", "-r"] ++ map T.unpack chunk)
 
-allValidPaths :: (Nix :> es) => Eff es (Either Text (Set Text))
-allValidPaths = do
-    (code, output, err) <- runNixCli ["--offline", "path-info", "--all"]
+presentPaths :: (Nix :> es) => [Text] -> Eff es (Either Text [Text])
+presentPaths chunk = do
+    (code, output, err) <- runNixCli (["path-info", "--offline", "--json"] ++ map T.unpack chunk)
     pure $ case code of
-        ExitSuccess -> Right (Set.fromList (T.lines (TE.decodeUtf8Lenient output)))
-        ExitFailure _ -> Left ("Cannot list valid store paths: " <> T.strip (TE.decodeUtf8Lenient err))
+        ExitFailure _ -> Left ("Cannot check which store paths are valid: " <> T.strip (TE.decodeUtf8Lenient err))
+        ExitSuccess -> case eitherDecodeStrict' output :: Either String (Map Text Value) of
+            Left message -> Left ("Cannot decode store validity: " <> T.pack message)
+            Right entries -> Right (Map.keys (Map.filter (/= Null) entries))
 
 decodePathInfos :: ByteString -> Either Text (Map Text PathInfo)
 decodePathInfos output =

@@ -271,8 +271,6 @@ answerNix document args = case args of
         Nothing -> (ExitFailure 1, BS.empty, bytes ("fixture: no derivation recorded for " ++ path))
     ("--offline" : "path-info" : "--json" : "--json-format" : "1" : "-r" : paths) | not (null paths) ->
         closureAnswer document paths
-    ["--offline", "path-info", "--all"] ->
-        pure (ExitSuccess, bytes (unlines (fixtureServedPaths document)), BS.empty)
     ("path-info" : "--offline" : "--json" : paths) | not (null paths) ->
         pathInfoAnswer document paths
     ("--offline" : "path-info" : "--json" : paths) | not (null paths) ->

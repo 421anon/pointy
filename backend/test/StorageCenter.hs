@@ -77,12 +77,12 @@ main = withSystemTempDirectory "storage-center-test" $ \home -> do
 checkStoreUnavailable :: IO ()
 checkStoreUnavailable = do
     result <- runEff $ interpret (\_ op -> case op of
-        RunNixCli ["--offline", "path-info", "--all"] -> pure (ExitFailure 1, "", "daemon disconnected")
+        RunNixCli ("path-info" : "--offline" : "--json" : _) -> pure (ExitFailure 1, "", "daemon disconnected")
         RunNixCli _ -> pure (ExitFailure 1, "", "query failed")
         _ -> error "unexpected nix operation") (Storage.pathInfos ["/nix/store/root"])
-    assertEqual "an unavailable store is not an empty closure" (Left "Cannot list valid store paths: daemon disconnected") result
+    assertEqual "an unavailable store is not an empty closure" (Left "Cannot check which store paths are valid: daemon disconnected") result
     partial <- runEff $ interpret (\_ op -> case op of
-        RunNixCli ["--offline", "path-info", "--all"] -> pure (ExitSuccess, "/nix/store/live\n", "")
+        RunNixCli ["path-info", "--offline", "--json", "/nix/store/live", "/nix/store/gone"] -> pure (ExitSuccess, "{\"/nix/store/live\":{\"narSize\":42},\"/nix/store/gone\":null}", "")
         RunNixCli args
             | last args == "/nix/store/live" -> pure (ExitSuccess, "{\"/nix/store/live\":{\"narSize\":42}}", "")
             | otherwise -> pure (ExitFailure 1, "", "invalid path")
