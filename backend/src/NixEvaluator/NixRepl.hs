@@ -14,6 +14,7 @@ module NixEvaluator.NixRepl (
     readSessionMemoryBytes,
     closeSession,
     readLines,
+    renderFlakeInstallableExpression,
 ) where
 
 import Control.Concurrent (forkIO)
@@ -246,24 +247,34 @@ renderFlakeInstallableExpression flakeVar attr =
         ++ "flake = "
         ++ flakeVar
         ++ "; "
-        ++ "attrPath = "
-        ++ renderNixStringList segments
-        ++ "; "
-        ++ "resolve = set: builtins.foldl' (acc: name: if acc ? value && builtins.isAttrs acc.value && builtins.hasAttr name acc.value then { value = acc.value.${name}; } else { }) { value = set; } attrPath; "
-        ++ "top = resolve flake; "
         ++ "system = "
         ++ nixString replSystem
         ++ "; "
-        ++ "packages = if flake ? packages && flake.packages ? ${system} then resolve flake.packages.${system} else { }; "
-        ++ "legacyPackages = if flake ? legacyPackages && flake.legacyPackages ? ${system} then resolve flake.legacyPackages.${system} else { }; "
+        ++ "resolvePath = path: set: builtins.foldl' (acc: name: if acc ? value && builtins.isAttrs acc.value && builtins.hasAttr name acc.value then { value = acc.value.${name}; } else { }) { value = set; } path; "
+        ++ "pkgSet = if flake ? packages && flake.packages ? ${system} then flake.packages.${system} else { }; "
+        ++ "legacySet = if flake ? legacyPackages && flake.legacyPackages ? ${system} then flake.legacyPackages.${system} else { }; "
+        ++ "firstMatch = path: let top = resolvePath path flake; pkgs = resolvePath path pkgSet; legacy = resolvePath path legacySet; in if top ? value then top else if pkgs ? value then pkgs else legacy; "
+        ++ "mergeRoot = rootKey: let top = resolvePath [ rootKey ] flake; pkgs = resolvePath [ rootKey ] pkgSet; mergedTop = if top ? value && pkgs ? value && builtins.isAttrs top.value && builtins.isAttrs pkgs.value then { value = pkgs.value // top.value; } else if top ? value then top else pkgs; in if mergedTop ? value then mergedTop else resolvePath [ rootKey ] legacySet; "
+        ++ lookupBinding
         ++ "in "
-        ++ "if top ? value then top.value "
-        ++ "else if packages ? value then packages.value "
-        ++ "else if legacyPackages ? value then legacyPackages.value "
+        ++ "if found ? value then found.value "
         ++ "else builtins.throw "
         ++ nixString ("flake output attribute " ++ attr ++ " not found")
   where
     segments = attrSegments attr
+    lookupBinding = case segments of
+        ["pointy"] ->
+            "found = let primary = mergeRoot \"pointy\"; in if primary ? value then primary else mergeRoot \"trotter\"; "
+        "pointy" : rest ->
+            "found = let primary = firstMatch "
+                ++ renderNixStringList segments
+                ++ "; in if primary ? value then primary else firstMatch "
+                ++ renderNixStringList ("trotter" : rest)
+                ++ "; "
+        _ ->
+            "found = firstMatch "
+                ++ renderNixStringList segments
+                ++ "; "
 
 attrSegments :: String -> [String]
 attrSegments attr = filter (not . null) $ splitOn '.' withoutHash

@@ -20,7 +20,7 @@ module Handlers.RunStep (
 
 import Bisect (bisectBatch)
 import BuildLog (LogAccess (..), ResolvedLog (..), lastMeaningfulLine, mirrorBuildLog, resolveBuildLog, validPaths)
-import BuildRunner (BuildKey (..), JobComment (..), JobId (..), SlurmJob (..), StepRequirements (..), buildKeyForOutPath, cancel, decodeJobComment, encodeJobComment, isDerivationPath, isRunningState, queryJobIds, querySlurmJobs, realiseCommand, runningJobNames, submitAndWait, submitJob, waitForCompletion)
+import BuildRunner (BuildKey (..), JobComment (..), JobId (..), SlurmJob (..), StepRequirements (..), buildKeyForOutPath, cancel, decodeJobComment, defaultStepRequirements, encodeJobComment, isDerivationPath, isRunningState, queryJobIds, querySlurmJobs, realiseCommand, runningJobNames, submitAndWait, submitJob, waitForCompletion)
 import Certificates (friendlyEvalError, renderIdList)
 import ClusterBus (buildingSteps, clearBuildRequest, markQueued, requestBuild, requestStop, stopRequested, takeStopRequest)
 import ColdRefusal (clearColdRefusals, recordColdRefusal)
@@ -700,9 +700,19 @@ getExtrasRequirements ctx eid = do
 
 getStepRequirements :: (Eval :> es) => ReadRepoContext -> Int -> ExceptT String (Eff es) StepRequirements
 getStepRequirements ctx eid = do
-    let attr = "#pointy.steps." ++ show eid ++ ".requirements"
-    output <- runNixEvalJsonInRepo ctx attr
-    decodeAndValidateRequirements attr output
+    let stepPath = "#pointy.steps." ++ show eid
+        attr = stepPath ++ ".requirements"
+    result <- lift $ runExceptT $ runNixEvalJsonInRepo ctx attr
+    case result of
+        Right output -> decodeAndValidateRequirements attr output
+        Left _ -> do
+            kindOutput <- runNixEvalJsonApplyInRepo ctx stepKindExpression stepPath
+            case eitherDecodeStrict' kindOutput of
+                Left err -> throwError $ "Failed to infer requirements for " ++ stepPath ++ ": " ++ err
+                Right kind -> return (defaultStepRequirements kind)
+  where
+    stepKindExpression =
+        "s: let cfg = s.config.pointy or s.config.trotter or { }; ks = builtins.attrNames cfg; in s.def.type or (if ks == [ ] then \"\" else builtins.head ks)"
 
 decodeAndValidateRequirements :: String -> ByteString -> ExceptT String (Eff es) StepRequirements
 decodeAndValidateRequirements attr output = do
@@ -732,9 +742,6 @@ stepInputsNixDefs =
     , "      ++ builtins.concatMap stepRefsOf (builtins.attrValues value)"
     , "    else if builtins.isList value then builtins.concatMap stepRefsOf value"
     , "    else [ ];"
-    , "  inputsOf = id:"
-    , "    let upstream = steps.${id}.dependencies or [ ];"
-    , "    in builtins.filter (ref: builtins.elem ref upstream) (stepRefsOf (steps.${id}.def.args or { }));"
     ]
 
 getInputGraph :: (Eval :> es, IOE :> es) => IO Bool -> ReadRepoContext -> Int -> ExceptT String (Eff es) (Map.Map Int [Int])
@@ -743,7 +750,7 @@ getInputGraph halted ctx root = do
     if stop
         then return Map.empty
         else do
-            output <- runNixEvalJsonApplyInRepo ctx expression "#pointy.steps"
+            output <- runNixEvalJsonApplyInRepo ctx expression "#pointy"
             entries <-
                 either (throwError . (("Failed to decode the steps upstream of step " ++ show root ++ ": ") ++)) pure $
                     eitherDecodeStrict' output
@@ -751,11 +758,23 @@ getInputGraph halted ctx root = do
   where
     expression =
         unlines $
-            [ "steps:"
+            [ "pointy:"
             , "let"
+            , "  steps = pointy.steps;"
+            , "  stepDefs = pointy.stepDefs or { };"
+            , "  stepDeps = pointy.dependencies or { };"
             ]
                 ++ stepInputsNixDefs
-                ++ [ "  closure = builtins.genericClosure {"
+                ++ [ "  inputsOf = id:"
+                   , "    let"
+                   , "      def = steps.${id}.def or stepDefs.${id} or { };"
+                   , "      refs = stepRefsOf (def.args or { });"
+                   , "      upstream ="
+                   , "        if steps.${id} ? dependencies then steps.${id}.dependencies"
+                   , "        else if stepDeps ? ${id} then map toString stepDeps.${id}"
+                   , "        else builtins.filter (ref: steps ? ${ref}) refs;"
+                   , "    in builtins.filter (ref: builtins.elem ref upstream) refs;"
+                   , "  closure = builtins.genericClosure {"
                    , "    startSet = [ { key = \"" ++ show root ++ "\"; } ];"
                    , "    operator = entry: map (id: { key = id; }) (inputsOf entry.key);"
                    , "  };"

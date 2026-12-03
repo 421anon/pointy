@@ -5,6 +5,7 @@
 module BuildRunner (
     BuildState (..),
     StepRequirements (..),
+    defaultStepRequirements,
     BuildKey (..),
     JobId (..),
     SlurmJob (..),
@@ -64,6 +65,20 @@ instance FromJSON StepRequirements where
             <*> obj .: "cpu"
             <*> obj .: "ior"
             <*> obj .: "iow"
+
+defaultStepRequirements :: T.Text -> StepRequirements
+defaultStepRequirements kind =
+    case lookup kind defaultStepRequirementsByKind of
+        Just requirements -> requirements
+        Nothing -> StepRequirements{ram = "8G", cpu = 4, ior = "0", iow = "0"}
+
+defaultStepRequirementsByKind :: [(T.Text, StepRequirements)]
+defaultStepRequirementsByKind =
+    [ ("alignment", StepRequirements{ram = "32G", cpu = 30, ior = "0", iow = "0"})
+    , ("alignmentCustomIndex", StepRequirements{ram = "32G", cpu = 30, ior = "0", iow = "0"})
+    , ("fastqc", StepRequirements{ram = "4G", cpu = 30, ior = "0", iow = "0"})
+    , ("duckdb", StepRequirements{ram = "48G", cpu = 4, ior = "0", iow = "0"})
+    ]
 
 data BuildState = BRunning | BSucceeded | BFailed | BAbsent deriving (Eq, Show)
 

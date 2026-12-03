@@ -2,14 +2,17 @@
 
 module Main (main) where
 
+import BuildRunner (StepRequirements (..), defaultStepRequirements)
 import Certificates (friendlyEvalError)
 import Control.Monad (unless)
 import Data.Aeson (Value (..), eitherDecodeStrict', encode, object, (.=))
 import qualified Data.Aeson.Key as AK
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString.Lazy as LBS
+import Data.List (isInfixOf)
 import qualified Data.Vector as V
 import Data.Text (Text)
+import NixEvaluator.NixRepl (renderFlakeInstallableExpression)
 import StepConfigCompat (discoverTemplatesObject, normalizeStepConfigBytes, normalizeStepConfigValue)
 
 main :: IO ()
@@ -17,6 +20,8 @@ main = do
     testLegacyNormalization
     testV4Passthrough
     testFriendlyEvalError
+    testDefaultStepRequirements
+    testTrotterInstallableFallback
 
 testLegacyNormalization :: IO ()
 testLegacyNormalization = do
@@ -104,6 +109,30 @@ testFriendlyEvalError = do
     let raw = "stderr: error: opening file \"/root/src/pointy-lang\": Permission denied"
         msg = friendlyEvalError "Cannot evaluate step configuration at this revision" raw
     assertBool "permission denied path is summarized cleanly" (msg == "Cannot evaluate step configuration at this revision: This revision references an inaccessible local path (/root/src/pointy-lang) and cannot be evaluated on the server.")
+
+testDefaultStepRequirements :: IO ()
+testDefaultStepRequirements = do
+    assertBool
+        "alignment default gives 30 CPUs and 32G RAM"
+        (defaultStepRequirements "alignment" == StepRequirements{ram = "32G", cpu = 30, ior = "0", iow = "0"})
+    assertBool
+        "duckdb default gives 4 CPUs and 48G RAM"
+        (defaultStepRequirements "duckdb" == StepRequirements{ram = "48G", cpu = 4, ior = "0", iow = "0"})
+    assertBool
+        "fastqc default gives 30 CPUs and 4G RAM"
+        (defaultStepRequirements "fastqc" == StepRequirements{ram = "4G", cpu = 30, ior = "0", iow = "0"})
+    assertBool
+        "fallback default gives 4 CPUs and 8G RAM"
+        (defaultStepRequirements "script" == StepRequirements{ram = "8G", cpu = 4, ior = "0", iow = "0"})
+
+testTrotterInstallableFallback :: IO ()
+testTrotterInstallableFallback = do
+    let rootExpr = renderFlakeInstallableExpression "flake1" "#pointy"
+        subExpr = renderFlakeInstallableExpression "flake1" "#pointy.steps.517.outPath"
+        otherExpr = renderFlakeInstallableExpression "flake1" "#checks.foo"
+    assertBool "root #pointy merges packages and falls back to trotter" ("mergeRoot \"pointy\"" `isInfixOf` rootExpr && "mergeRoot \"trotter\"" `isInfixOf` rootExpr)
+    assertBool "subpath falls back from pointy to trotter" ("\"trotter\"" `isInfixOf` subExpr && "\"517\"" `isInfixOf` subExpr)
+    assertBool "non-pointy attr preserves original missing error" ("flake output attribute #checks.foo not found" `isInfixOf` otherExpr && not ("\"trotter\"" `isInfixOf` otherExpr))
 
 assertField :: AK.Key -> Value -> Value -> IO ()
 assertField key expected (Object obj) =

@@ -541,7 +541,7 @@ stepReviews ctx stepIds = do
     pure $ Map.mapMaybe listToMaybe $ Map.fromList $ zip stepIds (looked :: [[Maybe Review]])
   where
     reviewOfExistingStep =
-        "if builtins.hasAttr name steps then [ (let step = steps.${name}.def; in if (step.reviewedRevision or null) != null then { inherit (step) reviewedRevision; reviewedBy = step.reviewedBy or \"\"; reviewComments = step.reviewComments or \"\"; } else null) ] else []"
+        "if builtins.hasAttr name steps then [ (let step = steps.${name}.def or {}; in if (step.reviewedRevision or null) != null then { inherit (step) reviewedRevision; reviewedBy = step.reviewedBy or \"\"; reviewComments = step.reviewComments or \"\"; } else null) ] else []"
 
 readableStepReviews :: (RepoContext ctx, Eval :> es) => ctx -> [Int] -> ExceptT String (Eff es) StepReviews
 readableStepReviews ctx stepIds =
