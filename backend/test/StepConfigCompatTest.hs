@@ -2,8 +2,9 @@
 
 module Main (main) where
 
-import BuildRunner (StepRequirements (..), defaultStepRequirements)
+import BuildRunner (StepRequirements (..), defaultStepRequirements, effectiveRam, requirementSlurmArgs)
 import Certificates (friendlyEvalError)
+import Config (SlurmConfig (..))
 import Control.Monad (unless)
 import Data.Aeson (Value (..), eitherDecodeStrict', encode, object, (.=))
 import qualified Data.Aeson.Key as AK
@@ -21,6 +22,7 @@ main = do
     testV4Passthrough
     testFriendlyEvalError
     testDefaultStepRequirements
+    testZeroRamDefaultsTo1G
     testTrotterInstallableFallback
 
 testLegacyNormalization :: IO ()
@@ -124,6 +126,15 @@ testDefaultStepRequirements = do
     assertBool
         "fallback default gives 4 CPUs and 8G RAM"
         (defaultStepRequirements "script" == StepRequirements{ram = "8G", cpu = 4, ior = "0", iow = "0"})
+
+testZeroRamDefaultsTo1G :: IO ()
+testZeroRamDefaultsTo1G = do
+    let req = StepRequirements{ram = "0", cpu = 1, ior = "0", iow = "0"}
+        slurm = SlurmConfig{slurmPartition = "pointy", slurmAccount = Nothing, slurmTimeLimit = Nothing, slurmExtra = [], slurmEnforcement = "full"}
+        args = requirementSlurmArgs slurm req
+    assertBool "effectiveRam maps 0 to 1G" (effectiveRam req == "1G")
+    assertBool "slurm args pass --mem=1G instead of --mem=0" ("--mem=1G" `elem` args && not ("--mem=0" `elem` args))
+    assertBool "export passes POINTY_REQ_RAM=1G" ("--export=POINTY_REQ_CPU=1,POINTY_REQ_RAM=1G,POINTY_REQ_IOR=0,POINTY_REQ_IOW=0" `elem` args)
 
 testTrotterInstallableFallback :: IO ()
 testTrotterInstallableFallback = do

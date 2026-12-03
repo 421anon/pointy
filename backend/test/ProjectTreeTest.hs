@@ -362,9 +362,9 @@ convertedProjects =
                 , "validationErrors" .= ([] :: [String])
                 , "children" .= [projectChild 2 False (Number 0), projectChild 3 False Null, projectChild 10 True Null]
                 ]
-        , "2" .= project 2 ["children" .= [stepChild 156 False (Number 2), stepChild 60 True Null]]
-        , "3" .= project 3 ["children" .= ([] :: [Value])]
-        , "10" .= project 10 ["children" .= ([] :: [Value])]
+        , "2" .= project 2 ["preset" .= Null, "templates" .= Null, "children" .= [stepChild 156 False (Number 2), stepChild 60 True Null]]
+        , "3" .= project 3 ["preset" .= Null, "templates" .= Null, "children" .= ([] :: [Value])]
+        , "10" .= project 10 ["preset" .= Null, "templates" .= Null, "children" .= ([] :: [Value])]
         ]
 
 currentProjects :: Value

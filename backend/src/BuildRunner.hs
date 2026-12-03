@@ -6,6 +6,8 @@ module BuildRunner (
     BuildState (..),
     StepRequirements (..),
     defaultStepRequirements,
+    effectiveRam,
+    requirementSlurmArgs,
     BuildKey (..),
     JobId (..),
     SlurmJob (..),
@@ -298,19 +300,27 @@ requirementSlurmArgs slurm requirements =
         ++ [ "--export=POINTY_REQ_CPU="
                 ++ show (cpu requirements)
                 ++ ",POINTY_REQ_RAM="
-                ++ T.unpack (ram requirements)
+                ++ ramValue
                 ++ ",POINTY_REQ_IOR="
                 ++ T.unpack (ior requirements)
                 ++ ",POINTY_REQ_IOW="
                 ++ T.unpack (iow requirements)
            ]
+  where
+    ramValue = T.unpack (effectiveRam requirements)
 
 enforcedResourceArgs :: SlurmConfig -> StepRequirements -> [String]
 enforcedResourceArgs slurm requirements
     | slurmEnforcement slurm == "metadata-only" = []
     | otherwise = ["--cpus-per-task=" ++ show (cpu requirements)] ++ memArg
   where
-    memArg = ["--mem=" ++ T.unpack (ram requirements) | not (T.null (ram requirements))]
+    ramValue = T.unpack (effectiveRam requirements)
+    memArg = ["--mem=" ++ ramValue | not (null ramValue)]
+
+effectiveRam :: StepRequirements -> T.Text
+effectiveRam requirements
+    | T.strip (ram requirements) == "0" = "1G"
+    | otherwise = ram requirements
 
 slurmArgs :: SlurmConfig -> [String]
 slurmArgs slurm =

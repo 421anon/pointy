@@ -402,8 +402,15 @@ normalizeProjects projects = projects
 
 normalizeProject :: Value -> Value
 normalizeProject project = case legacySteps project of
-    Just (fields, steps) -> Object (KeyMap.insert "children" (Array (V.map stepChild steps)) (foldr KeyMap.delete fields ["steps", "hidden", "sortKey"]))
+    Just (fields, steps) ->
+        Object $
+            insertDefault "preset" Null $
+                insertDefault "templates" Null $
+                    KeyMap.insert "children" (Array (V.map stepChild steps)) (foldr KeyMap.delete fields ["steps", "hidden", "sortKey"])
     Nothing -> project
+  where
+    insertDefault key value obj =
+        if KeyMap.member key obj then obj else KeyMap.insert key value obj
 
 legacySteps :: Value -> Maybe (Object, V.Vector Value)
 legacySteps (Object fields)
