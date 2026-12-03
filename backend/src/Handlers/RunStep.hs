@@ -21,7 +21,7 @@ module Handlers.RunStep (
 import Bisect (bisectBatch)
 import BuildLog (LogAccess (..), ResolvedLog (..), lastMeaningfulLine, mirrorBuildLog, resolveBuildLog, validPaths)
 import BuildRunner (BuildKey (..), JobComment (..), JobId (..), SlurmJob (..), StepRequirements (..), buildKeyForOutPath, cancel, decodeJobComment, encodeJobComment, isDerivationPath, isRunningState, queryJobIds, querySlurmJobs, realiseCommand, runningJobNames, submitAndWait, submitJob, waitForCompletion)
-import Certificates (renderIdList)
+import Certificates (friendlyEvalError, renderIdList)
 import ClusterBus (buildingSteps, clearBuildRequest, markQueued, requestBuild, requestStop, stopRequested, takeStopRequest)
 import ColdRefusal (clearColdRefusals, recordColdRefusal)
 import Control.Applicative ((<|>))
@@ -80,7 +80,7 @@ runStepSync eid commit = do
 
         let ctx = ReadRepoContext repoPath targetCommit
             halted = stopRequested eid
-        outcomes <- ExceptT $ trackBuild eid (T.pack targetCommit) $ runExceptT $ do
+        outcomeResult <- lift $ trackBuild eid (T.pack targetCommit) $ runExceptT $ do
             _ <- liftIO $ takeStopRequest eid
             graph <- getInputGraph halted ctx eid
             stepIds <- liftEither $ topoOrder graph
@@ -89,9 +89,15 @@ runStepSync eid commit = do
             stopped <- liftIO $ takeStopRequest eid
             when stopped $ lift $ mapM_ cancel [buildKey | Just (Enqueued _ _ buildKey _ _) <- [Map.lookup eid submitted]]
             return submitted
-        unless (Map.member eid outcomes) $ lift $ broadcastStatusForStepProjects eid (T.pack targetCommit) Nothing
-        liftIO $ rootCertificates [certificate | AlreadyCertified certificate <- Map.elems outcomes]
-        liftIO $ mapConcurrently_ (runAppEffects . finishStep ctx) (Map.toList outcomes)
+        case outcomeResult of
+            Left err -> do
+                let friendly = friendlyEvalError "" err
+                lift $ broadcastKnownStepStatus eid (T.pack targetCommit) ("failure", Just (T.pack friendly))
+                throwError friendly
+            Right outcomes -> do
+                unless (Map.member eid outcomes) $ lift $ broadcastStatusForStepProjects eid (T.pack targetCommit) Nothing
+                liftIO $ rootCertificates [certificate | AlreadyCertified certificate <- Map.elems outcomes]
+                liftIO $ mapConcurrently_ (runAppEffects . finishStep ctx) (Map.toList outcomes)
 
     case result of
         Left err -> liftIO $ putStrLn $ "runStepAsync error: " ++ err

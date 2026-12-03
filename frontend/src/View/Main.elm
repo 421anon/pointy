@@ -19,7 +19,7 @@ import Html.Keyed
 import Json.Decode as Decode
 import Maybe.Extra as Maybe
 import Model.Core as Model exposing (Model)
-import Model.Lenses exposing (areaCapture, artifactComparison, artifactStatusAvailability, artifactStatusFor, artifactTableContent, artifactTableFor, currentProject, name, shownArtifactTitle, stepRecordById, toasts)
+import Model.Lenses exposing (areaCapture, artifactBuildError, artifactComparison, artifactStatusAvailability, artifactStatusFor, artifactTableContent, artifactTableFor, currentProject, name, shownArtifactTitle, stepRecordById, toasts)
 import Model.Lib as Lib
 import Model.Shadow exposing (StepConfigEntry)
 import Model.TableSpec as TableSpec
@@ -130,6 +130,10 @@ viewArtifact model artifact =
         isBuilding =
             (Dict.get artifact.stepId (Model.getPendingBuilds model) |> Maybe.map .revision) == Just artifact.commit
 
+        mBuildError =
+            try (artifactStatusFor artifact << artifactBuildError) model
+                |> Maybe.join
+
         mNewerBuilt =
             newerArtifactRevision model artifact
                 |> Maybe.filter .built
@@ -164,10 +168,31 @@ viewArtifact model artifact =
                             []
 
                 Success Model.ArtifactNotBuilt ->
+                    let
+                        hasBuildError =
+                            not isBuilding && Maybe.isJust mBuildError
+
+                        buildLabel =
+                            if Maybe.isJust mBuildError then
+                                "Retry build"
+
+                            else
+                                "Build"
+                    in
                     viewArtifactState
-                        { title = "Artifact not built"
-                        , message = "The artifact at revision " ++ String.left 12 artifact.commit ++ " is not built."
-                        , isError = False
+                        { title =
+                            if hasBuildError then
+                                "Build failed"
+
+                            else
+                                "Artifact not built"
+                        , message =
+                            if isBuilding then
+                                "Building the artifact at revision " ++ String.left 12 artifact.commit ++ "…"
+
+                            else
+                                Maybe.withDefault ("The artifact at revision " ++ String.left 12 artifact.commit ++ " is not built.") mBuildError
+                        , isError = hasBuildError
                         , actions =
                             [ if isBuilding then
                                 Html.button
@@ -186,7 +211,7 @@ viewArtifact model artifact =
                                     , Html.Events.onClick (Actions.buildArtifactRevision artifact)
                                     ]
                                     [ iconCustom True "play_arrow" [ Html.Attributes.attribute "aria-hidden" "true" ]
-                                    , Html.text "Build"
+                                    , Html.text buildLabel
                                     ]
                             , Html.viewMaybe
                                 (\newer ->

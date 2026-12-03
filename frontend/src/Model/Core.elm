@@ -2329,6 +2329,7 @@ type ArtifactAvailability
 type alias ArtifactStatus =
     { artifact : Route.ArtifactParams
     , availability : ApiData ArtifactAvailability
+    , buildError : Maybe String
     }
 
 

@@ -2556,7 +2556,7 @@ updateDelimitedGrid recordId path =
 
 loadArtifactStatus : Route.ArtifactParams -> Flow Model ()
 loadArtifactStatus artifact =
-    Flow.setAll artifactStatus (Just { artifact = artifact, availability = NotAsked })
+    Flow.setAll artifactStatus (Just { artifact = artifact, availability = NotAsked, buildError = Nothing })
         |> Flow.seq
             (callApi (artifactStatusFor artifact << artifactStatusAvailability)
                 (Api.fetchArtifactStatus artifact.stepId artifact.commit artifact.path)
@@ -2575,6 +2575,7 @@ loadArtifactStatus artifact =
 buildArtifactRevision : Route.ArtifactParams -> Flow Model ()
 buildArtifactRevision artifact =
     Flow.setAll artifactTable Nothing
+        |> Flow.seq (Flow.setAll (artifactStatusFor artifact << artifactBuildError) Nothing)
         |> Flow.seq (Flow.over pendingBuilds (Dict.insert artifact.stepId { revision = artifact.commit, kind = Model.BuildForArtifact }))
         |> Flow.seq (Flow.over openColdInputs (Set.remove artifact.stepId))
         |> Flow.seq (clearStepDetails artifact.stepId (Just artifact.commit))
@@ -2582,8 +2583,13 @@ buildArtifactRevision artifact =
         |> FlowError.foldResult
             (always (Flow.pure ()))
             (\error ->
+                let
+                    message =
+                        Http.errorMessage error
+                in
                 Flow.over pendingBuilds (Dict.remove artifact.stepId)
-                    |> Flow.seq (addToast False (Http.errorMessage error))
+                    |> Flow.seq (Flow.setAll (artifactStatusFor artifact << artifactBuildError) (Just message))
+                    |> Flow.seq (addToast False message)
             )
 
 
@@ -5870,14 +5876,12 @@ settlePendingBuild snapshotCommit stepId status_ =
                 (\model ->
                     case Dict.get stepId (Model.getPendingBuilds model) of
                         Just pending ->
-                            Flow.over pendingBuilds (Dict.remove stepId)
-                                |> Flow.seq
-                                    (if pending.revision == snapshotCommit then
-                                        settlePendingBuildFor pending.kind stepId status_
+                            if pending.revision == snapshotCommit then
+                                Flow.over pendingBuilds (Dict.remove stepId)
+                                    |> Flow.seq (settlePendingBuildFor pending.kind stepId status_)
 
-                                     else
-                                        Flow.pure ()
-                                    )
+                            else
+                                Flow.pure ()
 
                         Nothing ->
                             Flow.pure ()
@@ -5907,11 +5911,16 @@ settlePendingBuildFor : Model.PendingBuildKind -> Int -> Status -> Flow Model ()
 settlePendingBuildFor kind stepId status_ =
     case status_ of
         StatusInputsCold mError ->
+            let
+                message =
+                    Maybe.withDefault "This step reads files frozen in cold storage. Click its blue status dot to rewarm them." mError
+            in
             Flow.over stepStatusHooks (Dict.remove stepId)
                 |> Flow.seq
-                    (addToast False
-                        (Maybe.withDefault "This step reads files frozen in cold storage. Click its blue status dot to rewarm them." mError)
+                    (Flow.when (kind == Model.BuildForArtifact)
+                        (recordArtifactBuildError stepId message)
                     )
+                |> Flow.seq (addToast False message)
 
         _ ->
             case kind of
@@ -5946,6 +5955,12 @@ settleReviewedBuild status_ =
             Flow.pure ()
 
 
+recordArtifactBuildError : Int -> String -> Flow Model ()
+recordArtifactBuildError stepId message =
+    Flow.whenHas (stepArtifact stepId)
+        (\artifact -> Flow.setAll (artifactStatusFor artifact << artifactBuildError) (Just message))
+
+
 settleArtifactBuild : Int -> Status -> Flow Model ()
 settleArtifactBuild stepId status_ =
     case status_ of
@@ -5957,11 +5972,13 @@ settleArtifactBuild stepId status_ =
                 )
                 |> Flow.seq (addToast True "The artifact at this revision is built.")
 
-        StatusFailure (Just error) ->
-            addToast False ("Building this revision failed: " ++ error)
-
-        StatusFailure Nothing ->
-            addToast False "Building this revision failed."
+        StatusFailure mError ->
+            let
+                message =
+                    Maybe.unwrap "Building this revision failed." ((++) "Building this revision failed: ") mError
+            in
+            recordArtifactBuildError stepId message
+                |> Flow.seq (addToast False message)
 
         StatusCertificationFailed mError ->
             Flow.whenHas (stepArtifact stepId)

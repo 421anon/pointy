@@ -879,6 +879,11 @@ artifactStatusAvailability =
     lens ".availability" .availability (\status_ availability -> { status_ | availability = availability })
 
 
+artifactBuildError : Lens ls Model.ArtifactStatus (Maybe String) x y
+artifactBuildError =
+    lens ".buildError" .buildError (\status_ buildError -> { status_ | buildError = buildError })
+
+
 artifactTable : Lens ls Model (Maybe Model.ArtifactTable) x y
 artifactTable =
     lens ".artifactTable" Model.getArtifactTable (\(Model m) table -> Model { m | artifactTable = table })
