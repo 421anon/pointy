@@ -22,6 +22,7 @@ module ProjectTree (
     applyTreeOps,
 ) where
 
+import Compat (legacyStepsEntries, normalizeLegacyStepsProject, normalizeLegacyStepsProjects)
 import Control.Monad (foldM)
 import Data.Aeson (FromJSON (..), Object, ToJSON (..), Value (..), object, toJSON, withObject, (.:), (.:?), (.=))
 import qualified Data.Aeson.Key as Key
@@ -33,7 +34,7 @@ import Data.Foldable (asum)
 import Data.List (intercalate, sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
+import Data.Maybe (catMaybes, isJust, mapMaybe)
 import Data.Scientific (toBoundedInteger)
 import Data.Set (Set)
 import qualified Data.Set as Set
@@ -392,57 +393,13 @@ applyTreeOps state ops = do
         | otherwise = fileObject file
 
 normalizeProjects :: Value -> Value
-normalizeProjects (Object projects)
-    | any (isJust . legacySteps) projects = Object (withRoot (KeyMap.map normalizeProject projects))
-  where
-    withRoot normalized
-        | KeyMap.member "0" projects = normalized
-        | otherwise = KeyMap.insert "0" (legacyRoot projects) normalized
-normalizeProjects projects = projects
+normalizeProjects = normalizeLegacyStepsProjects
 
 normalizeProject :: Value -> Value
-normalizeProject project = case legacySteps project of
-    Just (fields, steps) ->
-        Object $
-            insertDefault "preset" Null $
-                insertDefault "templates" Null $
-                    KeyMap.insert "children" (Array (V.map stepChild steps)) (foldr KeyMap.delete fields ["steps", "hidden", "sortKey"])
-    Nothing -> project
-  where
-    insertDefault key value obj =
-        if KeyMap.member key obj then obj else KeyMap.insert key value obj
+normalizeProject = normalizeLegacyStepsProject
 
 legacySteps :: Value -> Maybe (Object, V.Vector Value)
-legacySteps (Object fields)
-    | not (KeyMap.member "children" fields)
-    , Just (Array steps) <- KeyMap.lookup "steps" fields =
-        Just (fields, steps)
-legacySteps _ = Nothing
-
-stepChild :: Value -> Value
-stepChild step = object ["step" .= withStepId step]
-  where
-    withStepId (Object entry)
-        | Just (Object def) <- KeyMap.lookup "def" entry
-        , Just stepId <- KeyMap.lookup "id" def =
-            Object (KeyMap.insert "id" stepId entry)
-    withStepId entry = entry
-
-legacyRoot :: Object -> Value
-legacyRoot projects =
-    object
-        [ "id" .= (0 :: Int)
-        , "name" .= ("Home" :: Text)
-        , "preset" .= Null
-        , "templates" .= ([] :: [Text])
-        , "validationErrors" .= ([] :: [Text])
-        , "children" .= map rootEntry (sortOn fst [(projectId, project) | (key, project) <- KeyMap.toList projects, Just projectId <- [readMaybe (Key.toString key)]])
-        ]
-  where
-    rootEntry (projectId, project) =
-        object ["project" .= object ["id" .= (projectId :: Int), "hidden" .= former "hidden" (Bool False) project, "sortKey" .= former "sortKey" Null project]]
-    former key fallback (Object fields) = fromMaybe fallback (KeyMap.lookup key fields)
-    former _ fallback _ = fallback
+legacySteps = legacyStepsEntries
 
 stepEntries :: String -> String
 stepEntries project =

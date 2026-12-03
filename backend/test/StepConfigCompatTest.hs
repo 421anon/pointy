@@ -4,6 +4,16 @@ module Main (main) where
 
 import BuildRunner (StepRequirements (..), defaultStepRequirements, effectiveRam, requirementSlurmArgs)
 import Certificates (friendlyEvalError)
+import Compat (
+    LegacyStepRequirements (..),
+    clampZeroSlurmRamToMinimum,
+    defaultStepRequirementsForLegacyKind,
+    legacyInputGraphStepClosureNixExpr,
+    legacyStepKindNixExpr,
+    legacyStepReviewDefNixExpr,
+    normalizeLegacyStepsProject,
+    normalizeLegacyStepsProjects,
+ )
 import Config (SlurmConfig (..))
 import Control.Monad (unless)
 import Data.Aeson (Value (..), eitherDecodeStrict', encode, object, (.=))
@@ -11,6 +21,7 @@ import qualified Data.Aeson.Key as AK
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString.Lazy as LBS
 import Data.List (isInfixOf)
+import Data.Maybe (fromMaybe)
 import qualified Data.Vector as V
 import Data.Text (Text)
 import NixEvaluator.NixRepl (renderFlakeInstallableExpression)
@@ -24,6 +35,8 @@ main = do
     testDefaultStepRequirements
     testZeroRamDefaultsTo1G
     testTrotterInstallableFallback
+    testLegacyCompatExpressions
+    testLegacyProjectTemplateDefaults
 
 testLegacyNormalization :: IO ()
 testLegacyNormalization = do
@@ -144,6 +157,30 @@ testTrotterInstallableFallback = do
     assertBool "root #pointy merges packages and falls back to trotter" ("mergeRoot \"pointy\"" `isInfixOf` rootExpr && "mergeRoot \"trotter\"" `isInfixOf` rootExpr)
     assertBool "subpath falls back from pointy to trotter" ("\"trotter\"" `isInfixOf` subExpr && "\"517\"" `isInfixOf` subExpr)
     assertBool "non-pointy attr preserves original missing error" ("flake output attribute #checks.foo not found" `isInfixOf` otherExpr && not ("\"trotter\"" `isInfixOf` otherExpr))
+
+testLegacyCompatExpressions :: IO ()
+testLegacyCompatExpressions = do
+    let closureExpr = legacyInputGraphStepClosureNixExpr ["  stepRefsOf = _: [];"] 503
+    assertBool
+        "Compat kind helper matches BuildRunner defaults"
+        (defaultStepRequirementsForLegacyKind "duckdb" == LegacyStepRequirements{legacyReqRam = "48G", legacyReqCpu = 4, legacyReqIor = "0", legacyReqIow = "0"})
+    assertBool "clampZeroSlurmRamToMinimum clamps 0 to 1G" (clampZeroSlurmRamToMinimum " 0 " == "1G")
+    assertBool "legacyStepKindNixExpr checks pointy and trotter config" ("s.config.trotter" `isInfixOf` legacyStepKindNixExpr)
+    assertBool "legacyInputGraphStepClosureNixExpr supports split-root stepDefs and dependencies" ("pointy.stepDefs" `isInfixOf` closureExpr && "pointy.dependencies" `isInfixOf` closureExpr)
+    assertBool "legacyStepReviewDefNixExpr tolerates missing .def" (".def or {}" `isInfixOf` legacyStepReviewDefNixExpr)
+
+testLegacyProjectTemplateDefaults :: IO ()
+testLegacyProjectTemplateDefaults = do
+    let bareLegacy = object ["name" .= ("2025" :: Text), "steps" .= Array V.empty]
+        nullLegacy = object ["name" .= ("2025" :: Text), "preset" .= Null, "templates" .= Null, "steps" .= Array V.empty]
+        normalizedBare = normalizeLegacyStepsProject bareLegacy
+        normalizedNull = normalizeLegacyStepsProject nullLegacy
+        normalizedMap = normalizeLegacyStepsProjects (object ["2" .= bareLegacy])
+    assertField "preset" Null normalizedBare
+    assertField "templates" (Array V.empty) normalizedBare
+    assertField "preset" Null normalizedNull
+    assertField "templates" (Array V.empty) normalizedNull
+    assertField "templates" (Array V.empty) (case normalizedMap of Object obj -> fromMaybe Null (KM.lookup "2" obj); other -> other)
 
 assertField :: AK.Key -> Value -> Value -> IO ()
 assertField key expected (Object obj) =

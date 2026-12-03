@@ -30,6 +30,7 @@ module BuildRunner (
     shellCommand,
 ) where
 
+import Compat (LegacyStepRequirements (..), clampZeroSlurmRamToMinimum, defaultStepRequirementsForLegacyKind)
 import Config (Config (..), SlurmConfig (..), loadConfig, resolveConfigPath)
 import Control.Monad (when)
 import Control.Monad.IO.Class (liftIO)
@@ -70,17 +71,14 @@ instance FromJSON StepRequirements where
 
 defaultStepRequirements :: T.Text -> StepRequirements
 defaultStepRequirements kind =
-    case lookup kind defaultStepRequirementsByKind of
-        Just requirements -> requirements
-        Nothing -> StepRequirements{ram = "8G", cpu = 4, ior = "0", iow = "0"}
-
-defaultStepRequirementsByKind :: [(T.Text, StepRequirements)]
-defaultStepRequirementsByKind =
-    [ ("alignment", StepRequirements{ram = "32G", cpu = 30, ior = "0", iow = "0"})
-    , ("alignmentCustomIndex", StepRequirements{ram = "32G", cpu = 30, ior = "0", iow = "0"})
-    , ("fastqc", StepRequirements{ram = "4G", cpu = 30, ior = "0", iow = "0"})
-    , ("duckdb", StepRequirements{ram = "48G", cpu = 4, ior = "0", iow = "0"})
-    ]
+    StepRequirements
+        { ram = legacyReqRam req
+        , cpu = legacyReqCpu req
+        , ior = legacyReqIor req
+        , iow = legacyReqIow req
+        }
+  where
+    req = defaultStepRequirementsForLegacyKind kind
 
 data BuildState = BRunning | BSucceeded | BFailed | BAbsent deriving (Eq, Show)
 
@@ -318,9 +316,7 @@ enforcedResourceArgs slurm requirements
     memArg = ["--mem=" ++ ramValue | not (null ramValue)]
 
 effectiveRam :: StepRequirements -> T.Text
-effectiveRam requirements
-    | T.strip (ram requirements) == "0" = "1G"
-    | otherwise = ram requirements
+effectiveRam = clampZeroSlurmRamToMinimum . ram
 
 slurmArgs :: SlurmConfig -> [String]
 slurmArgs slurm =

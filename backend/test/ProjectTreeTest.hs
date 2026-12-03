@@ -346,8 +346,8 @@ legacyProjects :: Value
 legacyProjects =
     object
         [ "2" .= project 2 ["hidden" .= False, "sortKey" .= Number 0, "steps" .= [legacyStep 156 False (Number 2), legacyStep 60 True Null]]
-        , "3" .= project 3 ["steps" .= ([] :: [Value])]
-        , "10" .= project 10 ["hidden" .= True, "sortKey" .= Null, "steps" .= ([] :: [Value])]
+        , "3" .= project 3 ["preset" .= ("ngs" :: String), "steps" .= ([] :: [Value])]
+        , "10" .= project 10 ["hidden" .= True, "sortKey" .= Null, "templates" .= ["script" :: String], "steps" .= ([] :: [Value])]
         ]
 
 convertedProjects :: Value
@@ -362,9 +362,9 @@ convertedProjects =
                 , "validationErrors" .= ([] :: [String])
                 , "children" .= [projectChild 2 False (Number 0), projectChild 3 False Null, projectChild 10 True Null]
                 ]
-        , "2" .= project 2 ["preset" .= Null, "templates" .= Null, "children" .= [stepChild 156 False (Number 2), stepChild 60 True Null]]
-        , "3" .= project 3 ["preset" .= Null, "templates" .= Null, "children" .= ([] :: [Value])]
-        , "10" .= project 10 ["preset" .= Null, "templates" .= Null, "children" .= ([] :: [Value])]
+        , "2" .= project 2 ["preset" .= Null, "templates" .= ([] :: [String]), "children" .= [stepChild 156 False (Number 2), stepChild 60 True Null]]
+        , "3" .= project 3 ["preset" .= ("ngs" :: String), "templates" .= Null, "children" .= ([] :: [Value])]
+        , "10" .= project 10 ["preset" .= Null, "templates" .= ["script" :: String], "children" .= ([] :: [Value])]
         ]
 
 currentProjects :: Value

@@ -21,6 +21,7 @@ import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
 import Control.Concurrent.STM (TQueue, atomically, newTQueueIO, readTQueue, writeTQueue)
 import Control.Exception (SomeException, catch, evaluate, try)
+import Compat (renderLegacyFlakeInstallableLookupNix)
 import Control.Monad (void)
 import Data.Aeson (Value (..), eitherDecodeStrict')
 import Data.ByteString (ByteString)
@@ -254,27 +255,13 @@ renderFlakeInstallableExpression flakeVar attr =
         ++ "pkgSet = if flake ? packages && flake.packages ? ${system} then flake.packages.${system} else { }; "
         ++ "legacySet = if flake ? legacyPackages && flake.legacyPackages ? ${system} then flake.legacyPackages.${system} else { }; "
         ++ "firstMatch = path: let top = resolvePath path flake; pkgs = resolvePath path pkgSet; legacy = resolvePath path legacySet; in if top ? value then top else if pkgs ? value then pkgs else legacy; "
-        ++ "mergeRoot = rootKey: let top = resolvePath [ rootKey ] flake; pkgs = resolvePath [ rootKey ] pkgSet; mergedTop = if top ? value && pkgs ? value && builtins.isAttrs top.value && builtins.isAttrs pkgs.value then { value = pkgs.value // top.value; } else if top ? value then top else pkgs; in if mergedTop ? value then mergedTop else resolvePath [ rootKey ] legacySet; "
-        ++ lookupBinding
+        ++ renderLegacyFlakeInstallableLookupNix renderNixStringList segments
         ++ "in "
         ++ "if found ? value then found.value "
         ++ "else builtins.throw "
         ++ nixString ("flake output attribute " ++ attr ++ " not found")
   where
     segments = attrSegments attr
-    lookupBinding = case segments of
-        ["pointy"] ->
-            "found = let primary = mergeRoot \"pointy\"; in if primary ? value then primary else mergeRoot \"trotter\"; "
-        "pointy" : rest ->
-            "found = let primary = firstMatch "
-                ++ renderNixStringList segments
-                ++ "; in if primary ? value then primary else firstMatch "
-                ++ renderNixStringList ("trotter" : rest)
-                ++ "; "
-        _ ->
-            "found = firstMatch "
-                ++ renderNixStringList segments
-                ++ "; "
 
 attrSegments :: String -> [String]
 attrSegments attr = filter (not . null) $ splitOn '.' withoutHash

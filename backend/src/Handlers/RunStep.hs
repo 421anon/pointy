@@ -24,6 +24,7 @@ import BuildRunner (BuildKey (..), JobComment (..), JobId (..), SlurmJob (..), S
 import Certificates (friendlyEvalError, renderIdList)
 import ClusterBus (buildingSteps, clearBuildRequest, markQueued, requestBuild, requestStop, stopRequested, takeStopRequest)
 import ColdRefusal (clearColdRefusals, recordColdRefusal)
+import Compat (legacyInputGraphStepClosureNixExpr, legacyStepKindNixExpr)
 import Control.Applicative ((<|>))
 import Control.Concurrent (forkIO)
 import Control.Concurrent.Async (mapConcurrently, mapConcurrently_)
@@ -706,13 +707,10 @@ getStepRequirements ctx eid = do
     case result of
         Right output -> decodeAndValidateRequirements attr output
         Left _ -> do
-            kindOutput <- runNixEvalJsonApplyInRepo ctx stepKindExpression stepPath
+            kindOutput <- runNixEvalJsonApplyInRepo ctx legacyStepKindNixExpr stepPath
             case eitherDecodeStrict' kindOutput of
                 Left err -> throwError $ "Failed to infer requirements for " ++ stepPath ++ ": " ++ err
                 Right kind -> return (defaultStepRequirements kind)
-  where
-    stepKindExpression =
-        "s: let cfg = s.config.pointy or s.config.trotter or { }; ks = builtins.attrNames cfg; in s.def.type or (if ks == [ ] then \"\" else builtins.head ks)"
 
 decodeAndValidateRequirements :: String -> ByteString -> ExceptT String (Eff es) StepRequirements
 decodeAndValidateRequirements attr output = do
@@ -750,36 +748,11 @@ getInputGraph halted ctx root = do
     if stop
         then return Map.empty
         else do
-            output <- runNixEvalJsonApplyInRepo ctx expression "#pointy"
+            output <- runNixEvalJsonApplyInRepo ctx (legacyInputGraphStepClosureNixExpr stepInputsNixDefs root) "#pointy"
             entries <-
                 either (throwError . (("Failed to decode the steps upstream of step " ++ show root ++ ": ") ++)) pure $
                     eitherDecodeStrict' output
             return $ Map.fromList [(sid, nub inputs) | (sid, inputs) <- entries :: [(Int, [Int])]]
-  where
-    expression =
-        unlines $
-            [ "pointy:"
-            , "let"
-            , "  steps = pointy.steps;"
-            , "  stepDefs = pointy.stepDefs or { };"
-            , "  stepDeps = pointy.dependencies or { };"
-            ]
-                ++ stepInputsNixDefs
-                ++ [ "  inputsOf = id:"
-                   , "    let"
-                   , "      def = steps.${id}.def or stepDefs.${id} or { };"
-                   , "      refs = stepRefsOf (def.args or { });"
-                   , "      upstream ="
-                   , "        if steps.${id} ? dependencies then steps.${id}.dependencies"
-                   , "        else if stepDeps ? ${id} then map toString stepDeps.${id}"
-                   , "        else builtins.filter (ref: steps ? ${ref}) refs;"
-                   , "    in builtins.filter (ref: builtins.elem ref upstream) refs;"
-                   , "  closure = builtins.genericClosure {"
-                   , "    startSet = [ { key = \"" ++ show root ++ "\"; } ];"
-                   , "    operator = entry: map (id: { key = id; }) (inputsOf entry.key);"
-                   , "  };"
-                   , "in map (entry: [ (builtins.fromJSON entry.key) (map builtins.fromJSON (inputsOf entry.key)) ]) closure"
-                   ]
 
 topoOrder :: Map.Map Int [Int] -> Either String [Int]
 topoOrder graph = go Set.empty [] (Map.keys graph)

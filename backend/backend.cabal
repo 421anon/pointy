@@ -33,6 +33,7 @@ library
     ClusterStatusReport
     ColdRefusal
     ColdProvider
+    Compat
     Config
     DependencyRefs
     Docs.OpenApi

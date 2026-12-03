@@ -25,6 +25,7 @@ module Handlers.StepReview (
 ) where
 
 import Control.Monad (unless, when)
+import Compat (legacyStepReviewDefNixExpr)
 import Control.Monad.Except (ExceptT (..), catchError, liftEither, runExceptT, throwError)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Class (lift)
@@ -537,11 +538,8 @@ stepReview ctx stepId = stepReviews ctx [stepId] >>= maybe (throwError ("Step " 
 stepReviews :: (RepoContext ctx, Eval :> es) => ctx -> [Int] -> ExceptT String (Eff es) StepReviews
 stepReviews _ [] = pure Map.empty
 stepReviews ctx stepIds = do
-    looked <- decodeNixText "Failed to decode step reviews" =<< runNixEvalJsonApplyInRepo ctx (mapStepNames "steps" reviewOfExistingStep stepIds) "#pointy.steps"
+    looked <- decodeNixText "Failed to decode step reviews" =<< runNixEvalJsonApplyInRepo ctx (mapStepNames "steps" legacyStepReviewDefNixExpr stepIds) "#pointy.steps"
     pure $ Map.mapMaybe listToMaybe $ Map.fromList $ zip stepIds (looked :: [[Maybe Review]])
-  where
-    reviewOfExistingStep =
-        "if builtins.hasAttr name steps then [ (let step = steps.${name}.def or {}; in if (step.reviewedRevision or null) != null then { inherit (step) reviewedRevision; reviewedBy = step.reviewedBy or \"\"; reviewComments = step.reviewComments or \"\"; } else null) ] else []"
 
 readableStepReviews :: (RepoContext ctx, Eval :> es) => ctx -> [Int] -> ExceptT String (Eff es) StepReviews
 readableStepReviews ctx stepIds =
