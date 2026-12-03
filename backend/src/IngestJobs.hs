@@ -14,7 +14,7 @@ module IngestJobs (
 
 import Control.Concurrent (forkIO)
 import Control.Exception (SomeException, displayException, try)
-import Control.Monad (void, when)
+import Control.Monad (unless, void, when)
 import Control.Monad.Except (ExceptT (..))
 import qualified Data.Text as T
 import Data.IORef (newIORef, readIORef, writeIORef)
@@ -22,7 +22,7 @@ import Data.Text (Text)
 import EffectRunner (runAppEffects)
 import Effectful (Eff, IOE, liftIO, (:>))
 import qualified Effectful.Exception as Effectful
-import Effects (AppEffects, Eval, ingestDirectory, releaseDeletedStorePaths, rootStorePath, settleUpload, storeReleaseConfigured)
+import Effects (AppEffects, Eval, ingestDirectory, releaseDeletedStorePaths, rootStorePath, settleUpload, storePathRooted, storeReleaseConfigured)
 import ProjectFiles (rewriteNixFile, stepFilePath)
 import Handlers.Storage (withStorageMutationLockEff)
 import Handlers.StepReview (ensureStepsUnreviewed)
@@ -115,7 +115,8 @@ settleIngested committedLocally path = do
                     Right () -> settleUpload (T.pack path)
             else do
                 settleUpload (T.pack path)
-                releaseDeletedStorePaths [T.pack path]
+                rooted <- liftIO (storePathRooted path)
+                unless rooted $ releaseDeletedStorePaths [T.pack path]
 
 discardStaging :: IngestRequest -> IO ()
 discardStaging request = case ingestRequestStaging request of

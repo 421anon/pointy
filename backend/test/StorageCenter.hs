@@ -24,14 +24,14 @@ import Data.Time.Clock (UTCTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Effectful (Eff, IOE, liftIO, runEff, (:>))
 import Effectful.Dispatch.Dynamic (interpret)
-import Effects (ColdStorage (..), Nix (..), StoreRelease (..), holdExistingGcRoots, pathPresent, retryPendingSettles, rootStorePath)
+import Effects (ColdStorage (..), Nix (..), StoreRelease (..), holdExistingGcRoots, pathPresent, retryPendingReleases, retryPendingSettles, rootStorePath)
 import Fixture.Document (FixtureDocument (..))
 import Interpreters.Fixture (newFixtureState, runFixture)
 import Handlers.Storage (HeadStep (..), RunningJob (..), runningRefusal, runningStepStates, stepInputClosures)
 import qualified Handlers.Storage as Storage
 import Interpreters.Production (holdArgs, settleJobArgs, settleUploadArgs, storeReleaseArgs)
 import qualified Released
-import Released (forgetHolds, forgetPendingReleases, forgetSettleJobs, forgetSettleUpload, isReleased, markReleased, pendingHolds, pendingReleases, pendingSettleJobs, pendingSettleUploads, releasedPaths, rememberHolds, rememberPendingReleases, rememberSettleJobs, rememberSettleUpload)
+import Released (forgetHolds, forgetPendingReleases, forgetSettleJobs, forgetSettleUpload, isPendingHold, isPendingRelease, isReleased, markReleased, pendingHolds, pendingReleases, pendingSettleJobs, pendingSettleUploads, releasedPaths, rememberHolds, rememberPendingReleases, rememberSettleJobs, rememberSettleUpload)
 import System.Directory (createDirectoryIfMissing, createFileLink, doesPathExist, removePathForcibly)
 import System.Environment (setEnv)
 import System.IO.Temp (withSystemTempDirectory)
@@ -72,7 +72,8 @@ main = withSystemTempDirectory "storage-center-test" $ \home -> do
     checkSettleArgs
     checkHoldRetry
     checkHoldExistingGcRoots home
-    checkRootStorePathHold
+    checkRootStorePathHold home
+    checkReleaseOfRerootedPath home
     checkReleasedSet
 
 checkStoreUnavailable :: IO ()
@@ -902,9 +903,11 @@ checkHoldExistingGcRoots home = do
     assertEqual "an undelivered startup hold reports failure so it is retried" False failed
     removePathForcibly directory
 
-checkRootStorePathHold :: IO ()
-checkRootStorePathHold = do
+checkRootStorePathHold :: FilePath -> IO ()
+checkRootStorePathHold home = do
     let path = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-rooted"
+        existing = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-already-rooted"
+        rootDirectory = home ++ "/.local/state/pointy/gc-roots"
     roots <- newIORef ([] :: [FilePath])
     holds <- newIORef ([] :: [FilePath])
     rooted <- runEff $ runStoreReleaseTest holds True (Right ()) (runNixRootTest roots (rootStorePath path))
@@ -914,6 +917,45 @@ checkRootStorePathHold = do
     disabled <- newIORef ([] :: [FilePath])
     _ <- runEff $ runStoreReleaseTest disabled False (Right ()) (runNixRootTest roots (rootStorePath (path ++ "-disabled")))
     assertEqual "without the release command rooting sends no hold" [] =<< readIORef disabled
+    createDirectoryIfMissing True rootDirectory
+    createFileLink existing (rootDirectory ++ "/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-already-rooted")
+    skipped <- newIORef ([] :: [FilePath])
+    _ <- runEff $ runStoreReleaseTest skipped True (Right ()) (runNixRootTest roots (rootStorePath existing))
+    assertEqual "an already rooted path with no outstanding hold is not held again" [] =<< readIORef skipped
+    rememberHolds [existing]
+    repending <- newIORef ([] :: [FilePath])
+    _ <- runEff $ runStoreReleaseTest repending True (Right ()) (runNixRootTest roots (rootStorePath existing))
+    assertEqual "an outstanding hold is sent for an already rooted path" [existing] =<< readIORef repending
+    assertEqual "a delivered hold leaves the pending queue" [] =<< pendingHolds
+    markReleased [existing]
+    rereleased <- newIORef ([] :: [FilePath])
+    _ <- runEff $ runStoreReleaseTest rereleased True (Right ()) (runNixRootTest roots (rootStorePath existing))
+    assertEqual "re-rooting a released path holds it again" [existing] =<< readIORef rereleased
+    assertEqual "re-rooting clears the released marker" False =<< isReleased existing
+    rememberPendingReleases [existing]
+    rerelasing <- newIORef ([] :: [FilePath])
+    _ <- runEff $ runStoreReleaseTest rerelasing True (Right ()) (runNixRootTest roots (rootStorePath existing))
+    assertEqual "a pending release makes re-rooting hold again" [existing] =<< readIORef rerelasing
+    assertEqual "re-rooting cancels the pending release" [] =<< pendingReleases
+    assertEqual "a pending release is no longer reported" False =<< isPendingRelease existing
+    assertEqual "a pending hold is reported" True =<< do rememberHolds [existing] >> isPendingHold existing
+    forgetHolds [existing]
+    removePathForcibly rootDirectory
+
+checkReleaseOfRerootedPath :: FilePath -> IO ()
+checkReleaseOfRerootedPath home = do
+    let rerooted = "/nix/store/cccccccccccccccccccccccccccccccc-rerooted"
+        deleted = "/nix/store/dddddddddddddddddddddddddddddddd-deleted"
+        rootDirectory = home ++ "/.local/state/pointy/gc-roots"
+    createDirectoryIfMissing True rootDirectory
+    createFileLink rerooted (rootDirectory ++ "/cccccccccccccccccccccccccccccccc-rerooted")
+    rememberPendingReleases [rerooted, deleted]
+    holds <- newIORef ([] :: [FilePath])
+    runEff $ runStoreReleaseTest holds True (Right ()) retryPendingReleases
+    assertEqual "a delivered release leaves the pending release journal" [] =<< pendingReleases
+    assertEqual "a path rooted again while its release was in flight is held again" [rerooted] =<< readIORef holds
+    assertEqual "the re-hold leaves the pending hold journal once delivered" [] =<< pendingHolds
+    removePathForcibly rootDirectory
 
 runStoreReleaseTest :: (IOE :> es) => IORef [FilePath] -> Bool -> Either Text () -> Eff (StoreRelease : es) a -> Eff es a
 runStoreReleaseTest holds configured holdResult = interpret $ \_ operation -> case operation of

@@ -6,6 +6,8 @@ module Released (
     forgetPendingReleases,
     forgetSettleJobs,
     forgetSettleUpload,
+    isPendingHold,
+    isPendingRelease,
     isReleased,
     markReleased,
     pendingHolds,
@@ -85,6 +87,11 @@ pendingReleases = do
     exists <- doesDirectoryExist directory
     if not exists then pure [] else map storePathOfName . sort <$> listDirectory directory
 
+isPendingRelease :: FilePath -> IO Bool
+isPendingRelease path = do
+    directory <- releaseJournalDir
+    doesFileExist (directory </> takeFileName path)
+
 rememberHolds :: [FilePath] -> IO ()
 rememberHolds paths = rememberEntries holdJournalDir takeFileName paths
 
@@ -96,6 +103,11 @@ pendingHolds = do
     directory <- holdJournalDir
     exists <- doesDirectoryExist directory
     if not exists then pure [] else map storePathOfName . sort <$> listDirectory directory
+
+isPendingHold :: FilePath -> IO Bool
+isPendingHold path = do
+    directory <- holdJournalDir
+    doesFileExist (directory </> takeFileName path)
 
 rememberSettleJobs :: [String] -> IO ()
 rememberSettleJobs ids = rememberEntries settleDir ("job-" ++) ids

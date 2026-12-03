@@ -26,7 +26,7 @@ import ClusterBus (buildingSteps, clearBuildRequest, markQueued, requestBuild, r
 import ColdRefusal (clearColdRefusals, recordColdRefusal)
 import Control.Applicative ((<|>))
 import Control.Concurrent (forkIO)
-import Control.Concurrent.Async (mapConcurrently_)
+import Control.Concurrent.Async (mapConcurrently, mapConcurrently_)
 import Control.Concurrent.STM (atomically)
 import Control.Exception (SomeException, catch)
 import Control.Monad (foldM, forM_, unless, void, when)
@@ -46,7 +46,7 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Lazy as TL
 import qualified Data.Text.Lazy.Encoding as TLE
 import EffectRunner (runAppEffects)
-import Effects (App, AppM, Eval, Nix, StoreRelease, coldStorageConfigured, listDerivationRootJobs, pathPresent, pathValid, rootDerivationForJob, rootStorePath, settleJobs, unrootDerivationRoot, unrootDerivationRootsForJob)
+import Effects (App, AppM, Eval, Nix, StoreRelease, coldStorageConfigured, listDerivationRootJobs, pathPresent, pathValid, registerStoreRoot, rootDerivationForJob, rootStorePath, sendHolds, settleJobs, unrootDerivationRoot, unrootDerivationRootsForJob)
 import JobOutcome (JobOutcome, jobOutcome, jobTerminalState, latestJobIdFor, outcomeMessage)
 import Effectful (Eff, IOE, (:>))
 import Effectful.Exception (finally, onException)
@@ -90,6 +90,7 @@ runStepSync eid commit = do
             when stopped $ lift $ mapM_ cancel [buildKey | Just (Enqueued _ _ buildKey _ _) <- [Map.lookup eid submitted]]
             return submitted
         unless (Map.member eid outcomes) $ lift $ broadcastStatusForStepProjects eid (T.pack targetCommit) Nothing
+        liftIO $ rootCertificates [certificate | AlreadyCertified certificate <- Map.elems outcomes]
         liftIO $ mapConcurrently_ (runAppEffects . finishStep ctx) (Map.toList outcomes)
 
     case result of
@@ -438,7 +439,6 @@ ensureRooted ctx sid target =
 finishStep :: App es => ReadRepoContext -> (Int, SubmitOutcome) -> Eff es ()
 finishStep ctx (sid, outcome) = case outcome of
     AlreadyCertified certificate -> do
-        rootStorePathReporting certificate
         liftIO outputsBuilt
         broadcastSingleStepForProjects sid targetCommitText certificate
         buildExtras ctx sid
@@ -592,8 +592,23 @@ rootStorePathReporting :: (Nix :> es, StoreRelease :> es, IOE :> es) => FilePath
 rootStorePathReporting path = do
     result <- rootStorePath path
     case result of
-        Left err -> liftIO $ putStrLn $ "Could not register a GC root for " ++ path ++ ": " ++ err
+        Left err -> reportRootFailure path err
         Right () -> return ()
+
+rootCertificates :: [FilePath] -> IO ()
+rootCertificates certificates = do
+    unheld <- mapConcurrently (runAppEffects . registerCertificate) (nub certificates)
+    runAppEffects (sendHolds (concat unheld))
+
+registerCertificate :: (Nix :> es, StoreRelease :> es, IOE :> es) => FilePath -> Eff es [FilePath]
+registerCertificate certificate = do
+    result <- registerStoreRoot certificate
+    case result of
+        Left err -> reportRootFailure certificate err >> return []
+        Right needsHold -> return [certificate | needsHold]
+
+reportRootFailure :: (IOE :> es) => FilePath -> String -> Eff es ()
+reportRootFailure path err = liftIO $ putStrLn $ "Could not register a GC root for " ++ path ++ ": " ++ err
 
 buildExtras :: App es => ReadRepoContext -> Int -> Eff es ()
 buildExtras ctx eid = do

@@ -38,6 +38,8 @@ module Effects (
     pathValidity,
     registerGcRoot,
     rootStorePath,
+    registerStoreRoot,
+    sendHolds,
     unrootStorePath,
     storePathRooted,
     rootDerivationForJob,
@@ -71,7 +73,7 @@ module Effects (
 
 import ColdProvider (OffloadProgress)
 import Control.Exception (IOException, displayException, try)
-import Control.Monad (forM, forM_, unless, when)
+import Control.Monad (filterM, forM, forM_, unless, when)
 import Control.Monad.Except (ExceptT, mapExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
@@ -224,21 +226,32 @@ registerGcRoot gcRootPath outPath = send (RegisterGcRoot gcRootPath outPath)
 
 rootStorePath :: (Nix :> es, StoreRelease :> es, IOE :> es) => FilePath -> Eff es (Either String ())
 rootStorePath path = do
-    liftIO (Released.clearReleased [path])
+    result <- registerStoreRoot path
+    case result of
+        Right True -> sendHolds [path]
+        _ -> pure ()
+    pure (() <$ result)
+
+registerStoreRoot :: (Nix :> es, StoreRelease :> es, IOE :> es) => FilePath -> Eff es (Either String Bool)
+registerStoreRoot path = do
+    wasRooted <- liftIO (storePathRooted path)
     gcRootPath <- liftIO $ gcRootPathFor path
     result <- registerGcRoot gcRootPath path
-    case result of
-        Right () -> holdStorePaths [T.pack path]
-        Left _ -> pure ()
-    pure result
-
-holdStorePaths :: (StoreRelease :> es, IOE :> es) => [Text] -> Eff es ()
-holdStorePaths paths = do
     configured <- storeReleaseConfigured
-    when (configured && not (null paths)) $ do
-        let names = map T.unpack paths
-        liftIO (Released.rememberHolds names)
-        runHolds names
+    case result of
+        Left err -> pure (Left err)
+        Right () -> liftIO $ do
+            released <- Released.isReleased path
+            pendingRelease <- Released.isPendingRelease path
+            pendingHold <- Released.isPendingHold path
+            let needsHold = configured && (not wasRooted || released || pendingRelease || pendingHold)
+            when needsHold (Released.rememberHolds [path])
+            Released.clearReleased [path]
+            Released.forgetPendingReleases [path]
+            pure (Right needsHold)
+
+sendHolds :: (StoreRelease :> es, IOE :> es) => [FilePath] -> Eff es ()
+sendHolds paths = unless (null paths) (runHolds paths)
 
 runHolds :: (StoreRelease :> es, IOE :> es) => [FilePath] -> Eff es ()
 runHolds paths = do
@@ -452,9 +465,9 @@ releaseDeletedStorePaths paths = do
     when configured $ do
         let names = map T.unpack paths
         liftIO (Released.rememberPendingReleases names)
-        result <- releaseStorePaths paths
+        result <- deliverReleases names
         case result of
-            Right () -> liftIO (Released.forgetPendingReleases names)
+            Right () -> pure ()
             Left message -> liftIO $ putStrLn ("Could not release the output from the shared store: " ++ T.unpack message)
 
 retryPendingReleases :: (StoreRelease :> es, IOE :> es) => Eff es ()
@@ -463,10 +476,23 @@ retryPendingReleases = do
     when configured $ do
         paths <- liftIO Released.pendingReleases
         unless (null paths) $ do
-            result <- releaseStorePaths (map T.pack paths)
+            result <- deliverReleases paths
             case result of
-                Right () -> liftIO (Released.forgetPendingReleases paths)
+                Right () -> pure ()
                 Left message -> liftIO $ putStrLn ("Could not re-send the released store paths: " ++ T.unpack message)
+
+deliverReleases :: (StoreRelease :> es, IOE :> es) => [FilePath] -> Eff es (Either Text ())
+deliverReleases paths = do
+    result <- releaseStorePaths (map T.pack paths)
+    case result of
+        Right () -> do
+            liftIO (Released.forgetPendingReleases paths)
+            rerooted <- liftIO (filterM storePathRooted paths)
+            unless (null rerooted) $ do
+                liftIO (Released.rememberHolds rerooted)
+                runHolds rerooted
+        Left _ -> pure ()
+    pure result
 
 embedTexts :: (Inference :> es) => [Text] -> Eff es (Either String [VU.Vector Float])
 embedTexts = send . Embed
