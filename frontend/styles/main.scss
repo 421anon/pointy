@@ -2230,10 +2230,11 @@ $delimited-grid-row-height: 28px;
 .btn-danger {
   background: var(--state-danger-outline);
   border-color: var(--state-danger);
-  color: var(--text-primary);
+  color: var(--state-danger);
 
   &:hover {
     background: var(--state-danger);
+    color: #ffffff;
   }
 }
 
@@ -5073,7 +5074,7 @@ body:has(dialog[open]) {
   width: calc(var(--spacing-5xl) - var(--spacing-2xs));
   height: var(--spacing-xs);
   overflow: hidden;
-  background: var(--bg-hover);
+  background: var(--storage-panel-bar-bg);
   border-radius: var(--radius-xs);
 }
 
@@ -5210,7 +5211,7 @@ body:has(dialog[open]) {
   width: 5.5rem;
   height: var(--spacing-xs);
   overflow: hidden;
-  background: var(--bg-hover);
+  background: var(--storage-panel-bar-bg);
   border-radius: var(--radius-xs);
 }
 
@@ -5399,9 +5400,19 @@ body:has(dialog[open]) {
   padding: 0 var(--spacing-xs);
   font-size: var(--font-size-sm);
   font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  background: var(--bg-secondary);
+  border-radius: var(--radius-xs);
+}
+
+.storage-panel__filter-count--info {
+  color: var(--state-info);
+  background: var(--state-info-outline);
+}
+
+.storage-panel__filter-count--danger {
   color: var(--state-danger);
   background: var(--state-danger-outline);
-  border-radius: var(--radius-xs);
 }
 
 .storage-panel__toolbar-end {
@@ -5842,7 +5853,7 @@ a.storage-panel__step-id:focus-visible {
   width: 5.5rem;
   height: var(--spacing-xs);
   overflow: hidden;
-  background: var(--bg-hover);
+  background: var(--storage-panel-bar-bg);
   border-radius: var(--radius-xs);
 }
 

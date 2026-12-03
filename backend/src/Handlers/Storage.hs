@@ -63,7 +63,7 @@ import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
 import EffectRunner (runAppEffects)
 import Effectful (Eff, IOE, UnliftStrategy (SeqUnlift), liftIO, withEffToIO, (:>))
 import EvalOutput (evalOutputText)
-import Effects (AppEffects, AppM, Eval, Nix, SlurmQuery (..), coldStorageConfigured, coldStorageOffload, currentGcRootTargets, derivationRootTargets, querySlurm, runNixCli)
+import Effects (AppEffects, AppM, Eval, Nix, Slurm, SlurmQuery (..), coldStorageConfigured, coldStorageOffload, currentGcRootTargets, derivationRootTargets, querySlurm, runNixCli)
 import Handlers.Cold (clearRefusalsAndBroadcast, coldStatusFor, isOffloadingFile, mapColdProvider, onloadable, startOnload)
 import Handlers.StepOutput (resolveStepOutPath)
 import Ingest (storeRefName)
@@ -552,8 +552,8 @@ busyBlockers = do
         (Left err, _) -> throwError err503{errBody = LBS.fromStrict (TE.encodeUtf8 err)}
         (_, Left err) -> throwError err503{errBody = LBS.fromStrict (TE.encodeUtf8 err)}
         (Right steps, Right states) -> do
-            closures <- lift (stepInputClosures states)
-            pure (runningRefusal steps states closures)
+            (liveStates, closures) <- lift (resolveActiveClosures states)
+            pure (runningRefusal steps liveStates closures)
 
 refuseOffloadRunning :: Text -> AppM ()
 refuseOffloadRunning outPath = do
@@ -577,8 +577,11 @@ runningJobQueued job = runningJobState job `elem` ["PENDING", "CONFIGURING"]
 type RunningJobKey = (Int, String)
 
 runningSteps :: AppM (Either Text (Map RunningJobKey RunningJob))
-runningSteps = do
-    result <- lift (querySlurm AllJobs)
+runningSteps = lift runningStepsEff
+
+runningStepsEff :: (Slurm :> es) => Eff es (Either Text (Map RunningJobKey RunningJob))
+runningStepsEff = do
+    result <- querySlurm AllJobs
     pure $ case result of
         Left err -> Left (T.pack err)
         Right output -> Right (runningStepStates (mapMaybe parseSlurmJobLine (lines output)))
@@ -600,20 +603,56 @@ runningStepStates jobs =
         | runningJobQueued old = new
         | otherwise = new
 
+-- | Resolve active job input closures; if any job in @states@ lacks derivation
+-- roots (e.g. a completed job unrooted before 'latestSlurmJobs' updated),
+-- re-query live Slurm state so finished jobs cannot taint storage blockers.
+resolveActiveClosures ::
+    (Slurm :> es, Nix :> es, IOE :> es) =>
+    Map RunningJobKey RunningJob ->
+    Eff es (Map RunningJobKey RunningJob, Map RunningJobKey (Maybe (Set Text)))
+resolveActiveClosures states
+    | Map.null states = pure (Map.empty, Map.empty)
+    | otherwise = do
+        jobTargets <- readJobTargets states
+        if any isNothing (Map.elems jobTargets)
+            then do
+                fresh <- runningStepsEff
+                case fresh of
+                    Right liveStates -> do
+                        liveTargets <- readJobTargets liveStates
+                        closures <- closuresFromTargets liveStates liveTargets
+                        pure (liveStates, closures)
+                    Left _ -> do
+                        closures <- closuresFromTargets states jobTargets
+                        pure (states, closures)
+            else do
+                closures <- closuresFromTargets states jobTargets
+                pure (states, closures)
+
 stepInputClosures :: (Nix :> es, IOE :> es) => Map RunningJobKey RunningJob -> Eff es (Map RunningJobKey (Maybe (Set Text)))
 stepInputClosures states
     | Map.null states = pure Map.empty
-    | otherwise = do
-        jobTargets <- fmap Map.fromList $ forM (Map.toList states) $ \(key, job) -> do
-            roots <- liftIO $ try @IOException (derivationRootTargets (unBuildKey (buildKeyForOutPath (runningJobOutPath job))))
-            pure (key, either (const Nothing) nonEmptyTargets roots)
-        let allTargets = Set.toList (Set.fromList [target | Just targets <- Map.elems jobTargets, target <- targets])
-        if null allTargets
-            then pure (Map.map (const Nothing) jobTargets)
-            else resolveJobInputSets states jobTargets allTargets
+    | otherwise = readJobTargets states >>= closuresFromTargets states
+
+readJobTargets :: (IOE :> es) => Map RunningJobKey RunningJob -> Eff es (Map RunningJobKey (Maybe [FilePath]))
+readJobTargets states =
+    fmap Map.fromList $ forM (Map.toList states) $ \(key, job) -> do
+        roots <- liftIO $ try @IOException (derivationRootTargets (unBuildKey (buildKeyForOutPath (runningJobOutPath job))))
+        pure (key, either (const Nothing) nonEmptyTargets roots)
   where
     nonEmptyTargets [] = Nothing
     nonEmptyTargets targets = Just targets
+
+closuresFromTargets ::
+    (Nix :> es, IOE :> es) =>
+    Map RunningJobKey RunningJob ->
+    Map RunningJobKey (Maybe [FilePath]) ->
+    Eff es (Map RunningJobKey (Maybe (Set Text)))
+closuresFromTargets states jobTargets =
+    let allTargets = Set.toList (Set.fromList [target | Just targets <- Map.elems jobTargets, target <- targets])
+     in if null allTargets
+            then pure (Map.map (const Nothing) jobTargets)
+            else resolveJobInputSets states jobTargets allTargets
 
 resolveJobInputSets :: (Nix :> es, IOE :> es) => Map RunningJobKey RunningJob -> Map RunningJobKey (Maybe [FilePath]) -> [FilePath] -> Eff es (Map RunningJobKey (Maybe (Set Text)))
 resolveJobInputSets states jobTargets allTargets = do
@@ -900,13 +939,13 @@ refresh keyedSteps work running = do
     offloads <- liftIO offloadStates
     refusedDeletions <- liftIO deletionRefusals
     capacity <- liftIO (capacityUsage (invalidBroadcast work))
-    closures <- stepInputClosures running
+    (liveRunning, closures) <- resolveActiveClosures running
     now <- liftIO getCurrentTime
     scanFailure <- liftIO (fmap (fmap snd . scanUnavailable) (readMVar scanStateRef))
     let blockedFor paths = listToMaybe
             [ blocker
             | path <- paths
-            , Just blocker <- [runningRefusal steps running closures path]
+            , Just blocker <- [runningRefusal steps liveRunning closures path]
             ]
         steps = either (const Map.empty) id (cachedHeadSteps caches)
         revisionsWithSeeds =

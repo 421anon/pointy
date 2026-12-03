@@ -1479,6 +1479,18 @@ viewStorageToolbar model coldConfigured inUseCount issueCount visibleGroups =
                 && List.all (\stepId -> Set.member stepId expandedSteps) visibleStepIds
 
         filterButton target label mTooltip countBadge =
+            let
+                countClass =
+                    case target of
+                        FilterStorageIssues ->
+                            "storage-panel__filter-count storage-panel__filter-count--danger"
+
+                        FilterStorageInUse ->
+                            "storage-panel__filter-count storage-panel__filter-count--info"
+
+                        _ ->
+                            "storage-panel__filter-count"
+            in
             Html.button
                 ([ class "storage-panel__filter-btn"
                  , classList [ ( "storage-panel__filter-btn--active", activeFilter == target ) ]
@@ -1491,7 +1503,7 @@ viewStorageToolbar model coldConfigured inUseCount issueCount visibleGroups =
                 (Html.text label
                     :: (case countBadge of
                             Just count ->
-                                [ Html.span [ class "storage-panel__filter-count" ] [ Html.text (String.fromInt count) ] ]
+                                [ Html.span [ class countClass ] [ Html.text (String.fromInt count) ] ]
 
                             Nothing ->
                                 []
