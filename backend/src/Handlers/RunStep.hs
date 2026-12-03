@@ -216,10 +216,11 @@ data StepTarget = StepTarget
     { stepTargetPath :: FilePath
     , stepTargetDrv :: FilePath
     , stepTargetOutput :: FilePath
+    , stepTargetOutputDrv :: FilePath
     }
 
 instance FromJSON StepTarget where
-    parseJSON = withObject "StepTarget" $ \o -> StepTarget <$> o .: "path" <*> o .: "drv" <*> o .: "output"
+    parseJSON = withObject "StepTarget" $ \o -> StepTarget <$> o .: "path" <*> o .: "drv" <*> o .: "output" <*> o .: "outputDrv"
 
 resolveStepTarget :: (Eval :> es) => ReadRepoContext -> Int -> ExceptT String (Eff es) StepTarget
 resolveStepTarget ctx eid = do
@@ -238,7 +239,7 @@ resolveStepTargets ctx = bisectBatch evaluateTargets (\_ single -> Map.singleton
     certificatesOrLegacySteps ids = "steps: map (id: (" ++ certificateOrLegacyStep ++ ") steps.${id}) " ++ renderIdList ids
 
 certificateOrLegacyStep :: String
-certificateOrLegacyStep = "step: { path = (step.certificate or step).outPath; drv = (step.certificate or step).drvPath; output = step.outPath; }"
+certificateOrLegacyStep = "step: { path = (step.certificate or step).outPath; drv = (step.certificate or step).drvPath; output = step.outPath; outputDrv = step.drvPath; }"
 
 data SubmitOutcome
     = AlreadyCertified FilePath
@@ -253,18 +254,18 @@ submitGraph halted ctx graph stepIds = do
     targets <- resolveStepTargets ctx stepIds
     built <- validPaths (Set.toList (Set.fromList [path | Right target <- Map.elems targets, path <- [stepTargetPath target, stepTargetOutput target]]))
     let isCertified certificate output = maybe ((&&) <$> isBuilt certificate <*> pathPresent output) (return . Set.isSubsetOf (Set.fromList [certificate, output])) built
-        isOutputBuilt output = maybe (pathPresent output) (return . Set.member output) built
+        isPathBuilt path = maybe (pathPresent path) (return . Set.member path) built
         submitOne outcomes (sid, target) = do
             stop <- liftIO halted
             if stop
                 then return outcomes
                 else do
-                    outcome <- submitStep ctx isCertified isOutputBuilt outcomes (Map.findWithDefault [] sid graph) sid target
+                    outcome <- submitStep ctx isCertified isPathBuilt outcomes (Map.findWithDefault [] sid graph) sid target
                     return $ Map.insert sid outcome outcomes
     foldM submitOne Map.empty [(sid, target) | sid <- stepIds, Just target <- [Map.lookup sid targets]]
 
 submitStep :: App es => ReadRepoContext -> (FilePath -> FilePath -> Eff es Bool) -> (FilePath -> Eff es Bool) -> Map.Map Int SubmitOutcome -> [Int] -> Int -> Either String StepTarget -> Eff es SubmitOutcome
-submitStep ctx isCertified isOutputBuilt outcomes deps sid resolvedTarget
+submitStep ctx isCertified isPathBuilt outcomes deps sid resolvedTarget
     | not (null failedOn) =
         return $ NotSubmitted maybeTarget $ "dependency step(s) " ++ show failedOn ++ " could not be scheduled"
     | otherwise = do
@@ -277,16 +278,17 @@ submitStep ctx isCertified isOutputBuilt outcomes deps sid resolvedTarget
             if certified
                 then return $ AlreadyCertified certificate
                 else do
+                    certificateBuilt <- lift $ isPathBuilt certificate
                     existing <- lift $ queryJobIds buildKey
                     if not (null existing)
                         then do
-                            (rootedTarget, root) <- ExceptT $ ensureRooted ctx sid target
+                            (rootedTarget, root) <- ExceptT $ ensureRooted ctx sid certificateBuilt target
                             return $ Enqueued (stepTargetPath rootedTarget) (stepTargetDrv rootedTarget) buildKey existing root
                         else do
-                            outputBuilt <- lift $ isOutputBuilt (stepTargetOutput target)
+                            outputBuilt <- lift $ isPathBuilt (stepTargetOutput target)
                             check <- if outputBuilt then checkOffloadedOutput sid (stepTargetOutput target) else checkOffloadedInputs ctx sid builtInputs
                             case (check, coldRoots) of
-                                (FilesLocal, []) -> submitBuild ctx sid depJobIds certificate target buildKey
+                                (FilesLocal, []) -> submitBuild ctx sid depJobIds certificate certificateBuilt target buildKey
                                 (FilesLocal, _) -> return (coldRefusal coldRoots [] Set.empty)
                                 (FilesCold ownReads ownMessage, _) -> return (coldRefusal (sid : coldRoots) [ownMessage] ownReads)
         return $ either (NotSubmitted maybeTarget) id result
@@ -306,11 +308,11 @@ submitStep ctx isCertified isOutputBuilt outcomes deps sid resolvedTarget
         "Step " ++ show sid ++ " depends on " ++ stepList coldRoots ++ ", which " ++ (if length coldRoots == 1 then "reads" else "read") ++ " files frozen in cold storage."
     depJobIds = nub [jobId | d <- deps, Just (Enqueued _ _ _ jobIds _) <- [Map.lookup d outcomes], jobId <- jobIds]
 
-submitBuild :: App es => ReadRepoContext -> Int -> [JobId] -> FilePath -> StepTarget -> BuildKey -> ExceptT String (Eff es) SubmitOutcome
-submitBuild ctx sid depJobIds certificate target buildKey = do
+submitBuild :: App es => ReadRepoContext -> Int -> [JobId] -> FilePath -> Bool -> StepTarget -> BuildKey -> ExceptT String (Eff es) SubmitOutcome
+submitBuild ctx sid depJobIds certificate certificateBuilt target buildKey = do
     requirements <- getStepRequirements ctx sid
     command <- liftIO realiseCommand
-    (rootedTarget, root) <- ExceptT $ ensureRooted ctx sid target
+    (rootedTarget, root) <- ExceptT $ ensureRooted ctx sid certificateBuilt target
     submitted <-
         lift $
             submitJob
@@ -399,8 +401,13 @@ validateTarget label drvPath
                 ++ show drvPath
                 ++ "; expected /nix/store/<hash>-<name>.drv"
 
-ensureRooted :: App es => ReadRepoContext -> Int -> StepTarget -> Eff es (Either String (StepTarget, FilePath))
-ensureRooted ctx sid target =
+jobTarget :: Bool -> StepTarget -> StepTarget
+jobTarget certificateBuilt target
+    | certificateBuilt = target{stepTargetDrv = stepTargetOutputDrv target}
+    | otherwise = target
+
+ensureRooted :: App es => ReadRepoContext -> Int -> Bool -> StepTarget -> Eff es (Either String (StepTarget, FilePath))
+ensureRooted ctx sid certificateBuilt evaluated =
     case validateStepTarget sid target of
         Left err -> return (Left err)
         Right () -> do
@@ -408,7 +415,7 @@ ensureRooted ctx sid target =
             case firstAttempt of
                 Right root -> return (Right (target, root))
                 Left firstError -> do
-                    reevaluated <- runExceptT $ resolveStepTarget ctx sid
+                    reevaluated <- runExceptT $ jobTarget certificateBuilt <$> resolveStepTarget ctx sid
                     case reevaluated of
                         Left reevaluationError ->
                             return $ Left (firstError ++ "; re-evaluating the step failed: " ++ reevaluationError)
@@ -430,6 +437,7 @@ ensureRooted ctx sid target =
                                             Right root -> return (Right (target', root))
                                             Left secondError -> return $ Left (firstError ++ "; " ++ secondError)
   where
+    target = jobTarget certificateBuilt evaluated
     tryRoot candidate = do
         let drv = stepTargetDrv candidate
         rooted <- rootDerivationForJob (unBuildKey (buildKeyForOutPath (stepTargetPath candidate))) drv
