@@ -7,6 +7,7 @@
 
 module Handlers.Statuses (
     rawStatusesFor,
+    resolveStatusesFor,
     broadcastProjectStatus,
     broadcastSingleStepForProjects,
     broadcastFailedStepForProjects,

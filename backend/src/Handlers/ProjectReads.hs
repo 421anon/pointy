@@ -5,7 +5,6 @@
 module Handlers.ProjectReads (projectRollupHandler) where
 
 import ApiTypes (DynamicJson (..))
-import BuildLog (resolveStatusesBatched)
 import BuildStatus (StepPaths (..), markBuiltOutputs, stepStatusNames)
 import Certificates (evalProjectDefinitions, getProjectCertificates, getStepCertificates, projectSchemaVersion, rawStatusesFor, schemaVersionWithKeys)
 import ColdRefusal (applyColdRefusals)
@@ -24,6 +23,7 @@ import qualified Data.Text as T
 import Effectful (Eff, IOE, UnliftStrategy (SeqUnlift), (:>), withEffToIO)
 import Effects (App, AppM, Eval)
 import Handlers.Projects (readJsonAtCommitWithHead)
+import Handlers.Statuses (resolveStatusesFor)
 import Handlers.StepReview (reviewedPaths, reviewedStatuses, stepCertificatesOrLegacyOutPaths, stepOutPaths, stepReviews)
 import ProjectTree (ChildRef (..), projectChildRefs)
 import SingleFlightCache (SingleFlightCache, cachedSuccess, newSingleFlightCache)
@@ -95,7 +95,7 @@ rollupStatuses :: App es => RollupBasis -> Eff es (Map Int (Text, Maybe Text))
 rollupStatuses basis = do
     let unreviewed = basisUnreviewed basis
     (rawStatuses, store) <- rawStatusesFor unreviewed
-    unreviewedStatuses <- markBuiltOutputs unreviewed =<< resolveStatusesBatched store rawStatuses
+    unreviewedStatuses <- markBuiltOutputs unreviewed =<< resolveStatusesFor (Map.map (T.pack . stepCertificate) unreviewed) (Just store) rawStatuses
     reviewed <- reviewedStatuses (basisReviewedCertificates basis) (basisReviewedOutputs basis)
     pure (Map.union reviewed unreviewedStatuses)
 
