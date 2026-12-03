@@ -1412,7 +1412,15 @@ viewStorageContent model snapshot =
                     [ Html.text (storageLiveStatus snapshot (Model.getStorageMoving model)) ]
                 )
             , if not (List.isEmpty snapshot.revisions) then
-                Just ( "toolbar", viewStorageToolbar model snapshot.coldConfigured (List.sum (List.map .issueCount allGroups)) groups )
+                Just
+                    ( "toolbar"
+                    , viewStorageToolbar
+                        model
+                        snapshot.coldConfigured
+                        (List.sum (List.map .inUseCount allGroups))
+                        (List.sum (List.map .issueCount allGroups))
+                        groups
+                    )
 
               else
                 Nothing
@@ -1448,8 +1456,8 @@ viewStorageHelp coldConfigured =
         )
 
 
-viewStorageToolbar : Model -> Bool -> Int -> List StorageGroup -> Html (Flow Model ())
-viewStorageToolbar model coldConfigured issueCount visibleGroups =
+viewStorageToolbar : Model -> Bool -> Int -> Int -> List StorageGroup -> Html (Flow Model ())
+viewStorageToolbar model coldConfigured inUseCount issueCount visibleGroups =
     let
         query =
             Model.getStorageQuery model
@@ -1546,10 +1554,25 @@ viewStorageToolbar model coldConfigured issueCount visibleGroups =
                     else
                         []
                    )
-                ++ [ filterButton FilterStorageUploads "Uploads" Nothing Nothing
-                   , filterButton FilterStorageIssues
+                ++ [ filterButton FilterStorageUploads "Uploads" Nothing Nothing ]
+                ++ (if inUseCount > 0 || activeFilter == FilterStorageInUse then
+                        [ filterButton FilterStorageInUse
+                            "In use"
+                            (Just "Show steps held by running or queued builds")
+                            (if inUseCount > 0 then
+                                Just inUseCount
+
+                             else
+                                Nothing
+                            )
+                        ]
+
+                    else
+                        []
+                   )
+                ++ [ filterButton FilterStorageIssues
                         "Issues"
-                        (Just "Show steps with failed or blocked storage actions")
+                        (Just "Show steps with failed storage actions or errors")
                         (if issueCount > 0 then
                             Just issueCount
 
@@ -1904,6 +1927,7 @@ type alias StorageGroup =
     , revisionCount : Int
     , localRevisionCount : Int
     , coldRevisionCount : Int
+    , inUseCount : Int
     , issueCount : Int
     , movableLocal : Int
     , blocked : Maybe StorageBlocker
@@ -1968,8 +1992,11 @@ filterStorageGroup tokens filterMode group =
                         FilterStorageUploads ->
                             revision.kind == StorageUpload
 
+                        FilterStorageInUse ->
+                            Model.storageRevisionInUse revision
+
                         FilterStorageIssues ->
-                            storageRevisionHasIssue revision
+                            Model.storageRevisionHasIssue revision
 
                 queryMatches =
                     stepMatchesTokens
@@ -1997,11 +2024,6 @@ filterStorageGroup tokens filterMode group =
         Just (rebuildStorageGroup group filteredRevisions)
 
 
-storageRevisionHasIssue : StorageRevision -> Bool
-storageRevisionHasIssue revision =
-    revision.state == StorageFailed || revision.error /= Nothing || revision.blocked /= Nothing
-
-
 rebuildStorageGroup : StorageGroup -> List StorageRevision -> StorageGroup
 rebuildStorageGroup original revisions =
     let
@@ -2016,7 +2038,8 @@ rebuildStorageGroup original revisions =
         , revisionCount = List.length revisions
         , localRevisionCount = List.length movableRevisions
         , coldRevisionCount = List.length (List.filter (\revision -> revision.state == StorageCold) revisions)
-        , issueCount = List.length (List.filter storageRevisionHasIssue revisions)
+        , inUseCount = List.length (List.filter Model.storageRevisionInUse revisions)
+        , issueCount = List.length (List.filter Model.storageRevisionHasIssue revisions)
         , movableLocal = List.sum (List.map .local movableRevisions)
         , blocked = List.filterMap .blocked revisions |> List.head
         , revisions = revisions
@@ -2064,7 +2087,8 @@ summarizeStorageGroup stepRoutes stepId totalCount rawRevisions =
     , revisionCount = List.length revisions
     , localRevisionCount = List.length movableRevisions
     , coldRevisionCount = List.length (List.filter (\revision -> revision.state == StorageCold) revisions)
-    , issueCount = List.length (List.filter storageRevisionHasIssue revisions)
+    , inUseCount = List.length (List.filter Model.storageRevisionInUse revisions)
+    , issueCount = List.length (List.filter Model.storageRevisionHasIssue revisions)
     , movableLocal = List.sum (List.map .local movableRevisions)
     , blocked = List.filterMap .blocked revisions |> List.head
     , revisions = revisions
@@ -2401,6 +2425,16 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group =
             else
                 []
 
+        inUseBadge =
+            if group.inUseCount > 0 then
+                [ Html.span [ class "storage-panel__meta-sep" ] [ Html.text "·" ]
+                , Html.span [ class "storage-panel__meta-in-use" ]
+                    [ Html.text (String.fromInt group.inUseCount ++ " in use") ]
+                ]
+
+            else
+                []
+
         issueBadge =
             if group.issueCount > 0 then
                 [ Html.span [ class "storage-panel__meta-sep" ] [ Html.text "·" ]
@@ -2445,6 +2479,7 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group =
             , Html.div [ class "storage-panel__meta" ]
                 (Html.span [] [ Html.text revisionSummary ]
                     :: tierBreakdown
+                    ++ inUseBadge
                     ++ issueBadge
                 )
             , storageBlockedReason group.stepId stepRoutes blockedId group.blocked
@@ -2601,6 +2636,12 @@ viewStorageRow model coldConfigured stepRoutes parentName revision =
                         , title "Current output of this step in the latest version"
                         ]
                         [ Html.text "Current" ]
+                 , Html.viewIf (Model.storageRevisionInUse revision) <|
+                    Html.span
+                        [ class "storage-panel__badge storage-panel__badge--info"
+                        , title "Held by a running or queued build"
+                        ]
+                        [ Html.text "In use" ]
                  ]
                     ++ (case stateBadge of
                             Just ( badgeClass, label, badgeTooltip ) ->
@@ -2648,7 +2689,19 @@ viewStorageRow model coldConfigured stepRoutes parentName revision =
 
 storageBlockedReason : Int -> Dict Int Route.Route -> String -> Maybe StorageBlocker -> Html (Flow Model ())
 storageBlockedReason ownStepId stepRoutes blockedId blocked =
-    Html.div [ class "storage-panel__blocked", id blockedId ]
+    let
+        modifierClass =
+            case blocked of
+                Just (StorageBlockerStep _ _ _) ->
+                    " storage-panel__blocked--in-use"
+
+                Just (StorageBlockerError _) ->
+                    " storage-panel__blocked--error"
+
+                Nothing ->
+                    ""
+    in
+    Html.div [ class ("storage-panel__blocked" ++ modifierClass), id blockedId ]
         (case blocked of
             Just (StorageBlockerStep blockerStep blockerName blockerState) ->
                 if blockerStep == ownStepId then

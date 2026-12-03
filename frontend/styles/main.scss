@@ -5620,6 +5620,11 @@ a.storage-panel__step-id:focus-visible {
   opacity: 0.6;
 }
 
+.storage-panel__meta-in-use {
+  color: var(--state-info);
+  font-weight: 600;
+}
+
 .storage-panel__meta-issue {
   color: var(--state-danger);
   font-weight: 600;
@@ -5684,6 +5689,14 @@ a.storage-panel__step-id:focus-visible {
 .storage-panel__blocked:not(:empty) {
   margin-block-start: var(--spacing-2xs);
   font-size: var(--font-size-sm);
+  color: var(--state-warning);
+}
+
+.storage-panel__blocked--in-use:not(:empty) {
+  color: var(--state-info);
+}
+
+.storage-panel__blocked--error:not(:empty) {
   color: var(--state-warning);
 }
 

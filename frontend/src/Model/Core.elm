@@ -307,7 +307,32 @@ type StorageFilter
     | FilterStorageLocal
     | FilterStorageCold
     | FilterStorageUploads
+    | FilterStorageInUse
     | FilterStorageIssues
+
+
+{-| Errors and failed storage operations only; active build locks use 'storageRevisionInUse'.
+-}
+storageRevisionHasIssue : StorageRevision -> Bool
+storageRevisionHasIssue revision =
+    case revision.blocked of
+        Just (StorageBlockerError _) ->
+            True
+
+        _ ->
+            revision.state == StorageFailed || revision.error /= Nothing
+
+
+{-| Whether a running or queued Slurm build currently reads this output.
+-}
+storageRevisionInUse : StorageRevision -> Bool
+storageRevisionInUse revision =
+    case revision.blocked of
+        Just (StorageBlockerStep _ _ _) ->
+            True
+
+        _ ->
+            False
 
 
 type alias StorageDeleteUpload =

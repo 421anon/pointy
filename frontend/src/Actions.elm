@@ -6184,8 +6184,11 @@ expandMatchingStorageSteps =
                                     Model.FilterStorageUploads ->
                                         revision.kind == Model.StorageUpload
 
+                                    Model.FilterStorageInUse ->
+                                        Model.storageRevisionInUse revision
+
                                     Model.FilterStorageIssues ->
-                                        revision.state == Model.StorageFailed || revision.error /= Nothing || revision.blocked /= Nothing
+                                        Model.storageRevisionHasIssue revision
 
                             matchesTokens revision =
                                 List.all
