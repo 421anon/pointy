@@ -95,6 +95,7 @@ library
     SlurmWatch
     Sse
     StepEvaluations
+    StepConfigCompat
     EvalOutput
     StepLog
     Storage
@@ -673,6 +674,21 @@ test-suite repl-lines
     , base
     , bytestring
     , process
+
+  hs-source-dirs:   test
+  default-language: Haskell2010
+
+test-suite step-config-compat
+  import:           warnings
+  type:             exitcode-stdio-1.0
+  main-is:          StepConfigCompatTest.hs
+  build-depends:
+    , aeson
+    , backend
+    , base
+    , bytestring
+    , text
+    , vector
 
   hs-source-dirs:   test
   default-language: Haskell2010

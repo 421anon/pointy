@@ -1,12 +1,12 @@
 module Handlers.Presets (getPresetsHandler) where
 
 import ApiTypes (DynamicJson (..))
+import Certificates (friendlyEvalError)
 import Control.Monad.Trans.Class (lift)
 import Data.Text (Text, unpack)
 import qualified Data.Text.Lazy as TL
 import qualified Data.ByteString.Lazy as LB
 import qualified Data.Text.Lazy.Encoding as TLE
-import Data.ByteString (ByteString)
 import Effects (AppM)
 import Servant (throwError)
 import Servant.Server (err500, errBody)
@@ -23,4 +23,4 @@ getPresetsHandler mCommit = do
         Nothing -> withReadRepoTransaction evalPresets
     case result of
         Right output -> return (DynamicJson output)
-        Left err -> throwError $ err500{errBody = TLE.encodeUtf8 (TL.pack err)}
+        Left err -> throwError $ err500{errBody = TLE.encodeUtf8 (TL.pack (friendlyEvalError "Cannot evaluate presets at this revision" err))}

@@ -361,6 +361,12 @@ body {
   padding: var(--spacing-sm);
 }
 
+.project-config-error-actions {
+  display: flex;
+  gap: var(--spacing-md);
+  margin-top: var(--spacing-xs);
+}
+
 .project-error-indicator {
   display: inline-flex;
   align-items: center;
@@ -1923,6 +1929,57 @@ $delimited-grid-row-height: 28px;
   border: 0;
   display: block;
   background: white;
+}
+
+.artifact-viewer-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  padding: var(--spacing-md);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+}
+
+.artifact-viewer-state-card {
+  max-width: 460px;
+  padding: var(--spacing-lg);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-elevated);
+}
+
+.artifact-viewer-state-card--error {
+  border-color: var(--state-danger);
+}
+
+.artifact-viewer-state-title {
+  margin: 0 0 var(--spacing-xs);
+  font-size: var(--font-size-lg);
+}
+
+.artifact-viewer-state-message {
+  margin: 0;
+  color: var(--text-secondary);
+}
+
+.artifact-viewer-state-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-xs);
+  margin-top: var(--spacing-md);
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--spacing-xs);
+
+    > .material-symbols-outlined {
+      font-size: 16px;
+    }
+  }
 }
 
 .artifact-viewer-capture {

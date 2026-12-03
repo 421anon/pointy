@@ -864,6 +864,21 @@ areaCaptureAsking =
         )
 
 
+artifactStatus : Lens ls Model (Maybe Model.ArtifactStatus) x y
+artifactStatus =
+    lens ".artifactStatus" Model.getArtifactStatus (\(Model m) status_ -> Model { m | artifactStatus = status_ })
+
+
+artifactStatusFor : Route.ArtifactParams -> Traversal Model Model.ArtifactStatus x y
+artifactStatusFor artifact =
+    artifactStatus << just << where_ (.artifact >> (==) artifact)
+
+
+artifactStatusAvailability : Lens ls Model.ArtifactStatus (ApiData Model.ArtifactAvailability) x y
+artifactStatusAvailability =
+    lens ".availability" .availability (\status_ availability -> { status_ | availability = availability })
+
+
 artifactTable : Lens ls Model (Maybe Model.ArtifactTable) x y
 artifactTable =
     lens ".artifactTable" Model.getArtifactTable (\(Model m) table -> Model { m | artifactTable = table })

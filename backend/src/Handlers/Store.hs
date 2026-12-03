@@ -6,10 +6,11 @@
 {-# LANGUAGE TypeOperators #-}
 {-# OPTIONS_GHC -Wno-name-shadowing #-}
 
-module Handlers.Store (listHandler, downloadHandler, seekHandler, storeFilesHandler, stepListHandler, stepDownloadHandler, stepSeekHandler, stepRawHandler, fromRawBase, stepBundleHandler, stepExtrasHandler, resolveStepOutPath, DirEntry (..), FileChunk, LineOffset, ByteOffset, fileChunkSize, maxViewableSize, checkViewableAndMime, parseSeekOffset) where
+module Handlers.Store (listHandler, downloadHandler, seekHandler, storeFilesHandler, stepListHandler, stepDownloadHandler, stepSeekHandler, stepRawHandler, fromRawBase, stepBundleHandler, stepExtrasHandler, stepArtifactStatusHandler, resolveStepOutPath, ArtifactStatus (..), DirEntry (..), FileChunk, LineOffset, ByteOffset, fileChunkSize, maxViewableSize, checkViewableAndMime, parseSeekOffset) where
 
 import ApiTypes (DynamicJson (..))
 
+import Certificates (friendlyEvalError)
 import Control.Concurrent (forkIO)
 import Control.Concurrent.Async (mapConcurrently)
 import Control.Monad (unless, void, when)
@@ -20,11 +21,12 @@ import Data.Aeson (ToJSON (..), Value (Object), eitherDecode, eitherDecodeStrict
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (toLower)
+import Data.Either (isRight)
 import Data.List (intercalate, isPrefixOf)
 import qualified Data.Text.Lazy as TL
 import qualified Data.Text.Lazy.Encoding as TLE
 
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text, unpack)
@@ -35,9 +37,9 @@ import Effectful (Eff, IOE, (:>))
 import EffectRunner (runAppEffects)
 import Effects (AppM, Nix, pathPresent, probeMimeType)
 import GHC.Generics (Generic)
-import Handlers.Cold (coldFilesFor, refuseColdFile, refuseOffloadedIn, requireColdFiles)
+import Handlers.Cold (coldFilesFor, offloadedEnclosing, refuseColdFile, refuseOffloadedIn, requireColdFiles)
 import Handlers.RunStep (buildExtras)
-import Handlers.StepOutput (resolveStepOutPath)
+import Handlers.StepOutput (resolveStepOutPath, resolveStepOutPathEither)
 
 import qualified Handlers.Zip as Zip
 import Network.HTTP.Types (mkStatus, status200)
@@ -72,6 +74,44 @@ data DirEntry = DirEntry
     }
     deriving (Generic, Show, ToJSON)
 
+data ArtifactStatus = ArtifactStatus
+    { artifactState :: Text
+    , artifactMessage :: Maybe Text
+    }
+    deriving (Generic, Show, ToJSON)
+
+stepArtifactStatusHandler :: Int -> Maybe Text -> FilePath -> AppM ArtifactStatus
+stepArtifactStatusHandler stepId mCommit rel = do
+    eOutPath <- lift (resolveStepOutPathEither stepId mCommit)
+    case eOutPath of
+        Left err -> pure (ArtifactStatus "unresolvable" (Just (T.pack err)))
+        Right outPath -> do
+            let basePath = T.unpack outPath
+            assertNixStorePath basePath
+            let absPath = normalise (basePath </> rel)
+            assertInside absPath basePath
+            present <- lift (pathPresent basePath)
+            if not present
+                then pure (ArtifactStatus "not-built" Nothing)
+                else do
+                    mColdFiles <- lift (coldFilesFor outPath)
+                    if maybe False (isJust . flip offloadedEnclosing rel) mColdFiles
+                        then pure (ArtifactStatus "cold" (Just "This artifact is frozen in cold storage."))
+                        else do
+                            exists <- liftIO (stepFileExists basePath absPath rel)
+                            if exists
+                                then pure (ArtifactStatus "ready" Nothing)
+                                else pure (ArtifactStatus "missing-file" (Just ("'" <> T.pack rel <> "' was not found in this revision's built output.")))
+
+stepFileExists :: FilePath -> FilePath -> FilePath -> IO Bool
+stepFileExists basePath absPath rel = do
+    mZip <- resolveZipPath basePath rel
+    case mZip of
+        Just (zipPath, internalPath)
+            | null internalPath -> doesFileExist =<< resolveStorePath zipPath
+            | otherwise -> isRight <$> Zip.readZipFile zipPath internalPath
+        Nothing -> doesFileExist =<< resolveStorePath absPath
+
 stepListHandler :: Int -> Maybe Text -> Maybe FilePath -> AppM [DirEntry]
 stepListHandler stepId mCommit mRel = do
     outPath <- resolveStepOutPath stepId mCommit
@@ -82,7 +122,7 @@ stepListHandler stepId mCommit mRel = do
 requirePresent :: Text -> AppM ()
 requirePresent outPath = do
     present <- lift (pathPresent (T.unpack outPath))
-    unless present $ throwError err404
+    unless present $ throwError err404{errBody = "The step output at this revision is not built."}
 
 stepDownloadHandler :: Int -> Maybe Text -> FilePath -> AppM (Headers '[Header "Content-Disposition" Text, Header "Content-Length" Integer] (S.SourceT IO BS.ByteString))
 stepDownloadHandler stepId mCommit rel = do
@@ -102,8 +142,7 @@ stepRawHandler :: Int -> Maybe Text -> [String] -> Tagged AppM Application
 stepRawHandler stepId mCommit segments = Tagged $ \request respond -> do
     resolution <- runAppEffects $ runExceptT $ do
         outPath <- resolveStepOutPath stepId mCommit
-        present <- lift (pathPresent (T.unpack outPath))
-        unless present $ throwError err404
+        requirePresent outPath
         refuseColdFile outPath (joinPath segments)
         pure outPath
     case resolution of
@@ -364,7 +403,7 @@ stepExtrasHandler stepId mCommit mDirPath = do
     extrasResult <- lift $ runExceptT $ runNixEvalJsonApplyInRepo ctx applyExpr stepAttr
     extrasPath <- case extrasResult of
         Left err ->
-            throwError err500{errBody = TLE.encodeUtf8 (TL.pack ("Failed to evaluate extras outPath: " ++ err))}
+            throwError err500{errBody = TLE.encodeUtf8 (TL.pack (friendlyEvalError "Cannot evaluate extras at this revision" err))}
         Right output ->
             case eitherDecodeStrict' output :: Either String (Maybe FilePath) of
                 Left err ->

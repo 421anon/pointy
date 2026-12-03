@@ -23,7 +23,7 @@ import qualified Data.Text.Lazy.Encoding as TLE
 import qualified Data.Vector as V
 import Effectful (Eff, IOE, (:>))
 import Effects (AppM, Eval)
-import Certificates (evalProjectDefinition, evalProjectDefinitions, withWriteRepoTransaction)
+import Certificates (evalProjectDefinition, evalProjectDefinitions, friendlyEvalError, withWriteRepoTransaction)
 import Handlers.Statuses (forkBroadcastProjectStatusAtHead)
 import Handlers.StepReview (ensureStepsUnreviewed)
 import ProjectFiles (applyTreeOpsIn, applyTreeOpsInWith, nextProjectId, projectFilePath, rewriteNixFile, srcFilesPath, stepFilePath, valueToNix)
@@ -55,7 +55,7 @@ readJsonAtCommitWithHead commit action = do
         action headContext (ReadRepoContext (readRepoPath headContext) targetCommit)
     case result of
         Right output -> return (DynamicJson (encode output))
-        Left err -> throwError $ err500{errBody = TLE.encodeUtf8 (TL.pack err)}
+        Left err -> throwError $ err500{errBody = TLE.encodeUtf8 (TL.pack (friendlyEvalError "" err))}
 
 data RecordTimes = RecordTimes
     { recordModifiedTimes :: Map.Map FilePath T.Text

@@ -15,10 +15,11 @@ module Handlers.Download (
 where
 
 import Control.Monad (unless, when)
-import Control.Monad.Except (ExceptT (..), throwError)
+import Control.Monad.Except (ExceptT (..), liftEither, throwError)
 import Data.Aeson (FromJSON (..), Value (..), eitherDecode, eitherDecodeStrict', withObject, (.:))
 import qualified Data.Aeson.Key as AK
 import qualified Data.Aeson.KeyMap as KM
+import StepConfigCompat (discoverTemplatesObject)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Lazy as LB
 import Data.Char (isSpace, toLower)
@@ -89,19 +90,14 @@ prefetchFile url = do
 discoverDownloadTemplates :: (RepoContext ctx, Eval :> es) => ctx -> ExceptT String (Eff es) (Set Text)
 discoverDownloadTemplates ctx = do
     output <- runNixEvalJsonInRepo ctx "#pointy.stepConfig"
-    case eitherDecodeStrict' output of
-        Left err -> throwError $ "Failed to decode stepConfig JSON: " ++ err
-        Right (Object km) ->
-            case KM.lookup "templates" km of
-                Just (Object templates) ->
-                    return $
-                        Set.fromList
-                            [ AK.toText key
-                            | (key, Object tpl) <- KM.toList templates
-                            , Just (String "download") <- [KM.lookup "kind" tpl]
-                            ]
-                _ -> throwError "stepConfig has no `templates` object"
-        Right _ -> throwError "stepConfig is not a JSON object"
+    val <- either (throwError . ("Failed to decode stepConfig JSON: " ++)) pure (eitherDecodeStrict' output)
+    templates <- liftEither (discoverTemplatesObject val)
+    return $
+        Set.fromList
+            [ AK.toText key
+            | (key, Object tpl) <- KM.toList templates
+            , Just (String "download") <- [KM.lookup "kind" tpl]
+            ]
 
 
 extractDownloadUrl :: Value -> Maybe Text

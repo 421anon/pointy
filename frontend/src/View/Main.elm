@@ -9,6 +9,7 @@ import Components.AgentPanel as AgentPanel
 import Components.StatusBar as StatusBar
 import Dict
 import Extra.Accessors exposing (orElseT, where_)
+import Extra.Http as Http
 import Flow exposing (Flow)
 import Html exposing (Html)
 import Html.Attributes
@@ -18,7 +19,7 @@ import Html.Keyed
 import Json.Decode as Decode
 import Maybe.Extra as Maybe
 import Model.Core as Model exposing (Model)
-import Model.Lenses exposing (areaCapture, artifactComparison, artifactTableContent, artifactTableFor, currentProject, name, shownArtifactTitle, stepRecordById, toasts)
+import Model.Lenses exposing (areaCapture, artifactComparison, artifactStatusAvailability, artifactStatusFor, artifactTableContent, artifactTableFor, currentProject, name, shownArtifactTitle, stepRecordById, toasts)
 import Model.Lib as Lib
 import Model.Shadow exposing (StepConfigEntry)
 import Model.TableSpec as TableSpec
@@ -118,39 +119,141 @@ viewArtifact model artifact =
 
         isTable =
             Model.isDelimitedPath artifact.path
+
+        availability =
+            try (artifactStatusFor artifact << artifactStatusAvailability) model
+                |> Maybe.withDefault NotAsked
+
+        isArtifactReady =
+            availability == Success Model.ArtifactReady
+
+        isBuilding =
+            (Dict.get artifact.stepId (Model.getPendingBuilds model) |> Maybe.map .revision) == Just artifact.commit
+
+        mNewerBuilt =
+            newerArtifactRevision model artifact
+                |> Maybe.filter .built
+
+        artifactBody =
+            case availability of
+                Success Model.ArtifactReady ->
+                    if isTable then
+                        Html.div [ Html.Attributes.class "artifact-viewer-table" ]
+                            [ try (artifactTableFor artifact << artifactTableContent) model
+                                |> Maybe.withDefault NotAsked
+                                |> TextContent.view "artifact-viewer-text"
+                                    Actions.updateArtifactTable
+                                    [ Html.a
+                                        [ Html.Attributes.href (Api.stepFileDownloadUrl artifact.stepId (Just artifact.commit) artifact.path)
+                                        , Html.Attributes.download ""
+                                        , Html.Attributes.class "dir-item-icon-btn"
+                                        , Html.Attributes.title "Download"
+                                        ]
+                                        [ icon True "download" ]
+                                    ]
+                            ]
+
+                    else
+                        Html.node "iframe"
+                            [ Html.Attributes.id Actions.artifactFrameId
+                            , Html.Attributes.src (Api.stepFileBundleUrl artifact.stepId artifact.commit artifact.path)
+                            , Html.Attributes.attribute "sandbox" "allow-same-origin allow-scripts allow-top-navigation-by-user-activation allow-popups allow-popups-to-escape-sandbox"
+                            , Html.Attributes.class "artifact-viewer-frame"
+                            , Html.Events.on "load" (Decode.map Actions.setArtifactTitle (Decode.maybe (Decode.at [ "target", "contentDocument", "title" ] Decode.string)))
+                            ]
+                            []
+
+                Success Model.ArtifactNotBuilt ->
+                    viewArtifactState
+                        { title = "Artifact not built"
+                        , message = "The artifact at revision " ++ String.left 12 artifact.commit ++ " is not built."
+                        , isError = False
+                        , actions =
+                            [ if isBuilding then
+                                Html.button
+                                    [ Html.Attributes.class "btn"
+                                    , Html.Attributes.type_ "button"
+                                    , Html.Attributes.disabled True
+                                    ]
+                                    [ iconCustom True "progress_activity" [ Html.Attributes.class "step-review-build-spinner", Html.Attributes.attribute "aria-hidden" "true" ]
+                                    , Html.text "Building…"
+                                    ]
+
+                              else
+                                Html.button
+                                    [ Html.Attributes.class "btn"
+                                    , Html.Attributes.type_ "button"
+                                    , Html.Events.onClick (Actions.buildArtifactRevision artifact)
+                                    ]
+                                    [ iconCustom True "play_arrow" [ Html.Attributes.attribute "aria-hidden" "true" ]
+                                    , Html.text "Build"
+                                    ]
+                            , Html.viewMaybe
+                                (\newer ->
+                                    Html.button
+                                        [ Html.Attributes.class "btn"
+                                        , Html.Attributes.type_ "button"
+                                        , Html.Events.onClick (Actions.showArtifactRevision newer.revision)
+                                        ]
+                                        [ Html.text "View newer revision" ]
+                                )
+                                mNewerBuilt
+                            ]
+                        }
+
+                Success (Model.ArtifactCold message) ->
+                    viewArtifactState
+                        { title = "Artifact frozen in cold storage"
+                        , message = message
+                        , isError = False
+                        , actions =
+                            [ Html.button
+                                [ Html.Attributes.class "btn"
+                                , Html.Attributes.type_ "button"
+                                , Html.Events.onClick (Actions.rewarmArtifactFile artifact)
+                                ]
+                                [ iconCustom True "ac_unit" [ Html.Attributes.attribute "aria-hidden" "true" ]
+                                , Html.text "Rewarm"
+                                ]
+                            ]
+                        }
+
+                Success (Model.ArtifactMissingFile message) ->
+                    viewArtifactState
+                        { title = "Artifact not found"
+                        , message = message
+                        , isError = True
+                        , actions = []
+                        }
+
+                Success (Model.ArtifactUnresolvable message) ->
+                    viewArtifactState
+                        { title = "Cannot load artifact"
+                        , message = message
+                        , isError = True
+                        , actions = []
+                        }
+
+                Error err ->
+                    viewArtifactState
+                        { title = "Failed to check artifact"
+                        , message = Http.errorMessage err
+                        , isError = True
+                        , actions = []
+                        }
+
+                _ ->
+                    Html.div [ Html.Attributes.class "artifact-viewer-state" ]
+                        [ Html.span [ Html.Attributes.class "shimmer-text shimmer-text--high-contrast" ] [ Html.text "Loading artifact…" ] ]
     in
     Html.div [ Html.Attributes.class "artifact-viewer" ]
         [ Html.div [ Html.Attributes.class "artifact-viewer-main" ]
-            [ if isTable then
-                Html.div [ Html.Attributes.class "artifact-viewer-table" ]
-                    [ try (artifactTableFor artifact << artifactTableContent) model
-                        |> Maybe.withDefault NotAsked
-                        |> TextContent.view "artifact-viewer-text"
-                            Actions.updateArtifactTable
-                            [ Html.a
-                                [ Html.Attributes.href (Api.stepFileDownloadUrl artifact.stepId (Just artifact.commit) artifact.path)
-                                , Html.Attributes.download ""
-                                , Html.Attributes.class "dir-item-icon-btn"
-                                , Html.Attributes.title "Download"
-                                ]
-                                [ icon True "download" ]
-                            ]
-                    ]
-
-              else
-                Html.node "iframe"
-                    [ Html.Attributes.id Actions.artifactFrameId
-                    , Html.Attributes.src (Api.stepFileBundleUrl artifact.stepId artifact.commit artifact.path)
-                    , Html.Attributes.attribute "sandbox" "allow-same-origin allow-scripts allow-top-navigation-by-user-activation allow-popups allow-popups-to-escape-sandbox"
-                    , Html.Attributes.class "artifact-viewer-frame"
-                    , Html.Events.on "load" (Decode.map Actions.setArtifactTitle (Decode.maybe (Decode.at [ "target", "contentDocument", "title" ] Decode.string)))
-                    ]
-                    []
-            , Html.viewIf (not isTable) (Html.viewMaybe (AreaCapture.view (Model.getAgent model)) (Model.getAreaCapture model))
+            [ artifactBody
+            , Html.viewIf (not isTable && isArtifactReady) (Html.viewMaybe (AreaCapture.view (Model.getAgent model)) (Model.getAreaCapture model))
             , Html.div [ Html.Attributes.class "artifact-viewer-actions" ]
                 [ Html.viewMaybe (viewNewerRevisionNotice model artifact.stepId) (newerArtifactRevision model artifact)
                 , Html.div [ Html.Attributes.class "artifact-viewer-action-group" ]
-                    [ Html.viewIf (not isTable)
+                    [ Html.viewIf (not isTable && isArtifactReady)
                         (Html.button
                             [ Html.Attributes.class "artifact-viewer-action artifact-viewer-action--agent"
                             , Html.Attributes.type_ "button"
@@ -178,6 +281,23 @@ viewArtifact model artifact =
         , AgentPanel.view model
         , AgentPanel.viewLightbox model
         , viewToasts model
+        ]
+
+
+viewArtifactState : { title : String, message : String, isError : Bool, actions : List (Html (Flow Model ())) } -> Html (Flow Model ())
+viewArtifactState state =
+    Html.div [ Html.Attributes.class "artifact-viewer-state" ]
+        [ Html.div
+            [ Html.Attributes.classList
+                [ ( "artifact-viewer-state-card", True )
+                , ( "artifact-viewer-state-card--error", state.isError )
+                ]
+            ]
+            [ Html.h2 [ Html.Attributes.class "artifact-viewer-state-title" ] [ Html.text state.title ]
+            , Html.p [ Html.Attributes.class "artifact-viewer-state-message" ] [ Html.text state.message ]
+            , Html.viewIf (not (List.isEmpty state.actions))
+                (Html.div [ Html.Attributes.class "artifact-viewer-state-actions" ] state.actions)
+            ]
         ]
 
 

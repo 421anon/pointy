@@ -5,6 +5,7 @@ module Handlers.Cold (
     coldStatusFor,
     isOffloadingFile,
     mapColdProvider,
+    offloadedEnclosing,
     onloadable,
     requireColdFiles,
     refuseColdFile,

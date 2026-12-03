@@ -559,6 +559,7 @@ type alias StatusReport =
 type PendingBuildKind
     = RunFromWorkspace
     | BuildForReview
+    | BuildForArtifact
 
 
 type alias PendingBuild =
@@ -2184,6 +2185,7 @@ type Model
         , organizeContextMenu : Maybe OrganizeContextMenu
         , organizeDrag : Maybe OrganizeDrag
         , gutterDrag : Maybe GutterDrag
+        , artifactStatus : Maybe ArtifactStatus
         , artifactTable : Maybe ArtifactTable
         , artifactTitle : Maybe String
         , areaCapture : Maybe AreaCapture
@@ -2313,6 +2315,20 @@ areaDragRect drag =
     , y = min drag.anchor.y drag.cursor.y
     , width = abs (drag.cursor.x - drag.anchor.x)
     , height = abs (drag.cursor.y - drag.anchor.y)
+    }
+
+
+type ArtifactAvailability
+    = ArtifactReady
+    | ArtifactNotBuilt
+    | ArtifactCold String
+    | ArtifactMissingFile String
+    | ArtifactUnresolvable String
+
+
+type alias ArtifactStatus =
+    { artifact : Route.ArtifactParams
+    , availability : ApiData ArtifactAvailability
     }
 
 
@@ -2757,6 +2773,11 @@ getAreaCapture (Model model) =
     model.areaCapture
 
 
+getArtifactStatus : Model -> Maybe ArtifactStatus
+getArtifactStatus (Model model) =
+    model.artifactStatus
+
+
 getArtifactTable : Model -> Maybe ArtifactTable
 getArtifactTable (Model model) =
     model.artifactTable
@@ -2869,6 +2890,7 @@ initialModel key route flags =
         , organizeDrag = Nothing
         , gutterDrag = Nothing
         , areaCapture = Nothing
+        , artifactStatus = Nothing
         , artifactTable = Nothing
         , artifactTitle = Nothing
         , compareState = CompareIdle

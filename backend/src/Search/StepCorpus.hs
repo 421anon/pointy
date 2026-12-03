@@ -27,6 +27,7 @@ import Effectful (Eff, IOE, (:>))
 import Effects (Eval)
 import ProjectTree (ChildRef (..), projectChildRefs, projectIds, projectObject)
 import Search.Store (Corpus (..), CorpusSnapshot (..), SearchDocument (..))
+import StepConfigCompat (normalizeStepConfigValue)
 import UserRepo (ReadRepoContext (..), runNixEvalJsonInRepo, withReadRepoTransaction)
 
 data StepEntry = StepEntry
@@ -61,7 +62,7 @@ buildDocuments :: (Eval :> es, IOE :> es) => ReadRepoContext -> ExceptT String (
 buildDocuments ctx = do
     projects <- evalProjectDefinitions ctx
     stepConfigOutput <- runNixEvalJsonInRepo ctx "#pointy.stepConfig"
-    stepConfig <- either (throwError . ("Failed to read the step configuration: " ++)) pure (decodeJson stepConfigOutput)
+    stepConfig <- normalizeStepConfigValue <$> either (throwError . ("Failed to read the step configuration: " ++)) pure (decodeJson stepConfigOutput)
     let entries = stepEntriesOf projects
         names = Map.fromList [(entryId entry, entryName entry) | entry <- entries]
         paths = folderPaths projects

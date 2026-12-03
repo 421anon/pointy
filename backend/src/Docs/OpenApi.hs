@@ -34,7 +34,7 @@ import Handlers.StepReview (ReviewRequest, StepComparison, StepReviewReport)
 import Handlers.ChatSearch (ChatSearchRequest, ChatSearchResponse)
 import Handlers.StepSearch (StepSearchInfo, StepSearchRequest, StepSearchResponse)
 import StorageBus (RevisionBatch, RevisionRefusal, StorageBlocker, StorageCapacity, StorageRevision, StorageView)
-import Handlers.Store (ByteOffset, DirEntry, FileChunk, LineOffset)
+import Handlers.Store (ArtifactStatus, ByteOffset, DirEntry, FileChunk, LineOffset)
 import Network.HTTP.Media ((//))
 import Servant
 import Servant.Multipart (MultipartData, MultipartForm', Tmp)
@@ -247,6 +247,7 @@ instance ToSchema LineOffset where
 instance ToSchema ByteOffset where
     declareNamedSchema _ = declareNamedSchema (Proxy :: Proxy Int)
 
+instance ToSchema ArtifactStatus
 instance ToSchema DirEntry
 instance ToSchema FileChunk
 

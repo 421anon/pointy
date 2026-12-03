@@ -2554,6 +2554,54 @@ updateDelimitedGrid recordId path =
     Flow.over (fileDelimitedGridAt recordId path << just << gridState)
 
 
+loadArtifactStatus : Route.ArtifactParams -> Flow Model ()
+loadArtifactStatus artifact =
+    Flow.setAll artifactStatus (Just { artifact = artifact, availability = NotAsked })
+        |> Flow.seq
+            (callApi (artifactStatusFor artifact << artifactStatusAvailability)
+                (Api.fetchArtifactStatus artifact.stepId artifact.commit artifact.path)
+            )
+        |> FlowError.foldResult
+            (\availability ->
+                if availability == Model.ArtifactReady && Model.isDelimitedPath artifact.path then
+                    Flow.async (loadArtifactTable artifact)
+
+                else
+                    Flow.setAll artifactTable Nothing
+            )
+            (always (Flow.pure ()))
+
+
+buildArtifactRevision : Route.ArtifactParams -> Flow Model ()
+buildArtifactRevision artifact =
+    Flow.setAll artifactTable Nothing
+        |> Flow.seq (Flow.over pendingBuilds (Dict.insert artifact.stepId { revision = artifact.commit, kind = Model.BuildForArtifact }))
+        |> Flow.seq (Flow.over openColdInputs (Set.remove artifact.stepId))
+        |> Flow.seq (clearStepDetails artifact.stepId (Just artifact.commit))
+        |> Flow.seq (callApi void (Api.runStep artifact.stepId (Just artifact.commit)))
+        |> FlowError.foldResult
+            (always (Flow.pure ()))
+            (\error ->
+                Flow.over pendingBuilds (Dict.remove artifact.stepId)
+                    |> Flow.seq (addToast False (Http.errorMessage error))
+            )
+
+
+rewarmArtifactFile : Route.ArtifactParams -> Flow Model ()
+rewarmArtifactFile artifact =
+    Api.onloadColdFile artifact.stepId (Just artifact.commit) artifact.path
+        |> Flow.andThen
+            (\result ->
+                case result of
+                    Ok () ->
+                        addToast True "Rewarming file from cold storage…"
+                            |> Flow.seq (Flow.async (loadArtifactStatus artifact))
+
+                    Err error ->
+                        addToast False (Http.errorMessage error)
+            )
+
+
 loadArtifactTable : Route.ArtifactParams -> Flow Model ()
 loadArtifactTable artifact =
     if not (Model.isDelimitedPath artifact.path) then
@@ -5870,6 +5918,9 @@ settlePendingBuildFor kind stepId status_ =
                 Model.BuildForReview ->
                     settleReviewedBuild status_
 
+                Model.BuildForArtifact ->
+                    settleArtifactBuild stepId status_
+
                 Model.RunFromWorkspace ->
                     settleWorkspaceRun stepId status_
 
@@ -5890,6 +5941,35 @@ settleReviewedBuild status_ =
         StatusCertificationFailed mError ->
             Flow.async loadProjectReviews
                 |> Flow.seq (addToast False ("The viewed revision is built but its certification failed" ++ Maybe.unwrap "." ((++) ": ") mError))
+
+        _ ->
+            Flow.pure ()
+
+
+settleArtifactBuild : Int -> Status -> Flow Model ()
+settleArtifactBuild stepId status_ =
+    case status_ of
+        StatusSuccess ->
+            Flow.whenHas (stepArtifact stepId)
+                (\artifact ->
+                    Flow.async (loadArtifactStatus artifact)
+                        |> Flow.seq (Flow.async (loadArtifactComparison artifact))
+                )
+                |> Flow.seq (addToast True "The artifact at this revision is built.")
+
+        StatusFailure (Just error) ->
+            addToast False ("Building this revision failed: " ++ error)
+
+        StatusFailure Nothing ->
+            addToast False "Building this revision failed."
+
+        StatusCertificationFailed mError ->
+            Flow.whenHas (stepArtifact stepId)
+                (\artifact ->
+                    Flow.async (loadArtifactStatus artifact)
+                        |> Flow.seq (Flow.async (loadArtifactComparison artifact))
+                )
+                |> Flow.seq (addToast False ("The artifact at this revision is built, but its certification failed" ++ Maybe.unwrap "." ((++) ": ") mError))
 
         _ ->
             Flow.pure ()

@@ -6,7 +6,7 @@ import Http
 import Iso8601
 import Json.Decode as Decode exposing (Decoder, maybe)
 import Json.Decode.Pipeline exposing (custom, optional, required)
-import Model.Core as Model exposing (DirectoryItem(..), FileView, Status(..), StepRecord, TemplateSource(..), blankProject, blankStep)
+import Model.Core as Model exposing (ArtifactAvailability(..), DirectoryItem(..), FileView, Status(..), StepRecord, TemplateSource(..), blankProject, blankStep)
 import Model.Shadow exposing (Artifact, Field, Preset, Presets, StepArgValue(..), StepConfig, StepConfigEntry, StepRef, StepType(..), Widget(..), WithSrcFiles(..))
 
 
@@ -487,6 +487,34 @@ fileChunk =
         |> required "startLine" Decode.int
         |> required "endLine" Decode.int
         |> required "eof" Decode.bool
+
+
+artifactAvailability : Decoder ArtifactAvailability
+artifactAvailability =
+    Decode.map2 Tuple.pair
+        (Decode.field "artifactState" Decode.string)
+        (Decode.maybe (Decode.field "artifactMessage" Decode.string))
+        |> Decode.andThen
+            (\( state, mMessage ) ->
+                case state of
+                    "ready" ->
+                        Decode.succeed ArtifactReady
+
+                    "not-built" ->
+                        Decode.succeed ArtifactNotBuilt
+
+                    "cold" ->
+                        Decode.succeed (ArtifactCold (Maybe.withDefault "This artifact is frozen in cold storage." mMessage))
+
+                    "missing-file" ->
+                        Decode.succeed (ArtifactMissingFile (Maybe.withDefault "This file was not found in this revision's built output." mMessage))
+
+                    "unresolvable" ->
+                        Decode.succeed (ArtifactUnresolvable (Maybe.withDefault "Cannot evaluate this revision." mMessage))
+
+                    other ->
+                        Decode.fail ("Unknown artifact status: " ++ other)
+            )
 
 
 directoryItemGeneric : Decoder ( String, DirectoryItem )

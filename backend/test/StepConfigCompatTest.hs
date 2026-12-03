@@ -1,0 +1,120 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module Main (main) where
+
+import Certificates (friendlyEvalError)
+import Control.Monad (unless)
+import Data.Aeson (Value (..), eitherDecodeStrict', encode, object, (.=))
+import qualified Data.Aeson.Key as AK
+import qualified Data.Aeson.KeyMap as KM
+import qualified Data.ByteString.Lazy as LBS
+import qualified Data.Vector as V
+import Data.Text (Text)
+import StepConfigCompat (discoverTemplatesObject, normalizeStepConfigBytes, normalizeStepConfigValue)
+
+main :: IO ()
+main = do
+    testLegacyNormalization
+    testV4Passthrough
+    testFriendlyEvalError
+
+testLegacyNormalization :: IO ()
+testLegacyNormalization = do
+    let legacy =
+            object
+                [ "script"
+                    .= object
+                        [ "displayName" .= ("Script" :: String)
+                        , "description" .= ("Run a script" :: String)
+                        , "sortKey" .= (6 :: Int)
+                        , "type"
+                            .= object
+                                [ "derivation"
+                                    .= object
+                                        [ "withSrcFiles" .= True
+                                        , "args"
+                                            .= object
+                                                [ "body"
+                                                    .= object
+                                                        [ "description" .= ("Body" :: String)
+                                                        , "displayName" .= ("Script body" :: String)
+                                                        , "type" .= object ["string" .= object ["display" .= object ["code" .= object ["language" .= ("shell" :: String)]]]]
+                                                        ]
+                                                , "nixDeps"
+                                                    .= object
+                                                        [ "description" .= ("Deps" :: String)
+                                                        , "type" .= object ["list" .= object ["string" .= object ["autocomplete" .= ("nixDeps" :: String), "display" .= object []]]]
+                                                        ]
+                                                , "stepDeps"
+                                                    .= object
+                                                        [ "description" .= ("Upstream" :: String)
+                                                        , "type" .= object ["list" .= object ["step" .= object []]]
+                                                        ]
+                                                , "mode"
+                                                    .= object
+                                                        [ "description" .= ("Mode" :: String)
+                                                        , "type" .= object ["enum" .= (["fast", "accurate"] :: [String]), "enumDisplayNames" .= object ["fast" .= ("Fast" :: String)]]
+                                                        ]
+                                                ]
+                                        ]
+                                ]
+                        ]
+                , "dataSource"
+                    .= object
+                        [ "displayName" .= ("Data source" :: String)
+                        , "description" .= ("Upload reads" :: String)
+                        , "sortKey" .= (2 :: Int)
+                        , "type" .= object ["fileUpload" .= object ["allowedExtensions" .= ([".fastq.gz"] :: [String])]]
+                        ]
+                , "download"
+                    .= object
+                        [ "displayName" .= ("Download" :: String)
+                        , "description" .= ("Fetch URL" :: String)
+                        , "sortKey" .= (0 :: Int)
+                        , "type" .= object ["download" .= object []]
+                        ]
+                ]
+    normalizedBytes <- either fail pure (normalizeStepConfigBytes (LBS.toStrict (encode legacy)))
+    decoded <- either fail pure (eitherDecodeStrict' (LBS.toStrict normalizedBytes))
+    assertField "version" (Number 4) decoded
+    templates <- either fail pure (discoverTemplatesObject decoded)
+    assertKeyKind "script" "derivation" templates
+    assertKeyKind "dataSource" "upload" templates
+    assertKeyKind "download" "download" templates
+    case KM.lookup "script" templates of
+        Just (Object scriptObj) -> case KM.lookup "fields" scriptObj of
+            Just (Array fields) -> assertBool "script has 4 fields" (V.length fields == 4)
+            _ -> fail "script missing fields array"
+        _ -> fail "missing script template"
+
+testV4Passthrough :: IO ()
+testV4Passthrough = do
+    let v4 =
+            object
+                [ "version" .= (4 :: Int)
+                , "templates"
+                    .= object
+                        [ "download" .= object ["kind" .= ("download" :: String), "fields" .= Array V.empty]
+                        ]
+                ]
+    assertBool "v4 stepConfig passes through unchanged" (normalizeStepConfigValue v4 == v4)
+
+testFriendlyEvalError :: IO ()
+testFriendlyEvalError = do
+    let raw = "stderr: error: opening file \"/root/src/pointy-lang\": Permission denied"
+        msg = friendlyEvalError "Cannot evaluate step configuration at this revision" raw
+    assertBool "permission denied path is summarized cleanly" (msg == "Cannot evaluate step configuration at this revision: This revision references an inaccessible local path (/root/src/pointy-lang) and cannot be evaluated on the server.")
+
+assertField :: AK.Key -> Value -> Value -> IO ()
+assertField key expected (Object obj) =
+    unless (KM.lookup key obj == Just expected) $
+        fail ("Expected field " ++ AK.toString key ++ " = " ++ show expected ++ ", got " ++ show (KM.lookup key obj))
+assertField key _ _ = fail ("Expected JSON object for key " ++ AK.toString key)
+
+assertKeyKind :: AK.Key -> Text -> KM.KeyMap Value -> IO ()
+assertKeyKind key expected templates = case KM.lookup key templates of
+    Just (Object tpl) -> assertField "kind" (String expected) (Object tpl)
+    _ -> fail ("Missing template " ++ AK.toString key)
+
+assertBool :: String -> Bool -> IO ()
+assertBool label cond = unless cond (fail label)

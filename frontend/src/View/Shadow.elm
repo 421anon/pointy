@@ -41,10 +41,22 @@ viewStepConfigUnavailable : Model -> Html msg
 viewStepConfigUnavailable model =
     case Model.getStepConfig model of
         ApiData.Error error ->
-            Html.div []
+            let
+                mLatestRoute =
+                    case (Model.getRoute model).page of
+                        Route.Project params ->
+                            Maybe.map (\_ -> Route.fromPage (Route.Project { params | mCommit = Nothing, mCompare = Nothing })) params.mCommit
+
+                        _ ->
+                            Nothing
+            in
+            Html.div [ Html.Attributes.class "project-config-error" ]
                 [ Html.h2 [] [ Html.text "Step config failed to load" ]
                 , Html.p [] [ Html.text (Http.errorMessage error) ]
-                , Html.a [ Route.href (Route.fromPage (Route.projectPage [] Nothing)) ] [ Html.text "Go home" ]
+                , Html.div [ Html.Attributes.class "project-config-error-actions" ]
+                    [ Html.viewMaybe (\latest -> Html.a [ Route.href latest ] [ Html.text "View latest version" ]) mLatestRoute
+                    , Html.a [ Route.href (Route.fromPage (Route.projectPage [] Nothing)) ] [ Html.text "Go home" ]
+                    ]
                 ]
 
         _ ->

@@ -17,6 +17,7 @@ module Certificates (
     decodeProjectDefinitions,
     checkRevision,
     errorSummary,
+    friendlyEvalError,
     withWriteRepoTransaction,
     rawStatusesFor,
     runningBuildKeys,
@@ -46,10 +47,10 @@ import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Bool (bool)
 import Data.ByteString (ByteString)
 import Data.Either (isRight)
-import Data.List (dropWhileEnd, find, intercalate, isPrefixOf, sortOn, stripPrefix, tails)
+import Data.List (dropWhileEnd, find, intercalate, isInfixOf, isPrefixOf, sortOn, stripPrefix, tails)
 import Data.Map (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, fromMaybe, isNothing)
+import Data.Maybe (catMaybes, fromMaybe, isNothing, mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text, pack, unpack)
 import qualified Data.Text.Encoding as TE
@@ -99,10 +100,13 @@ getProjectCertificates pid targetCommit = runExceptT $ do
             else
                 if null ids
                     then pure Map.empty
-                    else
-                        withExceptT ("Failed to evaluate project certificates: " ++) $
-                            fmap (Map.mapMaybe id) $
+                    else do
+                        legacy <-
+                            withExceptT ("Failed to evaluate project certificates: " ++) $
                                 runJson ctx (projectAttr pid) legacyProjectCertificates
+                        case legacy :: Maybe (Map Int (Maybe StepPaths)) of
+                            Just m -> pure (Map.mapMaybe id m)
+                            Nothing -> Map.fromList . mapMaybe (\(sid, mp) -> fmap (\p -> (sid, p)) mp) <$> resolveCertificatePaths ctx ids
     pure $ fillInvalid ids paths
 
 certificatesForKeys :: (Eval :> es, IOE :> es) => ReadRepoContext -> Text -> [Int] -> ExceptT String (Eff es) (Map Int StepPaths)
@@ -118,7 +122,7 @@ fillInvalid ids paths =
         Map.fromList [(sid, StepPaths invalidCertificate invalidCertificate) | sid <- ids, Map.notMember sid paths]
 
 legacyProjectCertificates :: String
-legacyProjectCertificates = "project: builtins.mapAttrs (id: certificate: if certificate == null then null else { inherit certificate; output = project.outPaths.${id} or certificate; }) (project.certificates or project.outPaths)"
+legacyProjectCertificates = "project: if project ? certificates || project ? outPaths then builtins.mapAttrs (id: certificate: if certificate == null then null else { inherit certificate; output = project.outPaths.${id} or certificate; }) (project.certificates or project.outPaths) else null"
 
 resolveKeys :: (Eval :> es, IOE :> es) => ReadRepoContext -> [Int] -> ExceptT String (Eff es) (Map Int (Maybe Text))
 resolveKeys ctx = bisectBatch evaluateKeys reportMissingKey
@@ -207,6 +211,17 @@ errorSummary text = case [rest | rest@(line : _) <- tails cleaned, "error:" `isP
     describe [] = ""
     location (next : _) | Just path <- stripPrefix "at " next = ["at " ++ storeRelative (dropWhileEnd (== ':') path)]
     location _ = []
+
+friendlyEvalError :: String -> String -> String
+friendlyEvalError prefix raw =
+    let summary = errorSummary raw
+        detail
+            | "Permission denied" `isInfixOf` summary
+            , Just rest <- stripPrefix "opening file \"" summary =
+                "This revision references an inaccessible local path (" ++ takeWhile (/= '"') rest ++ ") and cannot be evaluated on the server."
+            | null summary = "Evaluation failed."
+            | otherwise = summary
+     in if null prefix then detail else prefix ++ ": " ++ detail
 
 storeRelative :: String -> String
 storeRelative path = case [rest | rest <- tails path, "/nix/store/" `isPrefixOf` rest] of

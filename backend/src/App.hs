@@ -36,7 +36,7 @@ import Handlers.Steps (noticesHandler, patchStepHandler, postStepHandler)
 import Control.Concurrent (forkIO)
 import Control.Monad (void)
 import Handlers.Storage (deleteRevisionHandler, deleteRevisionsHandler, offloadHandler, offloadRevisionsHandler, offloadStepHandler, onloadRevisionHandler, onloadStepHandler, runStorageCenter, storageHandler)
-import Handlers.Store (stepBundleHandler, stepDownloadHandler, stepExtrasHandler, stepListHandler, stepRawHandler, stepSeekHandler)
+import Handlers.Store (stepArtifactStatusHandler, stepBundleHandler, stepDownloadHandler, stepExtrasHandler, stepListHandler, stepRawHandler, stepSeekHandler)
 import Handlers.Upload (uploadHandler)
 import IngestBus (awaitIngestsDrain, beginDrainingIngests)
 import Data.String (fromString)
@@ -66,6 +66,7 @@ server =
         :<|> stepRawHandler
         :<|> stepBundleHandler
         :<|> stepExtrasHandler
+        :<|> stepArtifactStatusHandler
         :<|> listSrcFilesHandler
         :<|> downloadSrcFilesHandler
         :<|> seekSrcFilesHandler

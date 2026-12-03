@@ -20,7 +20,7 @@ import Handlers.StepReview (ReviewRequest, StepComparison, StepReviewReport)
 import Handlers.StepInputs (ColdInputsView)
 import Handlers.ChatSearch (ChatSearchRequest, ChatSearchResponse)
 import Handlers.StepSearch (StepSearchInfo, StepSearchRequest, StepSearchResponse)
-import Handlers.Store (DirEntry, FileChunk)
+import Handlers.Store (ArtifactStatus, DirEntry, FileChunk)
 import StorageBus (RevisionBatch, StorageView)
 import Servant
 import Servant.Multipart (MultipartData, MultipartForm, Tmp)
@@ -295,6 +295,15 @@ type StepFileExtras =
         :> QueryParam "commit" Text
         :> QueryParam "path" FilePath
         :> Get '[RawJSON] DynamicJson
+
+type GetStepArtifactStatus =
+    "step-files"
+        :> "artifact-status"
+        :> Description "Checks whether a file in a step's output directory at a commit is built, frozen in cold storage, missing from the built output, or unresolvable."
+        :> ReqId
+        :> QueryParam "commit" Text
+        :> QueryParam' '[Required] "path" FilePath
+        :> Get '[JSON] ArtifactStatus
 
 type DownloadSrcFile =
     "src-files"
@@ -613,6 +622,7 @@ type API =
         :<|> RawStepFile
         :<|> BundleStepFile
         :<|> StepFileExtras
+        :<|> GetStepArtifactStatus
         :<|> ListSrcFiles
         :<|> DownloadSrcFile
         :<|> SrcFileSeek

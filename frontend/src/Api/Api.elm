@@ -9,6 +9,7 @@ module Api.Api exposing
     , deleteStorageRevision
     , deleteStorageRevisions
     , fetchAutocomplete
+    , fetchArtifactStatus
     , fetchColdStatus
     , fetchCommitHash
     , fetchDirectoryContents
@@ -67,7 +68,7 @@ import Http
 import Json.Decode
 import Json.Encode
 import Maybe.Extra as Maybe
-import Model.Core exposing (BaseRecord, ColdInputs, ColdStatus, DirectoryItem, FileChunk, Notice, ProjectRecord, ProjectRollup, ReviewComparison, ReviewDraft, ReviewReport, ScratchListing, StepLog, StepRecord, StorageBatch, StorageView, TreeOp)
+import Model.Core exposing (ArtifactAvailability, BaseRecord, ColdInputs, ColdStatus, DirectoryItem, FileChunk, Notice, ProjectRecord, ProjectRollup, ReviewComparison, ReviewDraft, ReviewReport, ScratchListing, StepLog, StepRecord, StorageBatch, StorageView, TreeOp)
 import Model.Shadow exposing (Presets, StepConfig, StepType)
 import Model.TableSpec as TableSpec exposing (TableSpec)
 import Url.Builder as UrlBuilder
@@ -354,7 +355,7 @@ fetchProjects commit stepConfig =
     Flow.lift <|
         Http.get
             { url = appendCommitQuery "/backend/projects" commit
-            , expect = Http.expectJson identity (Decode.projectDecodes stepConfig)
+            , expect = Http.expectStringResponse identity (jsonResponse (Decode.projectDecodes stepConfig))
             }
 
 
@@ -363,7 +364,7 @@ fetchStepConfig commit =
     Flow.lift <|
         Http.get
             { url = appendCommitQuery "/backend/step-config" commit
-            , expect = Http.expectJson identity Decode.stepConfig
+            , expect = Http.expectStringResponse identity (jsonResponse Decode.stepConfig)
             }
 
 
@@ -372,7 +373,7 @@ fetchPresets commit =
     Flow.lift <|
         Http.get
             { url = appendCommitQuery "/backend/presets" commit
-            , expect = Http.expectJson identity Decode.presets
+            , expect = Http.expectStringResponse identity (jsonResponse Decode.presets)
             }
 
 
@@ -502,6 +503,17 @@ fetchDirectoryContents itemDecoder stepId commit folderPath =
             }
 
 
+fetchArtifactStatus : Int -> String -> List String -> Flow s (Result Http.Error ArtifactAvailability)
+fetchArtifactStatus stepId commit filePath =
+    Flow.lift <|
+        Http.get
+            { url =
+                UrlBuilder.absolute [ "backend", "step-files", "artifact-status" ]
+                    (stepFileQuery stepId (Just commit) ++ [ UrlBuilder.string "path" (String.join "/" filePath) ])
+            , expect = Http.expectStringResponse identity (jsonResponse Decode.artifactAvailability)
+            }
+
+
 fetchColdStatus : Int -> Maybe String -> Flow s (Result Http.Error ColdStatus)
 fetchColdStatus stepId commit =
     Flow.lift <|
@@ -538,7 +550,7 @@ fetchFileContents stepId commit filePath =
     Flow.lift <|
         Http.get
             { url = stepFileDownloadUrl stepId commit filePath
-            , expect = Http.expectString identity
+            , expect = Http.expectStringResponse identity (stringResponse identity)
             }
 
 

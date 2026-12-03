@@ -52,7 +52,7 @@ import Handlers.Statuses (forkBroadcastStatusForStepProjectsAtHead)
 import Network.HTTP.Types (status200, status500)
 import Network.Wai (Application, responseLBS)
 import NixStore (resolveStorePath)
-import Certificates (errorSummary, evaluatedProjectStepIds, withWriteRepoTransaction)
+import Certificates (errorSummary, evaluatedProjectStepIds, friendlyEvalError, withWriteRepoTransaction)
 import ProjectTree (projectStepEntries)
 import Servant (NoContent (..), ServerError (..), Tagged (..), err400, err409, err500)
 import System.Directory (createDirectoryIfMissing, doesFileExist, getHomeDirectory, renameFile)
@@ -141,7 +141,9 @@ getProjectReviewHandler projectId commit = do
 stepComparisonHandler :: Int -> Text -> Text -> AppM StepComparison
 stepComparisonHandler stepId revision commit = do
     result <- lift $ withReadRepoTransaction $ \context -> do
-        let outputAt revision_ = lookupOutPath stepId <$> ((`stepOutPaths` [stepId]) =<< commitContextEff (readRepoPath context) revision_)
+        let outputAt revision_ =
+                either (Left . friendlyEvalError "") id
+                    <$> lift (runExceptT (lookupOutPath stepId <$> ((`stepOutPaths` [stepId]) =<< commitContextEff (readRepoPath context) revision_)))
         viewedOutput <- outputAt commit
         revisionOutput <- outputAt revision
         hashes <- storeHashes (rights [viewedOutput, revisionOutput])
