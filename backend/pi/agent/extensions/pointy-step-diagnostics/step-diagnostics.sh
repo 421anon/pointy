@@ -42,10 +42,6 @@ while IFS= read -r line; do
 	esac
 done <"$summary_file"
 
-if [ "$cause" = "platform" ]; then
-	printf '\nThis is a platform problem, not a problem with the step. Do not change the step; tell the user that the platform could not run it and that they can run the step again later.\n'
-fi
-
 case "$cause" in
 step | upstream\ step\ *)
 	if [ -n "$log_rel" ] && [[ "$log_rel" == logs/* ]] && [ -f "$ledger_dir/$log_rel" ]; then
