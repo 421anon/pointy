@@ -32,11 +32,11 @@ runTests = do
             ( WatchSnapshot
                 "42|pointy-nix-build-x|comment|RUNNING|0:10|None\n"
                 (Just "pointy*|up|node1|idle\n")
-                [TerminalJob "41" "pointy-nix-build-x" (Just "OUT_OF_MEMORY"), TerminalJob "40" "pointy-nix-build-w" Nothing]
+                [TerminalJob "41" "pointy-nix-build-x" (Just "FAILED") (Just 75), TerminalJob "40" "pointy-nix-build-w" Nothing Nothing]
             )
         )
         ( parseWatchEvent
-            "{\"type\":\"snapshot\",\"jobs\":\"42|pointy-nix-build-x|comment|RUNNING|0:10|None\\n\",\"cluster\":\"pointy*|up|node1|idle\\n\",\"terminalJobs\":[{\"id\":\"41\",\"name\":\"pointy-nix-build-x\",\"state\":\"OUT_OF_MEMORY\"},{\"id\":\"40\",\"name\":\"pointy-nix-build-w\"}]}"
+            "{\"type\":\"snapshot\",\"jobs\":\"42|pointy-nix-build-x|comment|RUNNING|0:10|None\\n\",\"cluster\":\"pointy*|up|node1|idle\\n\",\"terminalJobs\":[{\"id\":\"41\",\"name\":\"pointy-nix-build-x\",\"state\":\"FAILED\",\"exitCode\":75},{\"id\":\"40\",\"name\":\"pointy-nix-build-w\"}]}"
         )
     assertEqual
         "a snapshot without terminal jobs is accepted"
@@ -75,21 +75,24 @@ runTests = do
     assertEqual "a terminal hint for another job id does not end a newer retry" Nothing newerDone
     unwatchJob "pointy-nix-build-y" third
 
-    recordTerminalStates [TerminalState "51" "pointy-nix-build-oom" "OUT_OF_MEMORY"]
+    recordTerminalStates [TerminalState "51" "pointy-nix-build-oom" "OUT_OF_MEMORY" Nothing]
     oomOutcome <- jobOutcome "pointy-nix-build-oom"
     assertEqual "an out-of-memory terminal state is the job's outcome" (Just OutOfMemory) oomOutcome
     recordSubmittedJob "pointy-nix-build-oom" "52"
-    recordTerminalStates [TerminalState "51" "pointy-nix-build-oom" "OUT_OF_MEMORY"]
+    recordTerminalStates [TerminalState "51" "pointy-nix-build-oom" "OUT_OF_MEMORY" Nothing]
     retriedOutcome <- jobOutcome "pointy-nix-build-oom"
     assertEqual "a resubmitted job hides the previous job's outcome, even when its state is resent" Nothing retriedOutcome
     recordSubmittedJob "pointy-nix-build-late" "61"
-    recordTerminalStates [TerminalState "61" "pointy-nix-build-late" "TIMEOUT"]
+    recordTerminalStates [TerminalState "61" "pointy-nix-build-late" "TIMEOUT" Nothing]
     recordSubmittedJob "pointy-nix-build-late" "61"
     lateOutcome <- jobOutcome "pointy-nix-build-late"
     assertEqual "a submission recorded after its own terminal state keeps that state" (Just TimeLimitReached) lateOutcome
-    recordTerminalStates [TerminalState "71" "pointy-nix-build-failed" "FAILED"]
+    recordTerminalStates [TerminalState "71" "pointy-nix-build-failed" "FAILED" (Just 1)]
     failedOutcome <- jobOutcome "pointy-nix-build-failed"
     assertEqual "an ordinary failure has no outcome beyond its build log" Nothing failedOutcome
+    recordTerminalStates [TerminalState "81" "pointy-nix-build-platform" "FAILED" (Just 75)]
+    platformOutcome <- jobOutcome "pointy-nix-build-platform"
+    assertEqual "a failure with the platform exit code is a platform failure" (Just PlatformFailed) platformOutcome
 
 lookupJob :: String -> [SlurmJob] -> Maybe SlurmJob
 lookupJob name = findJob

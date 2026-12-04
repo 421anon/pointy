@@ -68,19 +68,21 @@ import System.FilePath ((</>), takeFileName)
 import System.IO (IOMode (AppendMode), hClose, hFlush, openBinaryTempFile, withBinaryFile)
 import System.IO.Unsafe (unsafePerformIO)
 
-data JobOutcome = OutOfMemory | TimeLimitReached | NodeFailed
+data JobOutcome = OutOfMemory | TimeLimitReached | NodeFailed | PlatformFailed
     deriving (Eq, Show)
 
 data TerminalState = TerminalState
     { terminalStateJobId :: String
     , terminalStateJobName :: String
     , terminalStateName :: String
+    , terminalStateExitCode :: Maybe Int
     }
     deriving (Eq, Show)
 
 data LatestJob = LatestJob
     { latestJobId :: Integer
     , latestJobState :: Maybe Text
+    , latestJobExitCode :: Maybe Int
     }
     deriving (Eq, Show)
 
@@ -89,27 +91,34 @@ instance ToJSON LatestJob where
         object
             [ "id" .= latestJobId job
             , "state" .= latestJobState job
+            , "exitCode" .= latestJobExitCode job
             ]
 
 instance FromJSON LatestJob where
     parseJSON = withObject "LatestJob" $ \o ->
-        LatestJob <$> o .: "id" <*> o .:? "state"
+        LatestJob <$> o .: "id" <*> o .:? "state" <*> o .:? "exitCode"
 
-outcomeFromSlurmState :: String -> Maybe JobOutcome
-outcomeFromSlurmState "OUT_OF_MEMORY" = Just OutOfMemory
-outcomeFromSlurmState "TIMEOUT" = Just TimeLimitReached
-outcomeFromSlurmState "NODE_FAIL" = Just NodeFailed
-outcomeFromSlurmState _ = Nothing
+platformFailureExitCode :: Int
+platformFailureExitCode = 75
+
+outcomeFromSlurmState :: String -> Maybe Int -> Maybe JobOutcome
+outcomeFromSlurmState "OUT_OF_MEMORY" _ = Just OutOfMemory
+outcomeFromSlurmState "TIMEOUT" _ = Just TimeLimitReached
+outcomeFromSlurmState "NODE_FAIL" _ = Just NodeFailed
+outcomeFromSlurmState "FAILED" (Just code) | code == platformFailureExitCode = Just PlatformFailed
+outcomeFromSlurmState _ _ = Nothing
 
 outcomeMessage :: JobOutcome -> Text
 outcomeMessage OutOfMemory = "Ran out of memory: the step needed more than its memory requirement. Raise the requirement and run it again."
 outcomeMessage TimeLimitReached = "The run reached the platform's time limit before it finished."
 outcomeMessage NodeFailed = platformStoppedSummary
+outcomeMessage PlatformFailed = platformFailureSummary
 
 outcomeDomain :: JobOutcome -> FailureDomain
 outcomeDomain OutOfMemory = UserFailure
 outcomeDomain TimeLimitReached = InfraFailure
 outcomeDomain NodeFailed = InfraFailure
+outcomeDomain PlatformFailed = InfraFailure
 
 platformFailureSummary :: Text
 platformFailureSummary =
@@ -261,7 +270,7 @@ instance FromJSON RunAttempt where
 
 data LedgerEvent
     = AttemptEvent RunAttempt
-    | SlurmJobEvent Text Text (Maybe Text)
+    | SlurmJobEvent Text Text (Maybe Text) (Maybe Int)
     deriving (Eq, Show)
 
 instance ToJSON LedgerEvent where
@@ -270,12 +279,13 @@ instance ToJSON LedgerEvent where
             [ "type" .= ("attempt" :: Text)
             , "attempt" .= attempt
             ]
-    toJSON (SlurmJobEvent name jobId mState) =
+    toJSON (SlurmJobEvent name jobId mState mExitCode) =
         object
             [ "type" .= ("slurmJob" :: Text)
             , "jobName" .= name
             , "jobId" .= jobId
             , "state" .= mState
+            , "exitCode" .= mExitCode
             ]
 
 instance FromJSON LedgerEvent where
@@ -283,7 +293,7 @@ instance FromJSON LedgerEvent where
         kind <- o .: "type" :: Parser Text
         case kind of
             "attempt" -> AttemptEvent <$> o .: "attempt"
-            "slurmJob" -> SlurmJobEvent <$> o .: "jobName" <*> o .: "jobId" <*> o .:? "state"
+            "slurmJob" -> SlurmJobEvent <$> o .: "jobName" <*> o .: "jobId" <*> o .:? "state" <*> o .:? "exitCode"
             other -> fail ("unknown ledger event type: " ++ T.unpack other)
 
 data LedgerSnapshot = LedgerSnapshot
@@ -455,10 +465,10 @@ applyEvent (AttemptEvent attempt) ledger =
             , ledgerPendingLines = ledgerPendingLines ledger + 1
             , ledgerSeq = ledgerSeq ledger + 1
             }
-applyEvent (SlurmJobEvent name jobId mState) ledger =
+applyEvent (SlurmJobEvent name jobId mState mExitCode) ledger =
     let nextJobs = case numericJobId (T.unpack jobId) of
             Just number ->
-                boundedSlurmJobs (Map.insertWith laterJob name (LatestJob number mState) (ledgerSlurmJobs ledger))
+                boundedSlurmJobs (Map.insertWith laterJob name (LatestJob number mState mExitCode) (ledgerSlurmJobs ledger))
             Nothing -> ledgerSlurmJobs ledger
         nextAttempts = case Map.lookup name (ledgerByBuildKey ledger) >>= (`Map.lookup` ledgerAttempts ledger) of
             Just attempt | shouldAttach attempt ->
@@ -483,7 +493,11 @@ laterJob :: LatestJob -> LatestJob -> LatestJob
 laterJob candidate existing = case compare (latestJobId candidate) (latestJobId existing) of
     GT -> candidate
     LT -> existing
-    EQ -> existing{latestJobState = latestJobState candidate <|> latestJobState existing}
+    EQ ->
+        existing
+            { latestJobState = latestJobState candidate <|> latestJobState existing
+            , latestJobExitCode = latestJobExitCode candidate <|> latestJobExitCode existing
+            }
 
 boundedSlurmJobs :: Map Text LatestJob -> Map Text LatestJob
 boundedSlurmJobs known
@@ -530,7 +544,7 @@ persistEvent root event ledger = do
             hFlush handle
         case event of
             AttemptEvent attempt -> writeStepSummaryFile root attempt
-            SlurmJobEvent name _ _ ->
+            SlurmJobEvent name _ _ _ ->
                 forM_ (Map.lookup name (ledgerByBuildKey ledger) >>= (`Map.lookup` ledgerAttempts ledger)) $ \attempt ->
                     writeStepSummaryFile root attempt
         if ledgerPendingLines ledger >= compactLineThreshold || Map.size (ledgerAttempts ledger) > maxRetainedAttempts
@@ -655,17 +669,26 @@ readAttemptLog attempt = case attemptLogFile attempt of
 
 recordSubmittedJob :: String -> String -> IO ()
 recordSubmittedJob jobName jobId =
-    appendAndPublish (SlurmJobEvent (T.pack jobName) (T.pack jobId) Nothing)
+    appendAndPublish (SlurmJobEvent (T.pack jobName) (T.pack jobId) Nothing Nothing)
 
 recordTerminalStates :: [TerminalState] -> IO ()
 recordTerminalStates states =
     forM_ states $ \state ->
-        appendAndPublish (SlurmJobEvent (T.pack (terminalStateJobName state)) (T.pack (terminalStateJobId state)) (Just (T.pack (terminalStateName state))))
+        appendAndPublish
+            ( SlurmJobEvent
+                (T.pack (terminalStateJobName state))
+                (T.pack (terminalStateJobId state))
+                (Just (T.pack (terminalStateName state)))
+                (terminalStateExitCode state)
+            )
 
 jobOutcome :: String -> IO (Maybe JobOutcome)
 jobOutcome jobName = do
-    mState <- jobTerminalState jobName
-    pure (outcomeFromSlurmState . T.unpack =<< mState)
+    ledger <- ensureLedgerLoaded
+    pure $ do
+        job <- Map.lookup (T.pack jobName) (ledgerSlurmJobs ledger)
+        state <- latestJobState job
+        outcomeFromSlurmState (T.unpack state) (latestJobExitCode job)
 
 jobTerminalState :: String -> IO (Maybe Text)
 jobTerminalState jobName = do

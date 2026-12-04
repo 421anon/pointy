@@ -51,7 +51,8 @@ let
         --job "$JOBID" \
         --name "$JOBNAME" \
         --account "''${ACCOUNT:-}" \
-        --state "''${JOBSTATE:-}" || true
+        --state "''${JOBSTATE:-}" \
+        --exit-code "''${EXITCODE:-}" || true
     fi
     exit 0
   '';

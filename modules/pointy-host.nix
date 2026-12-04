@@ -343,7 +343,10 @@ in
           backend already evaluated.
 
           Exit 0 means every output of that derivation is valid in the backend's store
-          and the build log is readable there. Any other exit leaves the build failed.
+          and the build log is readable there. Exit 75 means the build environment
+          failed rather than the build: the backend reports a platform failure and
+          never blames the step, whatever build log exists. Any other exit leaves the
+          build failed.
         '';
         example = "/run/current-system/sw/bin/pointy-realise";
       };

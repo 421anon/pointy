@@ -107,12 +107,13 @@ data NotifyOptions = NotifyOptions
     , optionJob :: Maybe String
     , optionName :: Maybe String
     , optionState :: Maybe String
+    , optionExitCode :: Maybe Int
     }
 
 parseNotify :: FilePath -> [String] -> Either String (FilePath, Event)
 parseNotify defaultPath arguments = do
     let (path, remaining) = parseSocket defaultPath arguments
-    options <- parseNotifyOptions (NotifyOptions "" Nothing Nothing Nothing Nothing) remaining
+    options <- parseNotifyOptions (NotifyOptions "" Nothing Nothing Nothing Nothing Nothing) remaining
     kind <- maybe (Left ("unknown event: " <> optionEvent options)) Right (parseEventKind (optionEvent options))
     Right
         ( path
@@ -122,6 +123,7 @@ parseNotify defaultPath arguments = do
             , eventJobId = optionJob options
             , eventJobName = optionName options
             , eventState = optionState options
+            , eventExitCode = optionExitCode options
             }
         )
 
@@ -137,6 +139,8 @@ parseNotifyOptions options ("--name" : value : rest) =
     parseNotifyOptions (options {optionName = present value}) rest
 parseNotifyOptions options ("--state" : value : rest) =
     parseNotifyOptions (options {optionState = present value}) rest
+parseNotifyOptions options ("--exit-code" : value : rest) =
+    parseNotifyOptions (options {optionExitCode = parseExitCode value}) rest
 parseNotifyOptions _ (unknown : _) = Left ("unknown notify argument: " <> unknown)
 
 present :: String -> Maybe String
@@ -148,7 +152,7 @@ usage = do
     hPutStrLn stderr "usage: pointy-slurm-broker serve [--socket PATH] [--heartbeat SECONDS] [--trusted-users root,slurm] [--account-watch-users USER] [--scope-prefix PREFIX] [--state-file PATH]"
     hPutStrLn stderr "       pointy-slurm-broker watch [--socket PATH] native"
     hPutStrLn stderr "       pointy-slurm-broker watch [--socket PATH] account ACCOUNT"
-    hPutStrLn stderr "       pointy-slurm-broker notify [--socket PATH] --event EVENT [--account ACCOUNT] [--job ID] [--name NAME] [--state STATE]"
+    hPutStrLn stderr "       pointy-slurm-broker notify [--socket PATH] --event EVENT [--account ACCOUNT] [--job ID] [--name NAME] [--state STATE] [--exit-code EXIT[:SIGNAL]]"
     exitWith (ExitFailure 2)
 
 usageFailure :: String -> IO a

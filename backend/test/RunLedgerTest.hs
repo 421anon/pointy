@@ -70,7 +70,7 @@ runTests ledgerDir = do
             "/nix/store/bbbb-step-102"
             "pointy-nix-build-bbbb"
             ["9001"]
-    recordTerminalStates [TerminalState "9001" "pointy-nix-build-bbbb" "OUT_OF_MEMORY"]
+    recordTerminalStates [TerminalState "9001" "pointy-nix-build-bbbb" "OUT_OF_MEMORY" Nothing]
     _ <-
         recordRunFailed
             102

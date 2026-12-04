@@ -48,7 +48,7 @@ import qualified Data.Text.Lazy as TL
 import qualified Data.Text.Lazy.Encoding as TLE
 import EffectRunner (runAppEffects)
 import Effects (App, AppM, Eval, Nix, StoreRelease, coldStorageConfigured, listDerivationRootJobs, pathPresent, pathValid, registerStoreRoot, rootDerivationForJob, rootStorePath, sendHolds, settleJobs, unrootDerivationRoot, unrootDerivationRootsForJob)
-import JobOutcome (JobOutcome, jobOutcome, jobTerminalState, latestJobIdFor, outcomeDomain, outcomeMessage)
+import JobOutcome (JobOutcome (..), jobOutcome, jobTerminalState, latestJobIdFor, outcomeDomain, outcomeMessage)
 import Effectful (Eff, IOE, (:>))
 import Effectful.Exception (finally, onException)
 import Handlers.Cold (coldFilesFor, mapColdProvider)
@@ -533,6 +533,9 @@ classifyEnqueuedFailure ::
     Bool ->
     (FailureDomain, FailureKind, T.Text, Maybe BuildRef, [BuildRef], Maybe T.Text, Maybe ByteString)
 classifyEnqueuedFailure sid mOutcome mTermState mResolved builds certValid = case mOutcome of
+    Just PlatformFailed ->
+        let msg = outcomeMessage PlatformFailed
+         in (InfraFailure, RunnerOrPublishFailed, msg, Just (StepRef sid "" StageBuild), [], Just msg, resolvedLog <$> mResolved)
     Just outcome ->
         let msg = outcomeMessage outcome
             mView = stepLogView sid builds (Just msg) <$> mResolved

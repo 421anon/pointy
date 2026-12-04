@@ -68,6 +68,7 @@ data BrokerRequest = BrokerRequest
     , requestJob :: Maybe Text
     , requestName :: Maybe Text
     , requestState :: Maybe Text
+    , requestExitCode :: Maybe Int
     }
 
 instance FromJSON BrokerRequest where
@@ -80,6 +81,7 @@ instance FromJSON BrokerRequest where
             <*> value .:? "job"
             <*> value .:? "name"
             <*> value .:? "state"
+            <*> value .:? "exitCode"
 
 data BrokerFrame
     = FrameSnapshot String String [TerminalRecord]
@@ -122,6 +124,7 @@ data PersistedTerminal = PersistedTerminal
     , persistedJobName :: String
     , persistedAccount :: Maybe String
     , persistedState :: Maybe String
+    , persistedExitCode :: Maybe Int
     , persistedAt :: Int
     }
     deriving (Eq, Show)
@@ -133,6 +136,7 @@ instance ToJSON PersistedTerminal where
             , "name" .= persistedJobName record
             , "account" .= persistedAccount record
             , "state" .= persistedState record
+            , "exitCode" .= persistedExitCode record
             , "at" .= persistedAt record
             ]
 
@@ -143,6 +147,7 @@ instance FromJSON PersistedTerminal where
             <*> value .: "name"
             <*> value .:? "account"
             <*> value .:? "state"
+            <*> value .:? "exitCode"
             <*> value .: "at"
 
 newRuntime :: BrokerConfig -> IO Runtime
@@ -416,7 +421,12 @@ frameBytes frame =
                 , "jobs" .= jobs
                 , "cluster" .= cluster
                 , "terminalJobs"
-                    .= [ object ["id" .= terminalJobId record, "name" .= terminalJobName record, "state" .= terminalState record]
+                    .= [ object
+                            [ "id" .= terminalJobId record
+                            , "name" .= terminalJobName record
+                            , "state" .= terminalState record
+                            , "exitCode" .= terminalExitCode record
+                            ]
                        | record <- terminalJobs
                        ]
                 ]
@@ -594,6 +604,7 @@ loadTerminalState (Just path) = do
                                                         (persistedJobName record)
                                                         (persistedAccount record)
                                                         (persistedState record)
+                                                        (persistedExitCode record)
                                                         (persistedAt record)
                                                   )
                                                 | record <- records
@@ -626,6 +637,7 @@ persistTerminalState runtime =
             , persistedJobName = terminalJobName record
             , persistedAccount = terminalAccount record
             , persistedState = terminalState record
+            , persistedExitCode = terminalExitCode record
             , persistedAt = terminalAt record
             }
 
@@ -640,6 +652,7 @@ brokerEvent request = do
             , eventJobId = T.unpack <$> requestJob request
             , eventJobName = T.unpack <$> requestName request
             , eventState = T.unpack <$> requestState request
+            , eventExitCode = requestExitCode request
             }
 
 parseWatchArguments :: Maybe String -> [String] -> Either String WatchFilter
@@ -690,6 +703,7 @@ notifyBroker path event =
             , "job" .= eventJobId event
             , "name" .= eventJobName event
             , "state" .= eventState event
+            , "exitCode" .= eventExitCode event
             ]
 
 connectBroker :: FilePath -> IO Socket

@@ -52,6 +52,7 @@ jobEvent kind jobId name =
         , eventJobId = Just jobId
         , eventJobName = Just name
         , eventState = Nothing
+        , eventExitCode = Nothing
         }
 
 apply :: BrokerState -> Event -> Either String BrokerState

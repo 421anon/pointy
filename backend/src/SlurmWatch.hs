@@ -41,12 +41,13 @@ data TerminalJob = TerminalJob
     { terminalJobId :: Text
     , terminalJobName :: Text
     , terminalJobState :: Maybe Text
+    , terminalJobExitCode :: Maybe Int
     }
     deriving (Eq, Show)
 
 instance FromJSON TerminalJob where
     parseJSON = withObject "terminal Slurm job" $ \object ->
-        TerminalJob <$> object .: "id" <*> object .: "name" <*> object .:? "state"
+        TerminalJob <$> object .: "id" <*> object .: "name" <*> object .:? "state" <*> object .:? "exitCode"
 
 data WatchEvent
     = WatchSnapshot
@@ -142,7 +143,7 @@ applyWatchEvent (WatchSnapshot jobsText clusterText terminalJobs) = do
     let jobs = snapshotJobs jobsText
         hints = [(T.unpack (terminalJobId job), T.unpack (terminalJobName job)) | job <- terminalJobs]
         states =
-            [ TerminalState (T.unpack (terminalJobId job)) (T.unpack (terminalJobName job)) (T.unpack state)
+            [ TerminalState (T.unpack (terminalJobId job)) (T.unpack (terminalJobName job)) (T.unpack state) (terminalJobExitCode job)
             | job <- terminalJobs
             , Just state <- [terminalJobState job]
             ]

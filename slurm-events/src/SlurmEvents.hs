@@ -16,6 +16,7 @@ module SlurmEvents
     , filterJobs
     , filterTerminalJobs
     , markSnapshotDirty
+    , parseExitCode
     , parseEventKind
     , pruneBrokerState
     , snapshotReady
@@ -45,6 +46,7 @@ data Event = Event
     , eventJobId :: Maybe String
     , eventJobName :: Maybe String
     , eventState :: Maybe String
+    , eventExitCode :: Maybe Int
     }
     deriving (Eq, Show)
 
@@ -53,6 +55,7 @@ data TerminalRecord = TerminalRecord
     , terminalJobName :: String
     , terminalAccount :: Maybe String
     , terminalState :: Maybe String
+    , terminalExitCode :: Maybe Int
     , terminalAt :: Int
     }
     deriving (Eq, Show)
@@ -178,7 +181,7 @@ finishJob now event broker = do
                             { brokerTerminal =
                                 Map.insert
                                     key
-                                    (TerminalRecord jobId jobName account (validJobState =<< eventState event) now)
+                                    (TerminalRecord jobId jobName account (validJobState =<< eventState event) (validExitCode =<< eventExitCode event) now)
                                     (brokerTerminal broker)
                             , brokerSaving = Map.delete key (brokerSaving broker)
                             }
@@ -236,6 +239,22 @@ validJobState state
     | otherwise = Nothing
   where
     validCharacter character = isAsciiUpper character || character == '_'
+
+validExitCode :: Int -> Maybe Int
+validExitCode code
+    | code >= 0 && code <= 255 = Just code
+    | otherwise = Nothing
+
+parseExitCode :: String -> Maybe Int
+parseExitCode text =
+    case span isDigit text of
+        (digits@(_ : _), rest)
+            | null rest || take 1 rest == ":" -> validExitCode =<< readMaybeInt digits
+        _ -> Nothing
+  where
+    readMaybeInt digits
+        | length digits <= 3 = Just (read digits)
+        | otherwise = Nothing
 
 pruneBrokerState :: Int -> BrokerState -> BrokerState
 pruneBrokerState now broker =
