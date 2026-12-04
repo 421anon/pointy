@@ -19,6 +19,33 @@ let
     '';
   };
 
+  agentToolPackages =
+    (with pkgs; [
+      bashInteractive
+      coreutils
+      findutils
+      gnugrep
+      gnused
+      file
+      (diffoscope.override { enableBloat = false; })
+      gitMinimal
+      gnutar
+      openssh
+      systemd
+    ])
+    ++ [
+      config.nix.package
+      agentSandbox
+      pointy.packages.pi
+      pointy.packages.pi-glovebox
+      cfg.ingestPackage
+    ];
+
+  agentTools = pkgs.symlinkJoin {
+    name = "pointy-agent-tools";
+    paths = agentToolPackages;
+  };
+
   agentEnvLink = lib.optionalString (cfg.agentEnvFile != null) ''
     ln -sfn ${lib.escapeShellArg (toString cfg.agentEnvFile)} ${cfg.home}/agent-env
   '';
@@ -73,6 +100,7 @@ let
   // lib.optionalAttrs (cfg.storageDiskPath != null) { POINTY_STORAGE_DISK_PATH = cfg.storageDiskPath; }
   // lib.optionalAttrs (cfg.storageCapacityCommand != null) { POINTY_STORAGE_CAPACITY_COMMAND = cfg.storageCapacityCommand; }
   // lib.optionalAttrs (cfg.agentMemoryMax != null) { POINTY_AGENT_MEMORY_MAX = cfg.agentMemoryMax; }
+  // { POINTY_AGENT_SANDBOX_PATH = "${agentTools}/bin"; }
   // lib.optionalAttrs (hostCfg.tokenAuth != null) {
     POINTY_TOKEN_AUDIENCE = hostCfg.tokenAuth.audience;
     POINTY_TOKEN_PUBLIC_KEY = "${hostCfg.tokenAuth.publicKeyFile}";
@@ -440,24 +468,7 @@ in
       description = "Pointy Notebook Backend Service";
       wantedBy = [ "multi-user.target" ];
       after = [ "network.target" ];
-      path =
-        (with pkgs; [
-          bashInteractive
-          file
-          (diffoscope.override { enableBloat = false; })
-          gitMinimal
-          gnutar
-          openssh
-          systemd
-        ])
-        ++ [
-          cfg.slurm.package
-          config.nix.package
-          agentSandbox
-          pointy.packages.pi
-          pointy.packages.pi-glovebox
-          cfg.ingestPackage
-        ];
+      path = agentToolPackages ++ [ cfg.slurm.package ];
       environment = {
         SLURM_CONF = cfg.slurm.confFile;
       }

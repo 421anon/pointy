@@ -966,7 +966,7 @@ queueReasonSentence reason =
                 "waiting for unavailable nodes"
 
             else
-                "Slurm reason: " ++ reason
+                "waiting to start"
 
 
 durationText : Int -> String

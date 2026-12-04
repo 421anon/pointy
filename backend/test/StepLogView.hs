@@ -6,6 +6,7 @@ import BuildLog (ResolvedLog (..))
 import Control.Monad (unless)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Char8 as BC
+import RunLedger (JobOutcome (..), outcomeMessage)
 import StepLog (BuildRef (..), BuildStage (..), StepBuild (..), StepLogView (..), stepLogView, stepLogWithoutLog)
 
 main :: IO ()
@@ -43,7 +44,7 @@ main = do
     assertEqual "without a log the reason is still shown" (Just outOfMemory) (viewReason noLog)
     assertEqual "without a log there is no output" "" (viewOutput noLog)
   where
-    outOfMemory = "Ran out of memory: the build used more than the step's RAM requirement"
+    outOfMemory = outcomeMessage OutOfMemory
     editstatBuild = "/nix/store/kdsgwrw20dk83wrcrp26w1mjsgk3gr50-duckdb-1.drv"
     editstatCheck = "/nix/store/00000000000000000000000000000001-certificate.drv"
     alignBuild = "/nix/store/00000000000000000000000000000002-alignment-1.drv"

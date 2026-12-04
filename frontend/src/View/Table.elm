@@ -917,9 +917,7 @@ formatCopyDiagnostics statusReason stepLog =
 
         metaLine =
             List.filterMap identity
-                [ Maybe.map (\d -> "domain=" ++ d) stepLog.domain
-                , Maybe.map (\k -> "kind=" ++ k) stepLog.kind
-                , Maybe.map (\j -> "job=" ++ j) stepLog.jobId
+                [ Maybe.map (\d -> "cause=" ++ (if d == "infra" then "platform" else "step")) stepLog.domain
                 , Maybe.map (\c -> "commit=" ++ c) stepLog.commit
                 ]
                 |> (\parts ->
@@ -1256,21 +1254,22 @@ viewStepLog popoverId stepId stepLog =
                                         "step-log-badge step-log-badge-user"
                                     )
                                 ]
-                                [ Html.text d ]
+                                [ Html.text
+                                    (if d == "infra" then
+                                        "Platform problem"
+
+                                     else
+                                        "Step problem"
+                                    )
+                                ]
                         )
                         stepLog.domain
-
-                kindChip =
-                    Maybe.map (\k -> Html.span [ class "step-log-via-chip" ] [ Html.text k ]) stepLog.kind
-
-                jobChip =
-                    Maybe.map (\j -> Html.span [ class "step-log-via-chip" ] [ Html.text ("Slurm #" ++ j) ]) stepLog.jobId
 
                 commitChip =
                     Maybe.map (\c -> Html.span [ class "step-log-via-chip" ] [ Html.text (String.left 8 c) ]) stepLog.commit
 
                 chips =
-                    List.filterMap identity [ domainChip, kindChip, jobChip, commitChip ]
+                    List.filterMap identity [ domainChip, commitChip ]
             in
             if List.isEmpty chips then
                 Html.nothing

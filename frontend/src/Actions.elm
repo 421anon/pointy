@@ -5390,7 +5390,7 @@ investigateStepFailurePrompt stepId statusReason mStepLog =
                 ++ reasonText
                 ++ "\n\nUse `step_diagnostics` on step "
                 ++ String.fromInt stepId
-                ++ " to inspect any recorded ledger summary, Slurm job state, or log output."
+                ++ " to inspect the recorded run status, cause, and log output."
 
 
 askAgentInNewChat : Flow Model () -> List Model.ComposerAttachment -> String -> Flow Model ()
@@ -5429,27 +5429,37 @@ investigateStepPrompt stepId stepLog =
                 Model.PackageBuild _ ->
                     False
 
+        platformFailure =
+            stepLog.domain == Just "infra"
+
         failure =
-            case stepLog.failed of
-                Model.StepBuild failedId name stage ->
-                    if failedId == stepId then
-                        "this step (#" ++ String.fromInt failedId ++ " " ++ name ++ ") " ++ buildFailureReason stage
+            if platformFailure then
+                ""
 
-                    else
-                        "upstream step #" ++ String.fromInt failedId ++ " " ++ name ++ " " ++ buildFailureReason stage
+            else
+                case stepLog.failed of
+                    Model.StepBuild failedId name stage ->
+                        if failedId == stepId then
+                            "this step (#" ++ String.fromInt failedId ++ " " ++ name ++ ") " ++ buildFailureReason stage
 
-                Model.PackageBuild name ->
-                    "required package " ++ name ++ " failed to build"
+                        else
+                            "upstream step #" ++ String.fromInt failedId ++ " " ++ name ++ " " ++ buildFailureReason stage
+
+                    Model.PackageBuild name ->
+                        "required package " ++ name ++ " failed to build"
 
         via =
-            if List.isEmpty stepLog.via then
+            if platformFailure || List.isEmpty stepLog.via then
                 ""
 
             else
                 "\nNeeded by: " ++ String.join " -> " (List.map buildChainLabel stepLog.via)
 
         headline =
-            if ownFailure then
+            if platformFailure then
+                "Step " ++ String.fromInt stepId ++ " could not run because of a platform problem."
+
+            else if ownFailure then
                 "Investigate why step " ++ String.fromInt stepId ++ " failed."
 
             else
@@ -5462,11 +5472,32 @@ investigateStepPrompt stepId stepLog =
                 Nothing ->
                     ""
 
+        cause =
+            case stepLog.domain of
+                Just "infra" ->
+                    Just "Cause: platform"
+
+                Just _ ->
+                    Just stepCause
+
+                Nothing ->
+                    Nothing
+
+        stepCause =
+            case stepLog.failed of
+                Model.StepBuild failedId _ _ ->
+                    if failedId == stepId then
+                        "Cause: step"
+
+                    else
+                        "Cause: upstream step #" ++ String.fromInt failedId
+
+                Model.PackageBuild _ ->
+                    "Cause: step"
+
         metaParts =
             List.filterMap identity
-                [ Maybe.map (\d -> "Domain: " ++ d) stepLog.domain
-                , Maybe.map (\k -> "Kind: " ++ k) stepLog.kind
-                , Maybe.map (\j -> "Slurm job: " ++ j) stepLog.jobId
+                [ cause
                 , Maybe.map (\c -> "Commit: " ++ String.left 8 c ++ (if stepLog.stale then " (previous commit)" else "")) stepLog.commit
                 ]
 
@@ -5488,7 +5519,10 @@ investigateStepPrompt stepId stepLog =
             16000
 
         logBody =
-            if String.length rawBody <= promptLogLimit then
+            if platformFailure then
+                ""
+
+            else if String.length rawBody <= promptLogLimit then
                 rawBody
 
             else
@@ -5498,8 +5532,12 @@ investigateStepPrompt stepId stepLog =
                     ++ String.right promptLogLimit rawBody
     in
     headline
-        ++ "\n\nFailed build: "
-        ++ failure
+        ++ (if platformFailure then
+                ""
+
+            else
+                "\n\nFailed build: " ++ failure
+           )
         ++ via
         ++ meta
         ++ reason

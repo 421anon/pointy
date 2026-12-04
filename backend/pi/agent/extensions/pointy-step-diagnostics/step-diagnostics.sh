@@ -25,25 +25,39 @@ if [ ! -f "$summary_file" ]; then
 	exit 0
 fi
 
-cat "$summary_file"
-
+cause=""
 log_rel=""
 while IFS= read -r line; do
 	case $line in
 	"log_file: "*)
 		log_rel=${line#"log_file: "}
 		;;
+	"cause: "*)
+		cause=${line#"cause: "}
+		printf '%s\n' "$line"
+		;;
+	*)
+		printf '%s\n' "$line"
+		;;
 	esac
 done <"$summary_file"
 
-if [ -n "$log_rel" ] && [[ "$log_rel" == logs/* ]] && [ -f "$ledger_dir/$log_rel" ]; then
-	log_path="$ledger_dir/$log_rel"
-	total_lines=$(wc -l <"$log_path")
-	printf '\n--- raw log (%s lines, %s) ---\n' "$total_lines" "$log_path"
-	if [ "$tail_lines" = "0" ] || [ "$total_lines" -le "$tail_lines" ]; then
-		cat "$log_path"
-	else
-		printf '[showing last %s lines; call step_diagnostics with tailLines=0 or inspect %s directly for full output]\n' "$tail_lines" "$log_path"
-		tail -n "$tail_lines" "$log_path"
-	fi
+if [ "$cause" = "platform" ]; then
+	printf '\nThis is a platform problem, not a problem with the step. Do not change the step; tell the user that the platform could not run it and that they can run the step again later.\n'
 fi
+
+case "$cause" in
+step | upstream\ step\ *)
+	if [ -n "$log_rel" ] && [[ "$log_rel" == logs/* ]] && [ -f "$ledger_dir/$log_rel" ]; then
+		log_path="$ledger_dir/$log_rel"
+		total_lines=$(wc -l <"$log_path")
+		if [ "$tail_lines" = "0" ] || [ "$total_lines" -le "$tail_lines" ]; then
+			printf '\n--- build log (%s lines) ---\n' "$total_lines"
+			cat "$log_path"
+		else
+			printf '\n--- build log tail (%s of %s lines) ---\n' "$tail_lines" "$total_lines"
+			tail -n "$tail_lines" "$log_path"
+		fi
+	fi
+	;;
+esac

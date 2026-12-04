@@ -19,8 +19,11 @@ module RunLedger (
     lookupAttemptByCertDrv,
     lookupAttemptByCertOut,
     lookupAttemptByStepId,
+    outcomeDomain,
     outcomeFromSlurmState,
     outcomeMessage,
+    platformFailureSummary,
+    platformStoppedSummary,
     readAttemptLog,
     recordRunColdBlocked,
     recordRunEnqueued,
@@ -99,9 +102,22 @@ outcomeFromSlurmState "NODE_FAIL" = Just NodeFailed
 outcomeFromSlurmState _ = Nothing
 
 outcomeMessage :: JobOutcome -> Text
-outcomeMessage OutOfMemory = "Ran out of memory: the build used more than the step's RAM requirement"
-outcomeMessage TimeLimitReached = "Stopped at the cluster's time limit"
-outcomeMessage NodeFailed = "The compute node failed during the build"
+outcomeMessage OutOfMemory = "Ran out of memory: the step needed more than its memory requirement. Raise the requirement and run it again."
+outcomeMessage TimeLimitReached = "The run reached the platform's time limit before it finished."
+outcomeMessage NodeFailed = platformStoppedSummary
+
+outcomeDomain :: JobOutcome -> FailureDomain
+outcomeDomain OutOfMemory = UserFailure
+outcomeDomain TimeLimitReached = InfraFailure
+outcomeDomain NodeFailed = InfraFailure
+
+platformFailureSummary :: Text
+platformFailureSummary =
+    "The platform could not run this step. This is not caused by the step itself. Run it again later."
+
+platformStoppedSummary :: Text
+platformStoppedSummary =
+    "The platform stopped this run before it finished. Run it again."
 
 data FailureDomain = InfraFailure | UserFailure
     deriving (Eq, Show)
@@ -558,26 +574,31 @@ renderStepSummary :: RunAttempt -> Text
 renderStepSummary attempt =
     T.unlines $
         [ "step: " <> T.pack (show (attemptStepId attempt))
-        , "attempt_id: " <> attemptId attempt
         , "state: " <> attemptStateName (attemptState attempt)
-        , "commit: " <> attemptCommit attempt
-        , "certificate_drv: " <> T.pack (attemptCertDrv attempt)
-        , "certificate_out: " <> T.pack (attemptCertOut attempt)
         , "started_at: " <> T.pack (iso8601Show (attemptStartedAt attempt))
         ]
-            ++ ["domain: " <> failureDomainName domain | Just domain <- [attemptDomain attempt]]
-            ++ ["kind: " <> failureKindName kind | Just kind <- [attemptKind attempt]]
-            ++ ["slurm_job_id: " <> jid | Just jid <- [attemptJobId attempt]]
-            ++ ["slurm_state: " <> st | Just st <- [attemptSlurmState attempt]]
             ++ ["finished_at: " <> T.pack (iso8601Show finished) | Just finished <- [attemptFinishedAt attempt]]
-            ++ ["failed_build: " <> renderBuildRef ref | Just ref <- [attemptFailed attempt]]
-            ++ ["via: " <> T.intercalate " -> " (map renderBuildRef (attemptVia attempt)) | not (null (attemptVia attempt))]
+            ++ ["cause: " <> cause | Just cause <- [summaryCause attempt]]
+            ++ ["summary: " <> summary | Just summary <- [summaryText attempt]]
             ++ ["log_file: " <> T.pack rel | Just rel <- [attemptLogFile attempt]]
-            ++ ["summary: " <> s | Just s <- [attemptSummary attempt]]
-  where
-    renderBuildRef (StepRef sid name StageBuild) = "step #" <> T.pack (show sid) <> " (" <> name <> ", build)"
-    renderBuildRef (StepRef sid name StageTypeCheck) = "step #" <> T.pack (show sid) <> " (" <> name <> ", typeCheck)"
-    renderBuildRef (PackageRef name) = "package " <> name
+
+summaryCause :: RunAttempt -> Maybe Text
+summaryCause attempt
+    | attemptState attempt == AttemptColdBlocked = Nothing
+    | attemptDomain attempt == Just InfraFailure = Just "platform"
+    | otherwise = case attemptFailed attempt of
+        Just (StepRef failedId _ _)
+            | failedId == attemptStepId attempt -> Just "step"
+            | otherwise -> Just ("upstream step " <> T.pack (show failedId))
+        Just (PackageRef _) -> Just "step"
+        Nothing -> Nothing
+
+summaryText :: RunAttempt -> Maybe Text
+summaryText attempt
+    | attemptDomain attempt == Just InfraFailure
+    , attemptState attempt /= AttemptColdBlocked =
+        Just (fromMaybe platformFailureSummary (attemptSummary attempt))
+    | otherwise = attemptSummary attempt
 
 writeAtomicBytes :: FilePath -> ByteString -> IO ()
 writeAtomicBytes path bytes = do
@@ -689,8 +710,7 @@ recordRunSubmissionFailure stepId commit certDrv certOut errText = do
     now <- getCurrentTime
     aid <- newAttemptId stepId now
     logRel <- storeAttemptLog aid (TE.encodeUtf8 errText)
-    let firstLine = fromMaybe errText (listToMaybe (filter (not . T.null . T.strip) (T.lines errText)))
-        attempt =
+    let attempt =
             RunAttempt
                 { attemptId = aid
                 , attemptStepId = stepId
@@ -703,7 +723,7 @@ recordRunSubmissionFailure stepId commit certDrv certOut errText = do
                 , attemptState = AttemptFailed
                 , attemptDomain = Just InfraFailure
                 , attemptKind = Just SubmissionFailed
-                , attemptSummary = Just firstLine
+                , attemptSummary = Just platformFailureSummary
                 , attemptFailed = Just (StepRef stepId "" StageBuild)
                 , attemptVia = []
                 , attemptOutput = Just errText

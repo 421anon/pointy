@@ -23,7 +23,7 @@ import Config (AgentConfig (..), ChatModelConfig (..), Config (..), ProviderConf
 import Control.Monad (filterM, forM_)
 import Data.List (stripPrefix)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, mapMaybe)
+import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import NixStore (NixStore (..), nixStore, rootedPath)
@@ -117,15 +117,22 @@ toolEnvironment ownVars = sandboxEnvironment ownVars []
 sandboxEnvironment :: [(String, String)] -> [String] -> IO [(String, String)]
 sandboxEnvironment ownVars chatKeyEnvs = do
     baseEnv <- getEnvironment
+    path <- agentSandboxPath
     return $
-        ("PATH", fromMaybe fallbackPath (lookup "PATH" baseEnv))
+        ("PATH", path)
             : ownVars
             ++ remoteVars
             ++ filter ((`elem` passthroughKeys) . fst) baseEnv
   where
-    fallbackPath = "/run/current-system/sw/bin:/usr/bin:/bin"
     remoteVars = maybe [] (\remote -> [("NIX_REMOTE", remote)]) (storeRemote nixStore)
     passthroughKeys = ["USER", "LANG", "LOCALE_ARCHIVE"] ++ chatKeyEnvs
+
+agentSandboxPath :: IO String
+agentSandboxPath = do
+    configured <- lookupEnv "POINTY_AGENT_SANDBOX_PATH"
+    case configured of
+        Just path | not (null path) -> pure path
+        _ -> ioError (userError "POINTY_AGENT_SANDBOX_PATH is not set")
 
 chatApiKeyEnvs :: IO [String]
 chatApiKeyEnvs = do

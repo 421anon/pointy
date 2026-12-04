@@ -18,6 +18,8 @@ import RunLedger (
     lookupAttemptByCertDrv,
     lookupAttemptByCertOut,
     lookupAttemptByStepId,
+    platformFailureSummary,
+    platformStoppedSummary,
     readAttemptLog,
     recordRunEnqueued,
     recordRunFailed,
@@ -57,7 +59,8 @@ runTests ledgerDir = do
     subAttempt <- lookupAttemptByCertDrv "/nix/store/aaaa-step-101.drv"
     assertEqual "submission failure domain" (Just InfraFailure) (subAttempt >>= attemptDomain)
     assertEqual "submission failure kind" (Just SubmissionFailed) (subAttempt >>= attemptKind)
-    assertEqual "submission summary is first line" (Just "sbatch failed (exit ExitFailure 4): Memory specification cannot be satisfied") (subAttempt >>= attemptSummary)
+    assertEqual "submission summary is plain" (Just platformFailureSummary) (subAttempt >>= attemptSummary)
+    assertEqual "submission raw error kept for operators" (Just "sbatch failed (exit ExitFailure 4): Memory specification cannot be satisfied") (subAttempt >>= attemptOutput)
 
     _ <-
         recordRunEnqueued
@@ -76,10 +79,10 @@ runTests ledgerDir = do
             "/nix/store/bbbb-step-102"
             InfraFailure
             ClusterKilled
-            "The cluster killed the build because it exceeded its memory limit (OUT_OF_MEMORY)."
+            platformStoppedSummary
             (Just (StepRef 102 "memhog" StageBuild))
             []
-            (Just "The cluster killed the build because it exceeded its memory limit (OUT_OF_MEMORY).")
+            (Just platformStoppedSummary)
             (Just "partial stdout line 1\nslurmstepd: error: Detected 1 oom_kill event\n")
 
     reloadRunLedger
@@ -93,9 +96,14 @@ runTests ledgerDir = do
     summaryExists <- doesFileExist (ledgerDir </> "by-step" </> "102.txt")
     assertBool "by-step summary file exists" summaryExists
     summaryText <- TIO.readFile (ledgerDir </> "by-step" </> "102.txt")
-    assertBool "by-step summary includes job id" ("slurm_job_id: 9001" `T.isInfixOf` summaryText)
-    assertBool "by-step summary includes slurm state" ("slurm_state: OUT_OF_MEMORY" `T.isInfixOf` summaryText)
-    assertBool "by-step summary includes log file" ("log_file: logs/" `T.isInfixOf` summaryText)
+    assertBool "by-step summary names the platform cause" ("cause: platform" `T.isInfixOf` summaryText)
+    assertBool "by-step summary carries the plain platform message" (("summary: " <> platformStoppedSummary) `T.isInfixOf` summaryText)
+    assertBool "by-step summary keeps the log file for operators" ("log_file: logs/" `T.isInfixOf` summaryText)
+    assertBool "by-step summary hides the job id" (not ("slurm_job_id" `T.isInfixOf` summaryText))
+    assertBool "by-step summary hides the cluster state" (not ("slurm_state" `T.isInfixOf` summaryText))
+    assertBool "by-step summary hides the attempt id" (not ("attempt_id" `T.isInfixOf` summaryText))
+    assertBool "by-step summary hides the certificate" (not ("certificate" `T.isInfixOf` summaryText))
+    assertBool "by-step summary hides the failure kind" (not ("kind:" `T.isInfixOf` summaryText))
 
     staleAttempt <- lookupAttemptByStepId 102
     staleView <- maybe (fail "missing step 102 attempt") (stepLogFromAttempt [StepBuild 102 "memhog" "/nix/store/bbbb-step-102-inner.drv" (Just "/nix/store/bbbb-step-102.drv") []] True) staleAttempt
@@ -121,10 +129,10 @@ runTests ledgerDir = do
             "/nix/store/cccc-step-103"
             InfraFailure
             RunnerOrPublishFailed
-            "Build failed without a Nix build log (Slurm state: FAILED)."
+            platformFailureSummary
             Nothing
             []
-            (Just "Build failed without a Nix build log (Slurm state: FAILED).")
+            (Just platformFailureSummary)
             Nothing
     pubAttempt <- lookupAttemptByBuildKey "pointy-nix-build-cccc"
     assertEqual "runner/publish failure state" (Just AttemptFailed) (attemptState <$> pubAttempt)
@@ -160,9 +168,29 @@ runTests ledgerDir = do
             (Just largeLog)
     view105 <- maybe (fail "missing step 105 attempt") (stepLogFromAttempt [] False) =<< lookupAttemptByStepId 105
     assertBool "empty output falls back to raw log sections" ("line 50" `T.isInfixOf` viewOutput view105)
+    summary105 <- TIO.readFile (ledgerDir </> "by-step" </> "105.txt")
+    assertBool "own step failure names the step cause" ("cause: step" `T.isInfixOf` summary105)
+    assertBool "own step failure keeps the recorded summary" ("summary: line 50" `T.isInfixOf` summary105)
+
+    _ <-
+        recordRunFailed
+            107
+            "commit-g"
+            "/nix/store/gggg-step-107.drv"
+            "/nix/store/gggg-step-107"
+            UserFailure
+            UpstreamFailed
+            "step 101 build failed"
+            (Just (StepRef 101 "upstream" StageBuild))
+            [StepRef 101 "upstream" StageBuild]
+            (Just "step 101 build failed")
+            (Just "upstream log line\n")
+    summary107 <- TIO.readFile (ledgerDir </> "by-step" </> "107.txt")
+    assertBool "upstream failure names the upstream step" ("cause: upstream step 101" `T.isInfixOf` summary107)
+    assertBool "upstream failure keeps the log file" ("log_file: logs/" `T.isInfixOf` summary107)
 
     recorded103 <- recordedStepStatus "/nix/store/cccc-step-103"
-    assertEqual "recordedStepStatus returns summary" (Just ("failure", Just "Build failed without a Nix build log (Slurm state: FAILED).")) recorded103
+    assertEqual "recordedStepStatus returns summary" (Just ("failure", Just platformFailureSummary)) recorded103
 
     let hugeLog = BC.replicate (2 * 1024 * 1024 + 50000) 'x'
     hugeAttempt <-

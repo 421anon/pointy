@@ -16,7 +16,7 @@ const stepDiagnosticsTool = defineTool({
 	name: "step_diagnostics",
 	label: "Step diagnostics",
 	description:
-		`Inspect the latest recorded run ledger entry and raw build log for a step. Works across backend restarts and moved commits, and reports Slurm job state, submission errors, runner/publish failures, certification failures, and step/upstream build logs. Pass step as a top-level JSON integer, for example ${stepDiagnosticsInvocationExample}.`,
+		`Inspect the latest recorded run of a step. Reports the step's state, start and finish times, whether a failure was caused by the platform, the step, or an upstream step, the summary the user saw, and, for step and upstream failures, the end of the build log. Works after backend restarts and moved commits. Pass step as a top-level JSON integer, for example ${stepDiagnosticsInvocationExample}.`,
 	parameters: stepDiagnosticsParameters,
 	prepareArguments: (args) => {
 		if (typeof args !== "object" || args === null || !("step" in args)) {

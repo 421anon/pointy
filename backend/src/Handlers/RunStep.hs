@@ -48,12 +48,12 @@ import qualified Data.Text.Lazy as TL
 import qualified Data.Text.Lazy.Encoding as TLE
 import EffectRunner (runAppEffects)
 import Effects (App, AppM, Eval, Nix, StoreRelease, coldStorageConfigured, listDerivationRootJobs, pathPresent, pathValid, registerStoreRoot, rootDerivationForJob, rootStorePath, sendHolds, settleJobs, unrootDerivationRoot, unrootDerivationRootsForJob)
-import JobOutcome (JobOutcome, jobOutcome, jobTerminalState, latestJobIdFor, outcomeMessage)
+import JobOutcome (JobOutcome, jobOutcome, jobTerminalState, latestJobIdFor, outcomeDomain, outcomeMessage)
 import Effectful (Eff, IOE, (:>))
 import Effectful.Exception (finally, onException)
 import Handlers.Cold (coldFilesFor, mapColdProvider)
 import Handlers.Statuses (broadcastFailedStepForProjects, broadcastKnownStepStatus, broadcastSingleStepForProjects, broadcastStatusForStepProjects, broadcastStepCertificateAtMovedHead, trackBuild)
-import RunLedger (AttemptState (..), FailureDomain (..), FailureKind (..), RunAttempt (..), failureDomainName, failureKindName, lookupAttemptByCertDrv, lookupAttemptByCertOut, lookupAttemptByStepId, recordRunColdBlocked, recordRunEnqueued, recordRunFailed, recordRunSubmissionFailure, recordRunSucceeded, stepLogFromAttempt)
+import RunLedger (AttemptState (..), FailureDomain (..), FailureKind (..), RunAttempt (..), failureDomainName, failureKindName, lookupAttemptByCertDrv, lookupAttemptByCertOut, lookupAttemptByStepId, platformFailureSummary, platformStoppedSummary, recordRunColdBlocked, recordRunEnqueued, recordRunFailed, recordRunSubmissionFailure, recordRunSucceeded, stepLogFromAttempt)
 import Servant (NoContent (..), err404, err500, errBody)
 import StepLog (BuildRef (..), BuildStage (..), StepBuild, StepLogView (..), stepLogView, stepLogWithoutLog)
 import System.Exit (ExitCode (..))
@@ -470,7 +470,7 @@ finishStep ctx (sid, outcome) = case outcome of
             certOut = maybe "" stepTargetPath mTarget
         void $ liftIO $ recordRunSubmissionFailure sid targetCommitText certDrv certOut (T.pack err)
         liftIO $ putStrLn $ "buildStep error: " ++ err
-        broadcastKnownStepStatus sid targetCommitText ("failure", Just (T.pack err))
+        broadcastKnownStepStatus sid targetCommitText ("failure", Just platformFailureSummary)
     NotSubmittedCold mTarget _ paths err -> do
         let certDrv = maybe "" stepTargetDrv mTarget
             certOut = maybe "" stepTargetPath mTarget
@@ -536,10 +536,10 @@ classifyEnqueuedFailure sid mOutcome mTermState mResolved builds certValid = cas
     Just outcome ->
         let msg = outcomeMessage outcome
             mView = stepLogView sid builds (Just msg) <$> mResolved
-         in ( InfraFailure
+         in ( outcomeDomain outcome
             , ClusterKilled
             , msg
-            , viewFailed <$> mView
+            , (viewFailed <$> mView) <|> Just (StepRef sid "" StageBuild)
             , maybe [] viewVia mView
             , viewOutput <$> mView <|> Just msg
             , resolvedLog <$> mResolved
@@ -564,13 +564,12 @@ classifyEnqueuedFailure sid mOutcome mTermState mResolved builds certValid = cas
         Nothing
             | Just st <- mTermState
             , isClusterInterruptState st ->
-                let msg = "Slurm job ended in state " <> st
+                let msg = platformStoppedSummary
                  in (InfraFailure, ClusterKilled, msg, Just (StepRef sid "" StageBuild), [], Just msg, Nothing)
             | otherwise ->
                 let msg
-                        | certValid = "Certificate path exists in the store, but step output path is missing or invalid."
-                        | Just st <- mTermState = "Build failed without a Nix build log (Slurm state: " <> st <> ")."
-                        | otherwise = "Build failed without a Nix build log or recorded Slurm terminal state."
+                        | certValid = "The platform could not produce this step's output. This is not caused by the step itself. Run it again later."
+                        | otherwise = platformFailureSummary
                  in (InfraFailure, RunnerOrPublishFailed, msg, Just (StepRef sid "" StageBuild), [], Just msg, Nothing)
 
 isClusterInterruptState :: T.Text -> Bool

@@ -34,13 +34,16 @@ Each sandbox receives only these environment variables:
 
 | Variable | Runner sandbox | Tool sandbox |
 | --- | --- | --- |
-| `PATH`, `USER`, `LANG`, `LOCALE_ARCHIVE` | yes | yes |
+| `PATH` | explicit allowlist | explicit allowlist |
+| `USER`, `LANG`, `LOCALE_ARCHIVE` | yes | yes |
 | `HOME`, `POINTY_AGENT_WORKTREE`, `POINTY_AGENT_SESSION_ID` | yes | yes |
 | `POINTY_AGENT_OUTPUT_MARKER`, `PI_GLOVEBOX_SOCKET`, `TMPDIR` | yes | no |
 | Keys named by the `api-key-env` of the coder's and answerer's providers | yes | no |
 | `NIX_REMOTE` | when `storeUrl` is set | when `storeUrl` is set |
 
 Other backend environment variables are not passed through. The sandboxes do not see the host's system profile, so `LANG` resolves only through `LOCALE_ARCHIVE`; without it, programs fall back to the C locale, and some, such as gnuplot, crash. Supply provider secrets through `services.pointy-backend.agentEnvFile`, not `config.toml`.
+
+Both sandboxes get `PATH` from `POINTY_AGENT_SANDBOX_PATH`. The module sets it to one joined directory holding the backend service's tools except the Slurm client, so the agent cannot reach the scheduler by name. A deployment that starts the backend without this module must set `POINTY_AGENT_SANDBOX_PATH`; the backend refuses to start an agent sandbox without it.
 
 The module puts an `sbox` on the backend's `PATH` that always runs with `--network isolated --history off`; it does not install `sbox` system-wide. Network isolation here is a sandbox setting, not a promise that the agent cannot contact a model provider. Check the sandbox's connectivity and any extra binds as part of your deployment policy.
 
