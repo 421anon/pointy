@@ -664,7 +664,7 @@ checkReclaim home = do
     Released.clearReleased (map T.unpack [sharedOut, sharedCert, uploadOut, staleScript, staleCertificate, aliveCert, unknownOut])
   where
     coldReady _ = Right (LBS.toStrict (encode (ColdStatus [] Nothing Nothing)))
-    coldReject _ = Left "deleting from shared storage is disabled on Pointy Cloud"
+    coldReject _ = Left "deleting from shared storage is disabled"
 
 data ReclaimTrace = ReclaimTrace
     { reclaimNix :: [(String, [Text])]

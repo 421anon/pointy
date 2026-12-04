@@ -239,7 +239,7 @@ in
         behavior: the reclaimer asks the cold provider to delete cold copies before
         the local delete.
       '';
-      example = "/run/current-system/sw/bin/pointy-cloud-account-release";
+      example = "/run/current-system/sw/bin/pointy-store-release";
     };
 
     scratchDirectory = lib.mkOption {
