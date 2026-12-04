@@ -85,6 +85,7 @@
               work="''${TMPDIR:-/tmp}/pointy-fixture"
               mkdir -p "$work"
               export HOME="$work/home"
+              export POINTY_AGENT_SANDBOX_PATH="''${POINTY_AGENT_SANDBOX_PATH:-$PATH}"
               exec ${self.packages.${system}.backend}/bin/pointy-fixture-server \
                 --repo-source ${fixture} \
                 --state ${state} \
