@@ -211,20 +211,26 @@ applyRoute forceRevealHighlight newRoute =
                                 Flow.when (currentRoute_ == newRoute) <|
                                     case newRoute.page of
                                         Route.Project { projectPath, mHighlight, mCommit } ->
-                                            Actions.requestProjectStatus (Route.pathProjectId projectPath) mCommit
-                                                |> Flow.seq
-                                                    (case mHighlight of
-                                                        Just highlight ->
-                                                            if isDragging || not shouldRevealHighlight then
-                                                                Flow.pure ()
+                                            Actions.relocateStrayHighlight newRoute
+                                                |> Flow.andThen
+                                                    (\relocated ->
+                                                        Flow.unless relocated
+                                                            (Actions.requestProjectStatus (Route.pathProjectId projectPath) mCommit
+                                                                |> Flow.seq
+                                                                    (case mHighlight of
+                                                                        Just highlight ->
+                                                                            if isDragging || not shouldRevealHighlight then
+                                                                                Flow.pure ()
 
-                                                            else
-                                                                Actions.openHighlightedEntry highlight
+                                                                            else
+                                                                                Actions.openHighlightedEntry highlight
 
-                                                        Nothing ->
-                                                            Flow.pure ()
+                                                                        Nothing ->
+                                                                            Flow.pure ()
+                                                                    )
+                                                                |> Flow.seq (Actions.syncCompareFromRoute newRoute)
+                                                            )
                                                     )
-                                                |> Flow.seq (Actions.syncCompareFromRoute newRoute)
 
                                         Route.Artifact artifact ->
                                             Actions.syncCompareFromRoute newRoute

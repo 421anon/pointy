@@ -193,7 +193,7 @@ These are **frontend** routes, not API endpoints:
 | --- | --- |
 | `/` | The root folder, Home. |
 | `/project/<p1>/…/<pn>` | Folder page; the current folder is the last id, and `/project/1?commit=<hash>` opens it read-only at a revision. |
-| `hi=42/results.csv` | Highlight a step's output file; `hi=42` selects the step. There is no `out/` prefix here. |
+| `hi=42/results.csv` | Highlight a step's output file; `hi=42` selects the step. There is no `out/` prefix here. When the folder does not list the step, the page moves to a folder that does and keeps the other parameters, so `/?hi=42&chat=<session-id>` opens step 42 wherever it lives. |
 | `hi=src/42/script.py` | Highlight a source file. |
 | `lines=6-9` | Select 1-based text lines on the highlighted file; a single line can be `lines=6`. Reversed ranges are normalized, and `lines` applies only together with `hi`. |
 | `compareLeft=out/42/a.csv` and `compareRight=src/43/b.csv` | The two comparison targets. Both sides are required. An output target also needs its `compareLeftCommit` or `compareRightCommit`; source targets may carry an optional commit. Optional `…Mime` values select MIME handling. |

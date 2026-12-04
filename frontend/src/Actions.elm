@@ -1269,6 +1269,42 @@ replaceRoute targetRoute =
         )
 
 
+relocateStrayHighlight : Route -> Flow Model Bool
+relocateStrayHighlight currentRoute =
+    case currentRoute.page of
+        Route.Project params ->
+            case params.mHighlight of
+                Just highlight ->
+                    Flow.get
+                        |> Flow.andThen
+                            (\model ->
+                                let
+                                    index =
+                                        Model.getProjectIndex model
+
+                                    parents =
+                                        List.map Tuple.first (Model.parentLinks StepChild highlight.id index)
+                                in
+                                case parents of
+                                    firstParent :: _ ->
+                                        if List.member (Route.pathProjectId params.projectPath) parents then
+                                            Flow.pure False
+
+                                        else
+                                            replaceRoute { currentRoute | page = Route.Project { params | projectPath = Model.canonicalProjectPath [] index firstParent } }
+                                                |> Flow.map (always True)
+
+                                    [] ->
+                                        Flow.pure False
+                            )
+
+                Nothing ->
+                    Flow.pure False
+
+        _ ->
+            Flow.pure False
+
+
 inheritChat : Route -> Route -> Route
 inheritChat currentRoute targetRoute =
     case targetRoute.chat of
