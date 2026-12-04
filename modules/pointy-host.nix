@@ -41,11 +41,6 @@ let
       cfg.ingestPackage
     ];
 
-  agentTools = pkgs.symlinkJoin {
-    name = "pointy-agent-tools";
-    paths = agentToolPackages;
-  };
-
   agentEnvLink = lib.optionalString (cfg.agentEnvFile != null) ''
     ln -sfn ${lib.escapeShellArg (toString cfg.agentEnvFile)} ${cfg.home}/agent-env
   '';
@@ -100,7 +95,7 @@ let
   // lib.optionalAttrs (cfg.storageDiskPath != null) { POINTY_STORAGE_DISK_PATH = cfg.storageDiskPath; }
   // lib.optionalAttrs (cfg.storageCapacityCommand != null) { POINTY_STORAGE_CAPACITY_COMMAND = cfg.storageCapacityCommand; }
   // lib.optionalAttrs (cfg.agentMemoryMax != null) { POINTY_AGENT_MEMORY_MAX = cfg.agentMemoryMax; }
-  // { POINTY_AGENT_SANDBOX_PATH = "${agentTools}/bin"; }
+  // { POINTY_AGENT_SANDBOX_PATH = lib.makeBinPath agentToolPackages; }
   // lib.optionalAttrs (hostCfg.tokenAuth != null) {
     POINTY_TOKEN_AUDIENCE = hostCfg.tokenAuth.audience;
     POINTY_TOKEN_PUBLIC_KEY = "${hostCfg.tokenAuth.publicKeyFile}";
