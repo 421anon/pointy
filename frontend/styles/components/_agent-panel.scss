@@ -1429,6 +1429,25 @@
   text-align: right;
 }
 
+.agent-panel__chat-image {
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: zoom-in;
+
+  &:focus-visible {
+    outline: none;
+    border-radius: var(--radius-sm);
+    box-shadow: 0 0 0 2px var(--focus-ring);
+  }
+
+  img {
+    cursor: zoom-in;
+  }
+}
+
 .agent-panel__chat-content img {
   display: block;
   max-width: 100%;

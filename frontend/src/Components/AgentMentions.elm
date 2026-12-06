@@ -8,7 +8,7 @@ import Components.Markdown as Markdown
 import Dict
 import Flow exposing (Flow)
 import Html exposing (Html)
-import Html.Attributes exposing (attribute, class, title, type_)
+import Html.Attributes exposing (alt, attribute, class, src, title, type_)
 import Html.Events as Events
 import List.Extra as List
 import Model.Core as Model exposing (Model)
@@ -179,7 +179,34 @@ mentionRunAction stepConfig stepId { step } =
 
 toHtml : Sources -> String -> List (Html (Flow Model ()))
 toHtml sources_ raw =
-    Markdown.toHtml (viewText (resolver sources_ raw)) raw
+    Markdown.toHtmlWithImages viewChatImage (viewText (resolver sources_ raw)) raw
+
+
+viewChatImage : List String -> Markdown.Image -> Html (Flow Model ())
+viewChatImage urls image =
+    let
+        imageIndex =
+            List.findIndex (\url -> url == image.src) urls
+                |> Maybe.withDefault 0
+
+        imageTitle =
+            image.title
+                |> Maybe.map (\value -> [ title value ])
+                |> Maybe.withDefault []
+    in
+    Html.button
+        [ type_ "button"
+        , class "agent-panel__chat-image"
+        , attribute "aria-label"
+            (if String.isEmpty (String.trim image.alt) then
+                "Open image"
+
+             else
+                "Open image: " ++ image.alt
+            )
+        , Events.onClick (Actions.openLightbox urls imageIndex)
+        ]
+        [ Html.img ([ src image.src, alt image.alt ] ++ imageTitle) [] ]
 
 
 digitsRegex : Regex

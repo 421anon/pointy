@@ -1,15 +1,32 @@
-module Components.Markdown exposing (plain, toHtml)
+module Components.Markdown exposing (Image, plain, toHtml, toHtmlWithImages)
 
 import Array exposing (Array)
 import Components.Markdown.Math as Math
 import Html exposing (Html)
+import Markdown.Block as Block
 import Markdown.Html
 import Markdown.Parser
 import Markdown.Renderer
 
 
+type alias Image =
+    { alt : String
+    , src : String
+    , title : Maybe String
+    }
+
+
 toHtml : (String -> Html msg) -> String -> List (Html msg)
 toHtml toText raw =
+    toHtmlWithImages (\_ image -> Markdown.Renderer.defaultHtmlRenderer.image image) toText raw
+
+
+toHtmlWithImages :
+    (List String -> Image -> Html msg)
+    -> (String -> Html msg)
+    -> String
+    -> List (Html msg)
+toHtmlWithImages toImage toText raw =
     let
         protected =
             Math.protect raw
@@ -19,7 +36,27 @@ toHtml toText raw =
             [ Html.text raw ]
 
         Ok blocks ->
-            Markdown.Renderer.render (renderer protected.spans toText) blocks
+            let
+                restoreMath =
+                    Math.restore protected.spans
+
+                imageUrls =
+                    Block.inlineFoldl
+                        (\inline acc ->
+                            case inline of
+                                Block.Image source _ _ ->
+                                    restoreMath source :: acc
+
+                                _ ->
+                                    acc
+                        )
+                        []
+                        blocks
+                        |> List.reverse
+            in
+            Markdown.Renderer.render
+                (renderer protected.spans toText (toImage imageUrls))
+                blocks
                 |> Result.withDefault [ Html.text raw ]
 
 
@@ -28,8 +65,8 @@ plain =
     toHtml Html.text
 
 
-renderer : Array Math.Span -> (String -> Html msg) -> Markdown.Renderer.Renderer (Html msg)
-renderer mathSpans toText =
+renderer : Array Math.Span -> (String -> Html msg) -> (Image -> Html msg) -> Markdown.Renderer.Renderer (Html msg)
+renderer mathSpans toText toImage =
     let
         base =
             Markdown.Renderer.defaultHtmlRenderer
@@ -43,7 +80,7 @@ renderer mathSpans toText =
         , codeSpan = restoreMath >> base.codeSpan
         , codeBlock = \block -> base.codeBlock { block | body = restoreMath block.body }
         , link = \link -> base.link { link | destination = restoreMath link.destination }
-        , image = \image -> base.image { image | alt = restoreMath image.alt, src = restoreMath image.src }
+        , image = \image -> toImage { alt = restoreMath image.alt, src = restoreMath image.src, title = image.title }
     }
 
 
