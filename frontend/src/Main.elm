@@ -234,8 +234,12 @@ applyRoute forceRevealHighlight newRoute =
 
                                         Route.Artifact artifact ->
                                             Actions.syncCompareFromRoute newRoute
-                                                |> Flow.seq (Flow.async (Actions.loadArtifactStatus artifact))
-                                                |> Flow.seq (Flow.async (Actions.loadArtifactComparison artifact))
+                                                |> Flow.seq
+                                                    (Flow.unless (try (Route.page << Route.artifact) currentRoute == Just artifact)
+                                                        (Flow.async (Actions.loadArtifactStatus artifact)
+                                                            |> Flow.seq (Flow.async (Actions.loadArtifactComparison artifact))
+                                                        )
+                                                    )
 
                                         Route.NotFound _ ->
                                             Actions.syncCompareFromRoute newRoute
