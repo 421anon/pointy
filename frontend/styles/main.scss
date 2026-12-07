@@ -3184,6 +3184,8 @@ button.step-log-via-chip {
   gap: var(--spacing-2xs);
   font-size: var(--font-size-sm);
   color: var(--text-secondary);
+  max-height: 11em;
+  overflow-y: auto;
 }
 
 .cold-source {

@@ -1072,13 +1072,7 @@ viewColdSources inputs =
                                     Html.li []
                                         [ Html.text (file.path ++ " (" ++ Filesize.formatBase2 file.size ++ ")") ]
                                 )
-                                (List.take 4 source.files)
-                                ++ (if List.length source.files > 4 then
-                                        [ Html.li [] [ Html.text ("+ " ++ String.fromInt (List.length source.files - 4) ++ " more") ] ]
-
-                                    else
-                                        []
-                                   )
+                                source.files
                             )
                         ]
                 )
