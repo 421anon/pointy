@@ -20,7 +20,7 @@ module Handlers.RunStep (
 
 import Bisect (bisectBatch)
 import BuildLog (LogAccess (..), ResolvedLog (..), lastMeaningfulLine, mirrorBuildLog, resolveBuildLog, validPaths)
-import BuildRunner (BuildKey (..), JobComment (..), JobId (..), SlurmJob (..), StepRequirements (..), buildKeyForOutPath, cancel, decodeJobComment, defaultStepRequirements, encodeJobComment, isDerivationPath, isRunningState, queryJobIds, querySlurmJobs, realiseCommand, runningJobNames, submitAndWait, submitJob, waitForCompletion)
+import BuildRunner (BuildKey (..), JobComment (..), JobId (..), SlurmJob (..), StepRequirements (..), buildKeyForOutPath, cancel, decodeJobComment, defaultStepRequirements, encodeJobComment, isDerivationPath, isRunningState, queryJobIds, querySlurmJobs, realiseCommand, rememberSubmissionJobIds, runningJobNames, submissionJobIds, submitAndWait, submitJob, waitForCompletion, withBuildSubmission)
 import Certificates (friendlyEvalError, renderIdList)
 import ClusterBus (buildingSteps, clearBuildRequest, markQueued, requestBuild, requestStop, stopRequested, takeStopRequest)
 import ColdRefusal (clearColdRefusals, recordColdRefusal)
@@ -279,18 +279,25 @@ submitStep ctx isCertified isPathBuilt outcomes deps sid resolvedTarget
                 then return $ AlreadyCertified certificate
                 else do
                     certificateBuilt <- lift $ isPathBuilt certificate
-                    existing <- lift $ queryJobIds buildKey
-                    if not (null existing)
-                        then do
-                            (rootedTarget, root) <- ExceptT $ ensureRooted ctx sid certificateBuilt target
-                            return $ Enqueued (stepTargetPath rootedTarget) (stepTargetDrv rootedTarget) buildKey existing root
-                        else do
-                            outputBuilt <- lift $ isPathBuilt (stepTargetOutput target)
-                            check <- if outputBuilt then checkOffloadedOutput sid (stepTargetOutput target) else checkOffloadedInputs ctx sid builtInputs
-                            case (check, coldRoots) of
-                                (FilesLocal, []) -> submitBuild ctx sid depJobIds certificate certificateBuilt target buildKey
-                                (FilesLocal, _) -> return (coldRefusal coldRoots [] Set.empty)
-                                (FilesCold ownReads ownMessage, _) -> return (coldRefusal (sid : coldRoots) [ownMessage] ownReads)
+                    ExceptT $ withBuildSubmission buildKey $ \slot -> runExceptT $ do
+                        shared <- liftIO (submissionJobIds slot)
+                        existing <- lift $ queryJobIds buildKey
+                        case nub (shared ++ existing) of
+                            jobIds@(_ : _) -> do
+                                (rootedTarget, root) <- ExceptT $ ensureRooted ctx sid certificateBuilt target
+                                pure $ Enqueued (stepTargetPath rootedTarget) (stepTargetDrv rootedTarget) buildKey jobIds root
+                            [] -> do
+                                outputBuilt <- lift $ isPathBuilt (stepTargetOutput target)
+                                check <- if outputBuilt then checkOffloadedOutput sid (stepTargetOutput target) else checkOffloadedInputs ctx sid builtInputs
+                                case (check, coldRoots) of
+                                    (FilesLocal, []) -> do
+                                        outcome <- submitBuild ctx sid depJobIds certificate certificateBuilt target buildKey
+                                        case outcome of
+                                            Enqueued _ _ _ jobIds _ -> liftIO (rememberSubmissionJobIds slot jobIds)
+                                            _ -> pure ()
+                                        pure outcome
+                                    (FilesLocal, _) -> pure (coldRefusal coldRoots [] Set.empty)
+                                    (FilesCold ownReads ownMessage, _) -> pure (coldRefusal (sid : coldRoots) [ownMessage] ownReads)
         return $ either (NotSubmitted maybeTarget) id result
   where
     maybeTarget = either (const Nothing) Just resolvedTarget
@@ -649,7 +656,7 @@ buildExtras ctx eid = do
                                     (unBuildKey buildKey)
                                     (extrasTargetDrv target)
                         rootPath <- liftEither root
-                        exitCode <-
+                        (exitCode, jobIds) <-
                             lift $
                                 finally
                                     ( submitAndWait
@@ -664,8 +671,7 @@ buildExtras ctx eid = do
                                 nowBuilt <- lift $ pathValid extrasPath
                                 if nowBuilt then lift $ rootStorePathReporting extrasPath else return ()
                             ExitFailure _ -> return ()
-                        jobId <- liftIO $ latestJobIdFor (unBuildKey buildKey)
-                        forM_ jobId $ \jid -> lift $ settleJobs [jid]
+                        unless (null jobIds) $ lift $ settleJobs (nub (map unJobId jobIds))
     case result of
         Left err -> liftIO $ putStrLn $ "buildExtras error for step " ++ show eid ++ ": " ++ err
         Right _ -> return ()

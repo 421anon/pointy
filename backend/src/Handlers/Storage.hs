@@ -16,7 +16,6 @@ module Handlers.Storage (
     onloadRevisionHandler,
     onloadStepHandler,
     pathInfos,
-    orphanedOffloads,
     revisionColdSummary,
     HeadStep (..),
     RunningJob (..),
@@ -35,13 +34,14 @@ import BuildLog (DrvSpec (..), decodeDrvSpecs, validPaths)
 import BuildRunner (BuildKey (..), JobComment (..), SlurmJob (..), buildKeyForOutPath, decodeJobComment, isRunningState, parseSlurmJobLine, unBuildKey)
 import ClusterBus (latestSlurmJobs)
 import ColdProvider (ColdFile (..), ColdStatus (..), OffloadProgress (..))
+import ColdWatch (startColdWatch)
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.Async (forConcurrently_)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
-import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, retry, writeTVar)
+import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVarIO, retry, writeTVar)
 import Control.Exception (IOException, SomeException, bracket_, displayException, try)
-import Control.Monad (forM, forM_, join, unless, void, when)
+import Control.Monad (forM, join, unless, void, when)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.Trans.Class (lift)
 import Data.Aeson (FromJSON (..), Value (..), eitherDecodeStrict', withObject, (.!=), (.:), (.:?))
@@ -51,7 +51,7 @@ import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Lazy as LBS
 import Data.IORef (IORef, atomicWriteIORef, newIORef, readIORef)
-import Data.List (foldl', nub, partition, sortOn)
+import Data.List (nub, partition, sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isNothing, listToMaybe, mapMaybe)
@@ -74,7 +74,7 @@ import Processes (cli)
 import qualified Released
 import Servant (NoContent (..), ServerError (..), err400, err409, err502, err503)
 import StepEvaluations (CachedStep (..), KeyedSteps, RevisionKind (..), StepEvaluations, appendEvaluationRecords, evaluateKeyedSteps, evaluatedCommit, kindLabel, loadStepEvaluations, recordEvaluation, stepAtCommit, stepRevisionRoots)
-import StorageBus (ColdRecheck (..), Invalidation (..), OffloadState (..), RevisionBatch (..), RevisionRefusal (..), StorageBlocker (..), StorageCapacity (..), StorageRevision (..), StorageView (..), beginOffload, clearDeletionRefusals, currentView, deletionRefusals, endOffload, invalidate, knownColdCapacity, knownColdDatasets, knownColdStatuses, offloadStates, parseStorageCapacity, publishView, recordOffloadProgress, revisionMovable, takeInvalidation, trackPaths, viewInputsChanged)
+import StorageBus (Invalidation (..), OffloadState (..), RevisionBatch (..), RevisionRefusal (..), StorageBlocker (..), StorageCapacity (..), StorageRevision (..), StorageView (..), beginOffload, clearDeletionRefusals, coldStatusPathsToCheck, coldWatchConnected, currentView, deletionRefusals, endOffload, invalidate, knownColdCapacity, knownColdDatasets, knownColdStatuses, offloadStates, parseStorageCapacity, publishView, recordOffloadProgress, revisionMovable, takeInvalidation, trackPaths, viewInputsChanged)
 import StorageGraph (PathInfo (..), RevisionAccount (..), StoreAccounting (..), accountStore, storeClosure)
 import StorageHistory (ColdSummary (..), RevisionSeed (..), combineCold, parseHistory, revisionsFromHistory, summarizeCold)
 import StorageReclaim (pendingReclaims, scheduleReclaims)
@@ -238,31 +238,10 @@ startOffloads paths = unless (null paths) $ void $ forkIO $ mapM_ offloadPath (n
             Left _ -> pure ()
             Right started -> when started (runOffload outPath)
 
-{-# NOINLINE resumedOffloadsVar #-}
-resumedOffloadsVar :: TVar (Set Text)
-resumedOffloadsVar = unsafePerformIO (newTVarIO Set.empty)
-
-resumeOffloads :: [Text] -> IO ()
-resumeOffloads paths = forM_ paths $ \outPath -> do
-    firstResume <- atomically $ do
-        resumed <- readTVar resumedOffloadsVar
-        writeTVar resumedOffloadsVar (Set.insert outPath resumed)
-        pure (Set.notMember outPath resumed)
-    started <- if firstResume then beginOffload outPath else pure False
-    when started $ void $ forkIO (runOffload outPath)
-
 runOffload :: Text -> IO ()
 runOffload outPath = do
     result <- try (runAppEffects (coldStorageOffload outPath (recordOffloadProgress outPath)))
     endOffload outPath (either (\(err :: SomeException) -> Left (T.pack (displayException err))) id result)
-
-orphanedOffloads :: Map Text (Maybe ColdStatus) -> Map Text OffloadState -> [Text]
-orphanedOffloads colds offloads =
-    [ path
-    | (path, Just cold) <- Map.toList colds
-    , any isOffloadingFile (coldStatusFiles cold)
-    , Map.notMember path offloads
-    ]
 
 onloadRevisionHandler :: Int -> Maybe Text -> AppM NoContent
 onloadRevisionHandler stepId mCommit = do
@@ -889,6 +868,7 @@ storageBlockerMessage blocker = case blocker of
 
 runStorageCenter :: IO ()
 runStorageCenter = do
+    startColdWatch
     keyedSteps <- newIORef Map.empty
     invalidate mempty{invalidHead = True}
     loop keyedSteps Map.empty
@@ -951,18 +931,14 @@ refresh keyedSteps work running = do
                 (Set.fromList [path | account <- Map.elems (accountingRevisions accounting), path <- accountRooted account])
     liftIO (trackPaths tracked)
     coldConfigured <- coldStorageConfigured
+    watching <- liftIO coldWatchConnected
     known <- liftIO knownColdStatuses
-    let recheck = case invalidCold work of
-            RecheckAll -> tracked
-            RecheckPaths paths -> Set.intersection paths tracked
-            RecheckNone -> Set.empty
-        toCheck = Set.union recheck (Set.difference tracked (Map.keysSet known))
+    let toCheck = coldStatusPathsToCheck watching tracked known (invalidCold work)
     when coldConfigured $ void $ mapColdProvider coldStatusFor (Set.toList toCheck)
     colds <- liftIO knownColdStatuses
     datasets <- liftIO knownColdDatasets
     coldCapacityBytes <- liftIO knownColdCapacity
     offloads <- liftIO offloadStates
-    when coldConfigured $ liftIO (resumeOffloads (orphanedOffloads colds offloads))
     refusedDeletions <- liftIO deletionRefusals
     capacity <- liftIO (capacityUsage (invalidBroadcast work))
     (liveRunning, closures) <- resolveActiveClosures running

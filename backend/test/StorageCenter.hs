@@ -8,13 +8,18 @@ module Main (main) where
 import BuildLog (buildStepStore, rawStatusesBatched, validPaths)
 import BuildStatus (StepPaths (..), checkStatus)
 import ColdProvider (ColdFile (..), ColdFileState (..), ColdStatus (..), OffloadProgress (..))
+import ColdWatch (watchOnce)
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.Async (concurrently)
+import Control.Monad (when)
 import Data.Aeson (Value (..), eitherDecode, encode, object, toJSON, (.=))
 import qualified Data.Aeson.Key as Key
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Lazy.Char8 as LBS
 import Data.Either (isLeft)
 import Data.List (nub)
-import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
+import Data.Maybe (isJust)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
@@ -24,21 +29,22 @@ import Data.Time.Clock (UTCTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Effectful (Eff, IOE, liftIO, runEff, (:>))
 import Effectful.Dispatch.Dynamic (interpret)
-import Effects (ColdStorage (..), Nix (..), StoreRelease (..), holdExistingGcRoots, pathPresent, retryPendingReleases, retryPendingSettles, rootStorePath)
+import Effects (ColdStorage (..), Nix (..), Slurm (..), SlurmQuery (..), StoreRelease (..), holdExistingGcRoots, pathPresent, retryPendingReleases, retryPendingSettles, rootStorePath)
 import Fixture.Document (FixtureDocument (..))
 import Interpreters.Fixture (newFixtureState, runFixture)
 import Handlers.Storage (HeadStep (..), RunningJob (..), runningRefusal, runningStepStates, stepInputClosures)
 import qualified Handlers.Storage as Storage
-import Interpreters.Production (holdArgs, settleJobArgs, settleUploadArgs, storeReleaseArgs)
+import Interpreters.Production (coldStorageFailure, holdArgs, settleJobArgs, settleUploadArgs, storeReleaseArgs)
 import qualified Released
 import Released (forgetHolds, forgetPendingReleases, forgetSettleJobs, forgetSettleUpload, isPendingHold, isPendingRelease, isReleased, markReleased, pendingHolds, pendingReleases, pendingSettleJobs, pendingSettleUploads, releasedPaths, rememberHolds, rememberPendingReleases, rememberSettleJobs, rememberSettleUpload)
-import System.Directory (createDirectoryIfMissing, createFileLink, doesPathExist, removePathForcibly)
+import System.Directory (createDirectoryIfMissing, createFileLink, doesPathExist, emptyPermissions, removePathForcibly, setOwnerExecutable, setOwnerReadable, setPermissions)
 import System.Environment (setEnv)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Exit (ExitCode (..))
-import BuildRunner (JobComment (..), buildKeyForOutPath, encodeJobComment, parseSlurmJobLine, unBuildKey)
+import System.Timeout (timeout)
+import BuildRunner (BuildKey (..), JobComment (..), JobId (..), StepRequirements (..), buildKeyForOutPath, encodeJobComment, parseSlurmJobLine, submitAndWait, unBuildKey, unJobId)
 import StepEvaluations (CachedStep (..), EvaluationRecord, RevisionKind (..), StepEvaluations, decodeEvaluationLog, emptyStepEvaluations, encodeEvaluationRecords, evaluateKeyedSteps, recordEvaluation, stepAtCommit, stepRevisionRoots)
-import StorageBus (OffloadState (..), StorageBlocker (..), StorageCapacity (..), StorageRevision (..), deletionRefusals, parseStorageCapacity, revisionMovable)
+import StorageBus (ColdRecheck (..), OffloadState (..), StorageBlocker (..), StorageCapacity (..), StorageRevision (..), coldStatusPathsToCheck, deletionRefusals, knownColdCapacity, knownColdDatasets, knownColdStatuses, parseStorageCapacity, recordColdStatus, revisionMovable, trackPaths)
 import StorageGraph (PathInfo (..), RevisionAccount (..), StoreAccounting (..), accountStore)
 import StorageHistory (ColdSummary (..), RevisionSeed (..), parseHistory, revisionsFromHistory, summarizeCold)
 import StorageReclaim (keptOutputMessage, pendingReclaims, reclaimPending, scheduleReclaims)
@@ -46,6 +52,9 @@ import StorageReclaim (keptOutputMessage, pendingReclaims, reclaimPending, sched
 main :: IO ()
 main = withSystemTempDirectory "storage-center-test" $ \home -> do
     setEnv "HOME" home
+    let configPath = home ++ "/config.toml"
+    writeFile configPath "[user-repo]\nurl = \"git@example.invalid:repo\"\nkeyfile = \"/dev/null\"\nbranch = \"main\"\n"
+    setEnv "POINTY_CONFIG_PATH" configPath
     checkHistoryParsing
     checkRevisions
     checkEvaluationLog
@@ -59,6 +68,11 @@ main = withSystemTempDirectory "storage-center-test" $ \home -> do
     checkRunningClosures home
     checkCold
     checkUploadCold
+    checkColdWatch home
+    checkColdStatusPaths
+    checkColdCapacity
+    checkSubmitSingleFlight
+    checkSettleEveryJobId
     checkReclaim home
     checkLiveOutputs
     checkRevisionRoots
@@ -70,6 +84,7 @@ main = withSystemTempDirectory "storage-center-test" $ \home -> do
     checkRevisionBlockScope
     checkStoreReleaseArgs
     checkSettleArgs
+    checkOffloadFailure
     checkHoldRetry
     checkHoldExistingGcRoots home
     checkRootStorePathHold home
@@ -564,16 +579,6 @@ checkUploadCold = do
         "one dataset's offload progress is not summed twice"
         (ColdSummary "offloading" 500 0 250 500 Nothing)
         (Storage.revisionColdSummary True idleColds sameDataset offloads infos account)
-    let offloadingStatus = status [ColdFile "data.bin" 500 (Offloading 250 500)]
-        interruptedColds = Map.fromList [(alias, Just coldStatus), (payload, Just offloadingStatus)]
-    assertEqual
-        "an offload a restarted backend no longer runs is resumed"
-        [payload]
-        (Storage.orphanedOffloads interruptedColds Map.empty)
-    assertEqual
-        "an offload this backend runs or saw fail is not started again"
-        []
-        (Storage.orphanedOffloads interruptedColds (Map.fromList [(payload, OffloadFailed "box unreachable")]))
     assertEqual
         "distinct datasets under one upload still count separately"
         (ColdSummary "cold" 0 504 0 0 Nothing)
@@ -582,6 +587,143 @@ checkUploadCold = do
         "a dataset reached only through its alias charges nothing for the alias"
         (ColdSummary "cold" 0 500 0 0 Nothing)
         (Storage.revisionColdSummary True colds sameDataset Map.empty infos aliasOnly)
+
+checkColdWatch :: FilePath -> IO ()
+checkColdWatch home = do
+    let pathA = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cold-a"
+        pathB = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-cold-b"
+        script = home ++ "/cold-watch.sh"
+        logPath = home ++ "/cold-watch.log"
+        statusA = "{\"path\":\"" ++ pathA ++ "\",\"dataset\":\"dataset-a\",\"files\":[]}"
+        statusB = "{\"path\":\"" ++ pathB ++ "\",\"files\":[{\"path\":\"data.bin\",\"size\":7,\"state\":\"offloaded\"}],\"localChanged\":true}"
+        scriptText =
+            unlines
+                [ "#!/bin/sh"
+                , "read first"
+                , "read second"
+                , "printf '%s\\n' '" ++ statusA ++ "'"
+                , "printf '%s\\n' '" ++ statusB ++ "'"
+                , "printf '%s\\n' \"$first\" >> '" ++ logPath ++ "'"
+                , "printf '%s\\n' \"$second\" >> '" ++ logPath ++ "'"
+                , "exit 0"
+                ]
+    writeFile script scriptText
+    setPermissions script (setOwnerExecutable True (setOwnerReadable True emptyPermissions))
+    trackPaths (Set.fromList (map T.pack [pathA, pathB]))
+    first <- timeout 5000000 (watchOnce script)
+    second <- timeout 5000000 (watchOnce script)
+    assertEqual "the watch applies the status lines of every connection" [True, True] (map isJust [first, second])
+    statuses <- knownColdStatuses
+    assertEqual "a watch status becomes the recorded status" (Just (Just (ColdStatus [] Nothing Nothing))) (Map.lookup (T.pack pathA) statuses)
+    assertEqual
+        "offloaded files from a watch status are recorded"
+        (Just (Just (ColdStatus [ColdFile "data.bin" 7 Offloaded] Nothing Nothing)))
+        (Map.lookup (T.pack pathB) statuses)
+    datasets <- knownColdDatasets
+    assertEqual "the watch keeps the provider dataset" (Just "dataset-a") (Map.lookup (T.pack pathA) datasets)
+    logged <- lines <$> readFile logPath
+    assertEqual "each connection subscribes every tracked path" [[pathA, pathB], [pathA, pathB]] (pairsOf logged)
+  where
+    pairsOf (first : second : rest) = [first, second] : pairsOf rest
+    pairsOf _ = []
+
+checkColdStatusPaths :: IO ()
+checkColdStatusPaths = do
+    let first = T.pack "/nix/store/a"
+        second = T.pack "/nix/store/b"
+        third = T.pack "/nix/store/c"
+        tracked = Set.fromList [first, second, third]
+        known = Map.fromList [(first, Nothing), (second, Just (ColdStatus [] Nothing Nothing))]
+    assertEqual
+        "a connected watch delivers snapshots for newly tracked paths"
+        Set.empty
+        (coldStatusPathsToCheck True tracked known RecheckNone)
+    assertEqual
+        "without the watch, paths without a known status are fetched"
+        (Set.singleton third)
+        (coldStatusPathsToCheck False tracked known RecheckNone)
+    assertEqual
+        "cold work rechecks paths whose status is unknown"
+        (Set.fromList [first, second])
+        (coldStatusPathsToCheck True tracked known (RecheckPaths (Set.singleton second)))
+
+checkColdCapacity :: IO ()
+checkColdCapacity = do
+    let path = T.pack "/nix/store/cccccccccccccccccccccccccccccccc-capacity"
+    trackPaths (Set.singleton path)
+    recordColdStatus path Nothing (Just (ColdStatus [] (Just 1000) (Just 250)))
+    assertEqual
+        "cold used bytes are capacity minus available"
+        (Just (StorageCapacity "filesystem" "cold storage" 1000 (Just 750) 250))
+        =<< knownColdCapacity
+    recordColdStatus path Nothing (Just (ColdStatus [] (Just 100) (Just 250)))
+    assertEqual
+        "cold used bytes stay unknown when available exceeds capacity"
+        (Just (StorageCapacity "filesystem" "cold storage" 100 Nothing 250))
+        =<< knownColdCapacity
+
+checkSubmitSingleFlight :: IO ()
+checkSubmitSingleFlight = do
+    submissions <- newIORef (0 :: Int)
+    queries <- newIORef (0 :: Int)
+    let key = BuildKey "pointy-nix-build-single-flight"
+        requirements = StepRequirements "1G" 1 "0" "0"
+        run action =
+            runEff $
+                interpret
+                    ( \_ operation -> case operation of
+                        QuerySlurm (JobStatesByName _) -> do
+                            count <- liftIO (atomicModifyIORef' queries (\n -> (n + 1, n)))
+                            when (count == 0) $ liftIO (threadDelay 200000)
+                            pure (Right "")
+                        QuerySlurm (JobIdsByName _) -> pure (Right "")
+                        SubmitJob _ -> liftIO (modifyIORef' submissions (+ 1)) >> pure (Right "41")
+                        CancelJob _ -> pure ()
+                        _ -> error "unexpected Slurm operation"
+                    )
+                    action
+    (first, second) <-
+        concurrently
+            (run (submitAndWait requirements key "" ["true"]))
+            (run (submitAndWait requirements key "" ["true"]))
+    submitted <- readIORef submissions
+    assertEqual "concurrent callers for one build key submit once" 1 submitted
+    assertEqual
+        "concurrent callers share the submitted job id"
+        (["41"], ["41"])
+        (map unJobId (snd first), map unJobId (snd second))
+
+checkSettleEveryJobId :: IO ()
+checkSettleEveryJobId = do
+    submissions <- newIORef (0 :: Int)
+    queries <- newIORef (0 :: Int)
+    let key = BuildKey "pointy-nix-build-settle-all"
+        requirements = StepRequirements "1G" 1 "0" "0"
+        run action =
+            runEff $
+                interpret
+                    ( \_ operation -> case operation of
+                        QuerySlurm (JobStatesByName _) -> do
+                            count <- liftIO (atomicModifyIORef' queries (\n -> (n + 1, n)))
+                            pure (Right (if count == 0 then "RUNNING\n" else ""))
+                        QuerySlurm (JobIdsByName _) -> pure (Right "41\n42\n")
+                        SubmitJob _ -> liftIO (modifyIORef' submissions (+ 1)) >> pure (Right "99")
+                        CancelJob _ -> pure ()
+                        _ -> error "unexpected Slurm operation"
+                    )
+                    action
+    (exitCode, jobIds) <- run (submitAndWait requirements key "" ["true"])
+    submitted <- readIORef submissions
+    assertEqual "a running job is not submitted again" 0 submitted
+    assertEqual
+        "every job id the call waited on is returned for settling"
+        (ExitSuccess, ["41", "42"])
+        (exitCode, map unJobId jobIds)
+
+checkOffloadFailure :: IO ()
+checkOffloadFailure = do
+    assertEqual "the panel shows the provider's first stderr line" "box unreachable" (coldStorageFailure 1 "\n  box unreachable  \nmore output")
+    assertEqual "an empty stderr falls back to the exit code" "cold storage command exited with code 7" (coldStorageFailure 7 "")
 
 checkReclaim :: FilePath -> IO ()
 checkReclaim home = do

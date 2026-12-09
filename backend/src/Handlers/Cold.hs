@@ -11,6 +11,7 @@ module Handlers.Cold (
     refuseColdFile,
     refuseOffloadedIn,
     clearRefusalsAndBroadcast,
+    recordAndBroadcastColdStatus,
     coldStatusHandler,
     onloadHandler,
     startOnload,
@@ -18,12 +19,11 @@ module Handlers.Cold (
 
 import ColdProvider (ColdFile (..), ColdFileState (..), ColdStatus (..), ColdStatusReport (..), parseColdStatus)
 import ColdRefusal (clearColdRefusalsForPath)
-import Control.Concurrent (forkIO, threadDelay)
+import Control.Concurrent (forkIO)
 import Control.Concurrent.Async (mapConcurrently)
-import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
-import Control.Exception (bracket_, finally)
-import Control.Monad (forM_, unless, void, when)
+import Control.Exception (bracket_)
+import Control.Monad (forM_, unless, void)
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Control.Monad.Trans.Class (lift)
 import qualified Data.ByteString.Lazy as LBS
@@ -76,12 +76,16 @@ coldStatusFor outPath = do
             let (status, dataset) = case either (const Nothing) parseColdStatus raw of
                     Just (ColdStatusReport cold name) -> (Just cold, name)
                     Nothing -> (Nothing, Nothing)
-            liftIO $ do
-                recordColdStatus outPath dataset status
-                case status of
-                    Just cold | null (coldStatusFiles cold) -> clearRefusalsAndBroadcast outPath
-                    _ -> pure ()
+            liftIO $ recordAndBroadcastColdStatus outPath dataset status False
             pure status
+
+recordAndBroadcastColdStatus :: Text -> Maybe Text -> Maybe ColdStatus -> Bool -> IO ()
+recordAndBroadcastColdStatus outPath dataset status localChanged = do
+    recordColdStatus outPath dataset status
+    case status of
+        Just cold
+            | null (coldStatusFiles cold) || localChanged -> clearRefusalsAndBroadcast outPath
+        _ -> pure ()
 
 clearRefusalsAndBroadcast :: Text -> IO ()
 clearRefusalsAndBroadcast outPath = do
@@ -96,38 +100,8 @@ startOnload :: (ColdStorage :> es, IOE :> es) => Text -> FilePath -> Eff es (Eit
 startOnload outPath rel = do
     liftIO (clearOffloadError outPath)
     result <- coldStorageOnload outPath rel
-    case result of
-        Right () -> liftIO (followOnloads outPath)
-        Left _ -> pure ()
     liftIO (recheckCold outPath)
     pure result
-
-{-# NOINLINE onloadWatchersRef #-}
-onloadWatchersRef :: MVar (Set Text)
-onloadWatchersRef = unsafePerformIO (newMVar Set.empty)
-
-followOnloads :: Text -> IO ()
-followOnloads outPath = do
-    watching <- modifyMVar onloadWatchersRef (\watchers -> pure (Set.insert outPath watchers, Set.notMember outPath watchers))
-    when watching $
-        void $
-            forkIO $
-                watchUnavailable 0 `finally` modifyMVar_ onloadWatchersRef (pure . Set.delete outPath)
-  where
-    watchUnavailable unavailableChecks = do
-        threadDelay 1000000
-        status <- runAppEffects (coldStatusFor outPath)
-        case status of
-            Nothing
-                | unavailableChecks + 1 >= 15 -> pure ()
-                | otherwise -> watchUnavailable (unavailableChecks + 1)
-            Just cold
-                | all (notOnloading . coldFileState) (coldStatusFiles cold) -> do
-                    when (null (coldStatusFiles cold)) (clearOffloadError outPath)
-                    recheckCold outPath
-                | otherwise -> watchUnavailable 0
-    notOnloading Onloading{} = False
-    notOnloading _ = True
 
 onloadable :: ColdFile -> Bool
 onloadable file = case coldFileState file of

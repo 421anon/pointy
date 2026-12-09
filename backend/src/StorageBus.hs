@@ -18,6 +18,11 @@ module StorageBus (
     recheckCold,
     viewInputsChanged,
     trackPaths,
+    trackedPathsSnapshot,
+    awaitTrackedPathsChange,
+    setColdWatchConnected,
+    coldWatchConnected,
+    coldStatusPathsToCheck,
     recordColdStatus,
     clearOffloadError,
     knownColdStatuses,
@@ -38,7 +43,7 @@ module StorageBus (
 ) where
 
 import ColdProvider (ColdFile (..), ColdFileState (..), ColdStatus (..), OffloadProgress (..))
-import Control.Concurrent.STM (STM, TChan, TVar, atomically, dupTChan, modifyTVar', newBroadcastTChanIO, newTVarIO, readTVar, readTVarIO, stateTVar, writeTChan, writeTVar)
+import Control.Concurrent.STM (STM, TChan, TVar, atomically, check, dupTChan, modifyTVar', newBroadcastTChanIO, newTVarIO, readTVar, readTVarIO, stateTVar, writeTChan, writeTVar)
 import Control.Monad (unless, when)
 import Data.Aeson (FromJSON (..), ToJSON (..), eitherDecode, encode, object, withObject, (.:), (.:?), (.!=), (.=))
 import Data.Aeson.Types (Parser)
@@ -234,12 +239,10 @@ instance ToJSON StorageView where
             , "updatedAt" .= storageUpdatedAt view
             ]
 
-data ColdRecheck = RecheckNone | RecheckPaths (Set Text) | RecheckAll
+data ColdRecheck = RecheckNone | RecheckPaths (Set Text)
     deriving (Eq, Show)
 
 instance Semigroup ColdRecheck where
-    RecheckAll <> _ = RecheckAll
-    _ <> RecheckAll = RecheckAll
     RecheckNone <> other = other
     other <> RecheckNone = other
     RecheckPaths left <> RecheckPaths right = RecheckPaths (Set.union left right)
@@ -273,6 +276,14 @@ pendingVar = unsafePerformIO (newTVarIO mempty)
 {-# NOINLINE trackedVar #-}
 trackedVar :: TVar (Set Text)
 trackedVar = unsafePerformIO (newTVarIO Set.empty)
+
+{-# NOINLINE trackedVersionVar #-}
+trackedVersionVar :: TVar Int
+trackedVersionVar = unsafePerformIO (newTVarIO 0)
+
+{-# NOINLINE coldWatchConnectedVar #-}
+coldWatchConnectedVar :: TVar Bool
+coldWatchConnectedVar = unsafePerformIO (newTVarIO False)
 
 {-# NOINLINE coldVar #-}
 coldVar :: TVar (Map Text (Maybe ColdStatus))
@@ -325,9 +336,43 @@ viewInputsChanged = invalidate mempty{invalidView = True}
 
 trackPaths :: Set Text -> IO ()
 trackPaths paths = atomically $ do
+    previous <- readTVar trackedVar
     writeTVar trackedVar paths
+    when (previous /= paths) $ modifyTVar' trackedVersionVar (+ 1)
     modifyTVar' coldVar (`Map.restrictKeys` paths)
     modifyTVar' coldDatasetsVar (`Map.restrictKeys` paths)
+
+trackedPathsSnapshot :: IO (Set Text, Int)
+trackedPathsSnapshot = atomically $ (,) <$> readTVar trackedVar <*> readTVar trackedVersionVar
+
+awaitTrackedPathsChange :: Int -> IO (Set Text, Int)
+awaitTrackedPathsChange version = atomically $ do
+    current <- readTVar trackedVersionVar
+    check (current /= version)
+    (,) <$> readTVar trackedVar <*> pure current
+
+setColdWatchConnected :: Bool -> IO ()
+setColdWatchConnected connected = atomically $ do
+    previous <- readTVar coldWatchConnectedVar
+    writeTVar coldWatchConnectedVar connected
+    when (previous /= connected) $ invalidateSTM mempty{invalidView = True}
+
+coldWatchConnected :: IO Bool
+coldWatchConnected = readTVarIO coldWatchConnectedVar
+
+coldStatusPathsToCheck :: Bool -> Set Text -> Map Text (Maybe ColdStatus) -> ColdRecheck -> Set Text
+coldStatusPathsToCheck watching tracked known invalidation =
+    Set.unions [recheck, unchecked, unknownOnColdWork]
+  where
+    recheck = case invalidation of
+        RecheckNone -> Set.empty
+        RecheckPaths paths -> Set.intersection paths tracked
+    unchecked = if watching then Set.empty else Set.difference tracked (Map.keysSet known)
+    unknownOnColdWork = case invalidation of
+        RecheckNone -> Set.empty
+        RecheckPaths _ -> Set.intersection tracked (Map.keysSet (Map.filter isNothing known))
+    isNothing Nothing = True
+    isNothing (Just _) = False
 
 recordColdStatus :: Text -> Maybe Text -> Maybe ColdStatus -> IO ()
 recordColdStatus path dataset status = atomically $ do
@@ -345,7 +390,10 @@ recordColdStatus path dataset status = atomically $ do
                             { capacityKind = "filesystem"
                             , capacityLabel = "cold storage"
                             , capacityTotalBytes = fromMaybe 0 (coldStatusCapacityBytes cold)
-                            , capacityUsedBytes = Just 0
+                            , capacityUsedBytes =
+                                case coldStatusCapacityBytes cold of
+                                    Just total | total >= available -> Just (total - available)
+                                    _ -> Nothing
                             , capacityAvailableBytes = available
                             }
             _ -> previousCapacity

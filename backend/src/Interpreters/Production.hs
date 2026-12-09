@@ -7,7 +7,7 @@
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeOperators #-}
 
-module Interpreters.Production (runProduction, holdArgs, settleJobArgs, settleUploadArgs, storeReleaseArgs, submitArgs) where
+module Interpreters.Production (runProduction, coldStorageCommand, coldStorageFailure, holdArgs, settleJobArgs, settleUploadArgs, storeReleaseArgs, submitArgs) where
 
 import BuildRunner (shellCommand)
 import ColdProvider (OffloadProgress, parseOffloadProgress)
