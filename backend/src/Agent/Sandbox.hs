@@ -7,6 +7,7 @@ module Agent.Sandbox (
     bindPath,
     bindPathReadOnly,
     nixDaemonBindArgs,
+    agentSandboxStore,
     piAgentConfigDir,
     piIsolationFlags,
     seedPiConfig,
@@ -23,7 +24,7 @@ import Config (AgentConfig (..), ChatModelConfig (..), Config (..), ProviderConf
 import Control.Monad (filterM, forM_)
 import Data.List (stripPrefix)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (mapMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import NixStore (NixStore (..), nixStore, rootedPath)
@@ -57,8 +58,23 @@ nixDaemonBindArgs = do
                 Nothing -> pure []
                 Just root -> do
                     rootExists <- doesPathExist root
-                    pure (if rootExists then bindPathReadOnly root ++ ["--ro-bind", rootedPath "/nix/store", "/nix/store"] else [])
+                    if rootExists
+                        then do
+                            sandboxStore <- fromMaybe (rootedPath "/nix/store") <$> agentSandboxStore
+                            pure (bindPathReadOnly root ++ ["--ro-bind", sandboxStore, "/nix/store"])
+                        else pure []
             pure ((if socketExists then ["--bind", socket, socket] else []) ++ rootArgs)
+
+agentSandboxStore :: IO (Maybe FilePath)
+agentSandboxStore = do
+    configured <- lookupEnv "POINTY_AGENT_SANDBOX_STORE"
+    case configured of
+        Just path | not (null path) -> do
+            exists <- doesPathExist path
+            if exists
+                then pure (Just path)
+                else ioError (userError ("POINTY_AGENT_SANDBOX_STORE does not exist: " ++ path))
+        _ -> pure Nothing
 
 bindPath :: FilePath -> [String]
 bindPath path = ["--bind", path, path]

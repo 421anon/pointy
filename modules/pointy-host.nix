@@ -101,6 +101,7 @@ let
   // lib.optionalAttrs (cfg.storageDiskPath != null) { POINTY_STORAGE_DISK_PATH = cfg.storageDiskPath; }
   // lib.optionalAttrs (cfg.storageCapacityCommand != null) { POINTY_STORAGE_CAPACITY_COMMAND = cfg.storageCapacityCommand; }
   // lib.optionalAttrs (cfg.agentMemoryMax != null) { POINTY_AGENT_MEMORY_MAX = cfg.agentMemoryMax; }
+  // lib.optionalAttrs (cfg.agentSandboxStore != null) { POINTY_AGENT_SANDBOX_STORE = cfg.agentSandboxStore; }
   // { POINTY_AGENT_SANDBOX_PATH = lib.makeBinPath agentToolPackages; }
   // lib.optionalAttrs (hostCfg.tokenAuth != null) {
     POINTY_TOKEN_AUDIENCE = hostCfg.tokenAuth.audience;
@@ -211,6 +212,19 @@ in
         the host store.
       '';
       example = "unix:///nix/var/nix/daemon-socket/socket?root=/var/lib/pointy-scratch-store/root&real=/var/lib/pointy-scratch-store/root/nix/store";
+    };
+
+    agentSandboxStore = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Directory bound read-only at `/nix/store` inside the agent tool sandbox when
+        `storeUrl` uses a rooted store, exported as `POINTY_AGENT_SANDBOX_STORE`.
+        Use a read-only union of the account store and the host `/nix/store` so both
+        account build outputs and the host's agent tool closures resolve at `/nix/store`.
+        Null binds `ROOT/nix/store`.
+      '';
+      example = "/var/lib/pointy-cloud-account/sandbox-store";
     };
 
     storageDiskPath = lib.mkOption {

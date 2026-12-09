@@ -10,6 +10,14 @@ nix_flags=(--extra-experimental-features "nix-command flakes pipe-operators")
 
 cd "$worktree"
 
+run_rg() {
+	local status=0
+	rg "$@" || status=$?
+	if [ "$status" -gt 1 ]; then
+		return "$status"
+	fi
+}
+
 next_id_in() {
 	local dir=$1
 	local max=0 file base
@@ -40,7 +48,7 @@ step_projects_json() {
 		printf '[]\n'
 		return
 	fi
-	{ rg -l --glob '*.nix' "step\s*=\s*\{[^}]*\bid\s*=\s*${id}\b" projects 2>/dev/null || true; } \
+	run_rg -l --glob '*.nix' "step\s*=\s*\{[^}]*\bid\s*=\s*${id}\b" projects \
 		| sed -n 's|^projects/\([0-9][0-9]*\)\.nix$|\1|p' \
 		| sort -nu \
 		| jq -R 'tonumber' | jq -s .
@@ -52,7 +60,7 @@ step_downstream_json() {
 		printf '[]\n'
 		return
 	fi
-	{ rg -l --glob '*.nix' "\bstep\s*=\s*${id}\b" steps 2>/dev/null || true; } \
+	run_rg -l --glob '*.nix' "\bstep\s*=\s*${id}\b" steps \
 		| sed -n 's|^steps/\([0-9][0-9]*\)\.nix$|\1|p' \
 		| awk -v self="$id" '$1 != self' \
 		| sort -nu \
@@ -67,7 +75,7 @@ extract_nix_string() {
 
 extract_upstream_fallback_json() {
 	local file=$1
-	{ rg -o '\bstep\s*=\s*[0-9]+' "$file" 2>/dev/null || true; } \
+	run_rg -o '\bstep\s*=\s*[0-9]+' "$file" \
 		| sed -n 's/.*=\s*\([0-9][0-9]*\)$/\1/p' \
 		| sort -nu \
 		| jq -R 'tonumber' | jq -s .
@@ -151,15 +159,15 @@ if [ -n "$search_pattern" ]; then
 		{
 			if [ -d steps ]; then
 				if [ "$include_notes" = "true" ]; then
-					rg -l -i --glob '*.nix' -- "$search_pattern" steps 2>/dev/null || true
+					run_rg -l -i --glob '*.nix' -- "$search_pattern" steps
 				else
-					rg -n -i --glob '*.nix' '^\s*(name|type)\s*=' steps 2>/dev/null \
-						| rg -i -- "$search_pattern" 2>/dev/null \
-						| cut -d: -f1 || true
+					run_rg -n -i --glob '*.nix' '^\s*(name|type)\s*=' steps \
+						| run_rg -i -- "$search_pattern" \
+						| cut -d: -f1
 				fi
 			fi
 			if [ -d srcFiles ]; then
-				find srcFiles -type f 2>/dev/null | rg -i -- "$search_pattern" 2>/dev/null | sed -n 's|^srcFiles/\([0-9][0-9]*\)/.*|steps/\1.nix|p' || true
+				find srcFiles -type f | run_rg -i -- "$search_pattern" | sed -n 's|^srcFiles/\([0-9][0-9]*\)/.*|steps/\1.nix|p'
 			fi
 		} | sed -n 's|^steps/\([0-9][0-9]*\)\.nix$|\1|p' | sort -nu
 	)

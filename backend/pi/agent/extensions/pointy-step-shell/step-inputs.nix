@@ -18,6 +18,8 @@ let
     package:
     if package ? bin && builtins.isAttrs package.bin && (package.bin ? outPath) && (package.bin ? drvPath) then
       package.bin
+    else if package ? out && builtins.isAttrs package.out && (package.out ? outPath) && (package.out ? drvPath) then
+      package.out
     else
       package;
   runtimePackages = map binOutput (

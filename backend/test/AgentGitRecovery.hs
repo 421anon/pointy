@@ -4,15 +4,16 @@ module Main (main) where
 
 import Agent.Git (advanceCleanWorktreeToCommit, attachAgentWorktreeToBranch, commitAgentTurnOutputs)
 import Agent.Policy (StepChange (..), StepChangeKind (..), renderUpstreamAdvance)
-import Agent.Sandbox (toolEnvironment)
+import Agent.Sandbox (agentSandboxStore, toolEnvironment)
 import Agent.Session (AgentSession (..), AgentTurn (..))
+import Control.Exception (IOException, try)
 import Control.Monad (void)
 import Control.Monad.Except (runExceptT)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import System.Directory (createDirectoryIfMissing, doesFileExist)
-import System.Environment (setEnv)
+import System.Environment (setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
@@ -51,6 +52,7 @@ main = withSystemTempDirectory "agent-git-recovery" $ \root -> do
     dirtyWorktreeSurvivesApplyAdvance session_ worktree
     upstreamAdvanceReflectsMergeOutcome
     toolEnvironmentEnablesNixFeatures
+    sandboxStoreRespectsConfiguredDirectory root
 
 detachedCommitReattachesBeforeCommit :: AgentSession -> AgentTurn -> FilePath -> FilePath -> IO ()
 detachedCommitReattachesBeforeCommit session_ turn worktree repo = do
@@ -111,6 +113,21 @@ toolEnvironmentEnablesNixFeatures = do
             assertBool "NIX_CONFIG enables nix-command" ("nix-command" `T.isInfixOf` T.pack value)
             assertBool "NIX_CONFIG enables flakes" ("flakes" `T.isInfixOf` T.pack value)
             assertBool "NIX_CONFIG enables pipe-operators" ("pipe-operators" `T.isInfixOf` T.pack value)
+
+sandboxStoreRespectsConfiguredDirectory :: FilePath -> IO ()
+sandboxStoreRespectsConfiguredDirectory root = do
+    unsetEnv "POINTY_AGENT_SANDBOX_STORE"
+    unsetValue <- agentSandboxStore
+    assertEqual "unset POINTY_AGENT_SANDBOX_STORE returns Nothing" Nothing unsetValue
+    let storeDir = root </> "sandbox-store"
+    createDirectoryIfMissing True storeDir
+    setEnv "POINTY_AGENT_SANDBOX_STORE" storeDir
+    configuredValue <- agentSandboxStore
+    assertEqual "existing POINTY_AGENT_SANDBOX_STORE is returned" (Just storeDir) configuredValue
+    setEnv "POINTY_AGENT_SANDBOX_STORE" (root </> "missing-store")
+    missingResult <- try agentSandboxStore :: IO (Either IOException (Maybe FilePath))
+    assertBool "missing POINTY_AGENT_SANDBOX_STORE raises an error" (either (const True) (const False) missingResult)
+    unsetEnv "POINTY_AGENT_SANDBOX_STORE"
 
 setupRepo :: FilePath -> FilePath -> FilePath -> IO ()
 setupRepo repo seed worktree = do
