@@ -95,6 +95,7 @@ import NixEvaluator (EvalFailure, HistoryEvaluator, RepoSource)
 import ProviderHttp (JudgeTask)
 import qualified Released
 import Servant.Server (ServerError)
+import StoreReleaseSignal (requestStoreReleaseRetry)
 import Servant.Server.Internal.Handler (Handler (..))
 
 type AppEffects = '[Eval, Nix, Slurm, ColdStorage, StoreRelease, Inference, IOE]
@@ -260,7 +261,9 @@ runHolds paths = do
             then send (StoreReleaseHoldStream (map T.pack paths))
             else send (StoreReleaseHold (map T.pack paths))
     case result of
-        Right () -> liftIO (Released.forgetHolds paths)
+        Right () -> liftIO $ do
+            Released.forgetHolds paths
+            requestStoreReleaseRetry
         Left message -> liftIO $ putStrLn $ "Could not hold " ++ unwords paths ++ ": " ++ T.unpack message
 
 holdExistingGcRoots :: (StoreRelease :> es, IOE :> es) => Eff es Bool
@@ -270,12 +273,20 @@ holdExistingGcRoots = do
         then pure True
         else do
             targets <- liftIO currentGcRootTargets
-            result <- send (StoreReleaseHoldStream (map T.pack targets))
-            case result of
-                Right () -> pure True
-                Left message -> do
-                    liftIO $ putStrLn $ "Could not hold existing GC roots: " ++ T.unpack message
-                    pure False
+            if null targets
+                then pure True
+                else do
+                    liftIO (Released.rememberHolds targets)
+                    result <- send (StoreReleaseHoldStream (map T.pack targets))
+                    case result of
+                        Right () -> do
+                            liftIO $ do
+                                Released.forgetHolds targets
+                                requestStoreReleaseRetry
+                            pure True
+                        Left message -> do
+                            liftIO $ putStrLn $ "Could not hold existing GC roots: " ++ T.unpack message
+                            pure False
 
 currentGcRootTargets :: IO [FilePath]
 currentGcRootTargets = do
@@ -438,14 +449,18 @@ runSettleJobs :: (StoreRelease :> es, IOE :> es) => [String] -> Eff es ()
 runSettleJobs ids = do
     result <- send (StoreReleaseSettleJobs ids)
     case result of
-        Right () -> liftIO (Released.forgetSettleJobs ids)
+        Right () -> liftIO $ do
+            Released.forgetSettleJobs ids
+            requestStoreReleaseRetry
         Left message -> liftIO $ putStrLn $ "Could not settle Slurm job(s) " ++ unwords ids ++ ": " ++ T.unpack message
 
 runSettleUpload :: (StoreRelease :> es, IOE :> es) => Text -> Eff es ()
 runSettleUpload path = do
     result <- send (StoreReleaseSettleUpload path)
     case result of
-        Right () -> liftIO (Released.forgetSettleUpload (T.unpack path))
+        Right () -> liftIO $ do
+            Released.forgetSettleUpload (T.unpack path)
+            requestStoreReleaseRetry
         Left message -> liftIO $ putStrLn $ "Could not settle the upload " ++ T.unpack path ++ ": " ++ T.unpack message
 
 retryPendingSettles :: (StoreRelease :> es, IOE :> es) => Eff es ()
@@ -491,6 +506,7 @@ deliverReleases paths = do
             unless (null rerooted) $ do
                 liftIO (Released.rememberHolds rerooted)
                 runHolds rerooted
+            liftIO requestStoreReleaseRetry
         Left _ -> pure ()
     pure result
 

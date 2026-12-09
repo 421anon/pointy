@@ -15,7 +15,6 @@ module StorageReclaim (
 import BuildLog (validPaths)
 import ColdProvider (ColdStatus (..))
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
-import Control.Concurrent.STM (TVar, atomically, check, newTVarIO, orElse, readTVar, registerDelay, writeTVar)
 import Control.Exception (IOException, SomeException, displayException, try)
 import Control.Monad (filterM, forM, forM_, forever, unless, when)
 import qualified Data.ByteString as BS
@@ -32,6 +31,7 @@ import Effectful (Eff, IOE, liftIO, runEff, (:>))
 import Effects (ColdStorage, Nix, StoreRelease, coldStorageConfigured, coldStorageDelete, releaseDeletedStorePaths, rootStorePath, runNixCli, runNixStoreCli, storePathRooted, storeReleaseConfigured, unrootStorePath)
 import Handlers.Cold (coldStatusFor, isOffloadingFile, mapColdProvider)
 import qualified Released
+import ReclaimWake (awaitReclaimWake, wakeReclaimer)
 import StorageBus (Invalidation (..), clearOffloadError, invalidate, recheckCold, recordDeletionRefusals)
 import System.Directory (createDirectoryIfMissing, getHomeDirectory, listDirectory, removeFile)
 import System.Exit (ExitCode (..))
@@ -55,13 +55,6 @@ instance Monoid StoreDeletion where
 {-# NOINLINE pendingRef #-}
 pendingRef :: MVar (Maybe (Map Text Text))
 pendingRef = unsafePerformIO (newMVar Nothing)
-
-{-# NOINLINE wakeVar #-}
-wakeVar :: TVar Bool
-wakeVar = unsafePerformIO (newTVarIO True)
-
-reclaimRetrySeconds :: Int
-reclaimRetrySeconds = 60
 
 deleteChunkSize :: Int
 deleteChunkSize = 500
@@ -105,7 +98,7 @@ scheduleReclaims entries = unless (Map.null entries) $ do
             BS.writeFile (journalEntry directory path) (TE.encodeUtf8 owner)
         runEff (mapM_ (unrootStorePath . T.unpack) (Map.keys entries))
         pure (Map.union entries pending, ())
-    atomically (writeTVar wakeVar True)
+    wakeReclaimer
 
 forgetReclaims :: [Text] -> IO ()
 forgetReclaims [] = pure ()
@@ -116,10 +109,7 @@ forgetReclaims paths = withPending $ \pending -> do
 
 runReclaimer :: IO ()
 runReclaimer = forever $ do
-    retryTimer <- registerDelay (reclaimRetrySeconds * 1000000)
-    atomically $ do
-        (readTVar wakeVar >>= check) `orElse` (readTVar retryTimer >>= check)
-        writeTVar wakeVar False
+    awaitReclaimWake
     outcome <- try @SomeException (runAppEffects reclaimPending)
     either (\err -> putStrLn ("Storage reclaim failed: " ++ displayException err)) pure outcome
 

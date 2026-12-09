@@ -6,10 +6,9 @@ import Agent.Git (sweepStaleRunningSessions)
 import Agent.Sandbox (prepareAgentCgroup)
 import App (runServerWithDrain)
 import Config (loadConfig, resolveConfigPath, warnMissingProviderKeys)
-import Control.Concurrent (forkIO, threadDelay)
-import Control.Monad (forever)
+import Control.Concurrent (forkIO)
 import Control.Monad.Except (runExceptT)
-import Effects (holdExistingGcRoots, retryPendingReleases, retryPendingSettles)
+import Effects (holdExistingGcRoots)
 import Handlers.RunStep (restoreJobsFromSlurm)
 import Handlers.Storage (withPathMutationLock)
 import Handlers.Statuses (restoreRunningStatuses)
@@ -17,6 +16,7 @@ import Interpreters.Production (runProduction)
 import RunLedger (initRunLedger)
 import SlurmWatch (startSlurmWatch)
 import StorageReclaim (runReclaimer)
+import StoreReleaseRetry (retryStoreReleasePending, startStoreReleaseRetry)
 import Data.Maybe (fromMaybe)
 import System.Environment (lookupEnv)
 import System.IO (BufferMode (..), hSetBuffering, stdout)
@@ -55,34 +55,26 @@ main = do
         putStrLn "Server listening."
         putStrLn "Starting Slurm event watcher..."
         startSlurmWatch
+        startStoreReleaseRetry
         _ <- forkIO $ do
             putStrLn "Restoring slurm jobs..."
             runProduction restoreJobsFromSlurm
             putStrLn "Slurm jobs restored."
-            putStrLn "Retrying pending shared-store releases..."
-            runProduction retryPendingReleases
-            runProduction retryPendingSettles
+            putStrLn "Retrying pending shared-store operations..."
+            retryStoreReleasePending
             putStrLn "Pending shared-store operations retried."
             putStrLn "Restoring running statuses..."
             runProduction restoreRunningStatuses
             putStrLn "Running statuses restored."
-        _ <- forkIO holdGcRootsUntilHeld
+        _ <- forkIO holdGcRoots
         _ <- forkIO runReclaimer
-        _ <- forkIO $ forever $ do
-            threadDelay settleRetryMicros
-            runProduction retryPendingReleases
-            runProduction retryPendingSettles
         pure ()
 
-settleRetryMicros :: Int
-settleRetryMicros = 60 * 1000000
-
-holdGcRootsUntilHeld :: IO ()
-holdGcRootsUntilHeld = do
+holdGcRoots :: IO ()
+holdGcRoots = do
     putStrLn "Holding existing GC roots in the shared store..."
     held <- withPathMutationLock (runProduction holdExistingGcRoots)
-    if held
-        then putStrLn "Existing GC roots held."
-        else do
-            threadDelay settleRetryMicros
-            holdGcRootsUntilHeld
+    putStrLn $
+        if held
+            then "Existing GC roots held."
+            else "Existing GC roots will be held when the shared store is reachable again."

@@ -29,7 +29,7 @@ import Data.Time.Clock (UTCTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Effectful (Eff, IOE, liftIO, runEff, (:>))
 import Effectful.Dispatch.Dynamic (interpret)
-import Effects (ColdStorage (..), Nix (..), Slurm (..), SlurmQuery (..), StoreRelease (..), holdExistingGcRoots, pathPresent, retryPendingReleases, retryPendingSettles, rootStorePath)
+import Effects (ColdStorage (..), Nix (..), Slurm (..), SlurmQuery (..), StoreRelease (..), holdExistingGcRoots, pathPresent, retryPendingReleases, retryPendingSettles, rootStorePath, settleJobs)
 import Fixture.Document (FixtureDocument (..))
 import Interpreters.Fixture (newFixtureState, runFixture)
 import Handlers.Storage (HeadStep (..), RunningJob (..), runningRefusal, runningStepStates, stepInputClosures)
@@ -37,6 +37,9 @@ import qualified Handlers.Storage as Storage
 import Interpreters.Production (coldStorageFailure, holdArgs, settleJobArgs, settleUploadArgs, storeReleaseArgs)
 import qualified Released
 import Released (forgetHolds, forgetPendingReleases, forgetSettleJobs, forgetSettleUpload, isPendingHold, isPendingRelease, isReleased, markReleased, pendingHolds, pendingReleases, pendingSettleJobs, pendingSettleUploads, releasedPaths, rememberHolds, rememberPendingReleases, rememberSettleJobs, rememberSettleUpload)
+import ReclaimWake (awaitReclaimWake)
+import SlurmWatch (TerminalJob (..), WatchEvent (..), applyWatchEvent)
+import StoreReleaseSignal (takeStoreReleaseRetryRequest)
 import System.Directory (createDirectoryIfMissing, createFileLink, doesPathExist, emptyPermissions, removePathForcibly, setOwnerExecutable, setOwnerReadable, setPermissions)
 import System.Environment (setEnv)
 import System.IO.Temp (withSystemTempDirectory)
@@ -86,6 +89,8 @@ main = withSystemTempDirectory "storage-center-test" $ \home -> do
     checkSettleArgs
     checkOffloadFailure
     checkHoldRetry
+    checkReleaseRetryAfterPublisherSuccess
+    checkReclaimerWakesOnJobEnd
     checkHoldExistingGcRoots home
     checkRootStorePathHold home
     checkReleaseOfRerootedPath home
@@ -1033,6 +1038,35 @@ checkHoldRetry = do
     forgetHolds [kept]
     assertEqual "forgetting a failed hold drops it" [] =<< pendingHolds
 
+checkReleaseRetryAfterPublisherSuccess :: IO ()
+checkReleaseRetryAfterPublisherSuccess = do
+    let path = "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-retry"
+    rememberPendingReleases [path]
+    settled <- newIORef ([] :: [FilePath])
+    runEff $ runStoreReleaseOutcome settled True (Right ()) (settleJobs ["93"])
+    assertEqual "a successful publisher command requests a retry while a release is pending" True =<< takeStoreReleaseRetryRequest
+    releases <- newIORef ([] :: [FilePath])
+    runEff $ runReclaimRelease releases True retryPendingReleases
+    assertEqual "the requested retry delivers the pending release" [path] =<< readIORef releases
+    assertEqual "the requested retry clears the pending release journal" [] =<< pendingReleases
+    _ <- takeStoreReleaseRetryRequest
+    rememberPendingReleases [path]
+    failed <- newIORef ([] :: [FilePath])
+    runEff $ runStoreReleaseOutcome failed True (Left "shared store down") (settleJobs ["94"])
+    assertEqual "a failed publisher command does not request a retry" False =<< takeStoreReleaseRetryRequest
+    forgetPendingReleases [path]
+    forgetSettleJobs ["94"]
+
+checkReclaimerWakesOnJobEnd :: IO ()
+checkReclaimerWakesOnJobEnd = do
+    awaitReclaimWake
+    woken <-
+        timeout 1000000 $
+            concurrently
+                (awaitReclaimWake)
+                (applyWatchEvent (WatchSnapshot "" Nothing [TerminalJob "95" "pointy-nix-build-reclaim" (Just "COMPLETED") Nothing]))
+    assertEqual "a Slurm job-end snapshot wakes the reclaimer" (Just ()) (fmap fst woken)
+
 checkHoldExistingGcRoots :: FilePath -> IO ()
 checkHoldExistingGcRoots home = do
     let directory = home ++ "/.local/state/pointy/gc-roots"
@@ -1053,6 +1087,12 @@ checkHoldExistingGcRoots home = do
     refused <- newIORef ([] :: [FilePath])
     failed <- runEff $ runStoreReleaseTest refused True (Left "shared store down") holdExistingGcRoots
     assertEqual "an undelivered startup hold reports failure so it is retried" False failed
+    pending <- Set.fromList <$> pendingHolds
+    assertEqual
+        "an undelivered startup hold stays pending for the reachability retry"
+        (Set.fromList ["/nix/store/rooted-output", "/nix/store/deleted-output"])
+        pending
+    forgetHolds ["/nix/store/rooted-output", "/nix/store/deleted-output"]
     removePathForcibly directory
 
 checkRootStorePathHold :: FilePath -> IO ()
@@ -1108,6 +1148,17 @@ checkReleaseOfRerootedPath home = do
     assertEqual "a path rooted again while its release was in flight is held again" [rerooted] =<< readIORef holds
     assertEqual "the re-hold leaves the pending hold journal once delivered" [] =<< pendingHolds
     removePathForcibly rootDirectory
+
+runStoreReleaseOutcome :: (IOE :> es) => IORef [FilePath] -> Bool -> Either Text () -> Eff (StoreRelease : es) a -> Eff es a
+runStoreReleaseOutcome released configured outcome = interpret $ \_ operation -> case operation of
+    StoreReleaseConfigured -> pure configured
+    StoreReleasePaths paths -> do
+        liftIO (modifyIORef' released (++ map T.unpack paths))
+        pure outcome
+    StoreReleaseHold _ -> pure outcome
+    StoreReleaseHoldStream _ -> pure outcome
+    StoreReleaseSettleJobs _ -> pure outcome
+    StoreReleaseSettleUpload _ -> pure outcome
 
 runStoreReleaseTest :: (IOE :> es) => IORef [FilePath] -> Bool -> Either Text () -> Eff (StoreRelease : es) a -> Eff es a
 runStoreReleaseTest holds configured holdResult = interpret $ \_ operation -> case operation of

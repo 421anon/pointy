@@ -13,7 +13,7 @@ import Control.Applicative ((<|>))
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.Async (race, wait, withAsync)
 import Control.Exception (IOException, SomeAsyncException, SomeException, catch, displayException, finally, fromException, throwIO, try)
-import Control.Monad (forM_, void)
+import Control.Monad (forM_, unless, void)
 import Data.Aeson (FromJSON (..), decodeStrict, withObject, (.:), (.:?), (.!=))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
@@ -25,6 +25,7 @@ import qualified Data.Text.Encoding as TE
 import Handlers.Cold (recordAndBroadcastColdStatus)
 import Interpreters.Production (coldStorageCommand)
 import StorageBus (awaitTrackedPathsChange, setColdWatchConnected, trackedPathsSnapshot)
+import StoreReleaseSignal (requestStoreReleaseRetry)
 import System.Exit (ExitCode (..))
 import System.IO (Handle, hFlush)
 import System.Process (CreateProcess (..), StdStream (..), proc, terminateProcess, waitForProcess, withCreateProcess)
@@ -143,7 +144,10 @@ readStatuses output = go False
             Left _ -> pure received
             Right bytes -> case parseColdWatchReport bytes of
                 Nothing -> go received
-                Just report -> applyColdWatchReport report >> go True
+                Just report -> do
+                    applyColdWatchReport report
+                    unless received requestStoreReleaseRetry
+                    go True
 
 writeSubscriptions :: Handle -> IO (Maybe Text)
 writeSubscriptions input = do

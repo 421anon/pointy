@@ -253,7 +253,6 @@ subscriptions model =
     Sub.batch
         [ uploadProgressSubscription model
         , rewarmSubscription model
-        , coldInputsSubscription model
         , gutterDragSubscription model
         , areaCaptureSubscription model
         , Time.every (60 * 1000) (\time -> Flow.setAll now time |> Flow.seq Actions.refreshVisibleAgentSession)
@@ -280,15 +279,6 @@ rewarmSubscription model =
 
     else
         Time.every 1000 (\_ -> Actions.pollRewarming)
-
-
-coldInputsSubscription : Model -> Sub (Flow Model ())
-coldInputsSubscription model =
-    if List.isEmpty (Actions.coldInputsToPoll model) then
-        Sub.none
-
-    else
-        Time.every 3000 (\_ -> Actions.pollColdInputs)
 
 
 statusBarClockSubscription : Model -> Sub (Flow Model ())

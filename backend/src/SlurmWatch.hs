@@ -32,6 +32,7 @@ import EffectRunner (runAppEffects)
 import Effects (SlurmQuery (..), querySlurm)
 import JobOutcome (TerminalState (..), recordTerminalStates)
 import JobWatch (markJobsEnded, markTerminalJobs, watchedJobs)
+import ReclaimWake (wakeReclaimer)
 import System.Environment (lookupEnv)
 import System.IO (Handle)
 import System.Process (CreateProcess (..), ProcessHandle, StdStream (..), proc, terminateProcess, waitForProcess, withCreateProcess)
@@ -154,6 +155,7 @@ applyWatchEvent (WatchSnapshot jobsText clusterText terminalJobs) = do
              in applySnapshot (Just (status, detail)) now jobs
     recordTerminalStates states
     markTerminalJobs hints
+    unless (null terminalJobs) wakeReclaimer
     reconcileCompletion jobs
 
 reconcileCompletion :: [SlurmJob] -> IO ()
@@ -178,6 +180,7 @@ reconcileCompletion snapshotJobs' = do
                     ended = [watchId | (watchId, name, jobIds) <- candidates, jobIsAbsent name jobIds recheckedIds]
                 when (not (null jobs)) $ updateJobProgress (deriveJobProgress now jobs)
                 markJobsEnded ended
+                unless (null ended) wakeReclaimer
   where
     needsRecheck name jobIds activeIds
         | Set.null jobIds = Set.notMember name (Map.keysSet activeIds)

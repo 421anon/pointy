@@ -560,14 +560,6 @@ isOffloading state =
             False
 
 
-coldInputsCopying : ColdInputEntry -> Bool
-coldInputsCopying entry =
-    entry.starting
-        || (ApiData.toMaybe entry.state
-                |> Maybe.unwrap False (coldInputFiles >> List.any (.state >> isOnloading))
-           )
-
-
 coldInputsAt : Int -> Maybe String -> Model -> ColdInputEntry
 coldInputsAt id commit model =
     Dict.get (stepLogKey id commit) (getColdInputs model)

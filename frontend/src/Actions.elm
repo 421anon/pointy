@@ -1423,8 +1423,8 @@ setColdInputsOpen id open =
             )
 
 
-coldInputsToPoll : Model -> List Int
-coldInputsToPoll model =
+coldInputsToRefresh : Model -> List Int
+coldInputsToRefresh model =
     Model.getOpenColdInputs model
         |> Set.toList
         |> List.filter
@@ -1433,14 +1433,14 @@ coldInputsToPoll model =
                     entry =
                         Model.coldInputsAt id (stepRevisionById id model) model
                 in
-                Model.coldInputsCopying entry && not entry.starting && ApiData.settled entry.state
+                not entry.starting && ApiData.settled entry.state
             )
 
 
-pollColdInputs : Flow Model ()
-pollColdInputs =
+refreshColdInputs : Flow Model ()
+refreshColdInputs =
     Flow.get
-        |> Flow.andThen (\model -> Flow.batchM (List.map loadColdInputs (coldInputsToPoll model)))
+        |> Flow.andThen (\model -> Flow.batchM (List.map loadColdInputs (coldInputsToRefresh model)))
 
 
 autocompleteDebounceDelay : Float
@@ -5711,6 +5711,7 @@ onStepStatusIn json =
                         Flow.when (headMovedRemotely model commit) (Flow.async (resyncWorkspace commit))
                             |> Flow.seq (bufferUnlistedStatuses model commit statuses)
                             |> Flow.seq (applyStepStatuses statuses)
+                            |> Flow.seq refreshColdInputs
                             |> Flow.seq (Flow.when (rollupAffectedFor model statuses) (Flow.async refreshProjectRollup))
                     )
 
@@ -6106,6 +6107,7 @@ onStorageIn json =
     case Decode.decodeString ApiDecode.storageView json of
         Ok view ->
             Flow.setAll storageView (ApiData.Success view)
+                |> Flow.seq refreshColdInputs
 
         Err _ ->
             Flow.pure ()

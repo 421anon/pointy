@@ -44,7 +44,7 @@ module StorageBus (
 
 import ColdProvider (ColdFile (..), ColdFileState (..), ColdStatus (..), OffloadProgress (..))
 import Control.Concurrent.STM (STM, TChan, TVar, atomically, check, dupTChan, modifyTVar', newBroadcastTChanIO, newTVarIO, readTVar, readTVarIO, stateTVar, writeTChan, writeTVar)
-import Control.Monad (unless, when)
+import Control.Monad (join, unless, when)
 import Data.Aeson (FromJSON (..), ToJSON (..), eitherDecode, encode, object, withObject, (.:), (.:?), (.!=), (.=))
 import Data.Aeson.Types (Parser)
 import qualified Data.ByteString.Lazy as LBS
@@ -55,6 +55,7 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import Data.Time.Clock (UTCTime)
+import ReclaimWake (wakeReclaimer)
 import System.IO.Unsafe (unsafePerformIO)
 
 data StorageBlocker
@@ -375,41 +376,52 @@ coldStatusPathsToCheck watching tracked known invalidation =
     isNothing (Just _) = False
 
 recordColdStatus :: Text -> Maybe Text -> Maybe ColdStatus -> IO ()
-recordColdStatus path dataset status = atomically $ do
-    tracked <- Set.member path <$> readTVar trackedVar
-    known <- Map.lookup path <$> readTVar coldVar
-    knownDataset <- Map.lookup path <$> readTVar coldDatasetsVar
-    previousCapacity <- readTVar coldCapacityVar
-    let changed = tracked && (known /= Just status || knownDataset /= dataset)
-        nextCapacity = case status of
-            Just cold
-                | Just available <- coldStatusAvailableBytes cold
-                , available >= 0 ->
-                    Just
-                        StorageCapacity
-                            { capacityKind = "filesystem"
-                            , capacityLabel = "cold storage"
-                            , capacityTotalBytes = fromMaybe 0 (coldStatusCapacityBytes cold)
-                            , capacityUsedBytes =
-                                case coldStatusCapacityBytes cold of
-                                    Just total | total >= available -> Just (total - available)
-                                    _ -> Nothing
-                            , capacityAvailableBytes = available
-                            }
-            _ -> previousCapacity
-        capacityChanged = nextCapacity /= previousCapacity
-        alreadyCold = case status of
-            Just cold -> any (not . isOffloadingState . coldFileState) (coldStatusFiles cold)
-            Nothing -> False
-    when capacityChanged $ writeTVar coldCapacityVar nextCapacity
-    when changed $ do
-        modifyTVar' coldVar (Map.insert path status)
-        case dataset of
-            Just value -> modifyTVar' coldDatasetsVar (Map.insert path value)
-            Nothing -> modifyTVar' coldDatasetsVar (Map.delete path)
-    clearedOffload <- if alreadyCold then clearOffloadFailedSTM path else pure False
-    when (capacityChanged || clearedOffload || changed) $
-        invalidateSTM mempty{invalidView = True}
+recordColdStatus path dataset status = do
+    transfersEnded <- atomically $ do
+        tracked <- Set.member path <$> readTVar trackedVar
+        known <- Map.lookup path <$> readTVar coldVar
+        knownDataset <- Map.lookup path <$> readTVar coldDatasetsVar
+        previousCapacity <- readTVar coldCapacityVar
+        let changed = tracked && (known /= Just status || knownDataset /= dataset)
+            nextCapacity = case status of
+                Just cold
+                    | Just available <- coldStatusAvailableBytes cold
+                    , available >= 0 ->
+                        Just
+                            StorageCapacity
+                                { capacityKind = "filesystem"
+                                , capacityLabel = "cold storage"
+                                , capacityTotalBytes = fromMaybe 0 (coldStatusCapacityBytes cold)
+                                , capacityUsedBytes =
+                                    case coldStatusCapacityBytes cold of
+                                        Just total | total >= available -> Just (total - available)
+                                        _ -> Nothing
+                                , capacityAvailableBytes = available
+                                }
+                _ -> previousCapacity
+            capacityChanged = nextCapacity /= previousCapacity
+            alreadyCold = case status of
+                Just cold -> any (not . isOffloadingState . coldFileState) (coldStatusFiles cold)
+                Nothing -> False
+        when capacityChanged $ writeTVar coldCapacityVar nextCapacity
+        when changed $ do
+            modifyTVar' coldVar (Map.insert path status)
+            case dataset of
+                Just value -> modifyTVar' coldDatasetsVar (Map.insert path value)
+                Nothing -> modifyTVar' coldDatasetsVar (Map.delete path)
+        clearedOffload <- if alreadyCold then clearOffloadFailedSTM path else pure False
+        when (capacityChanged || clearedOffload || changed) $
+            invalidateSTM mempty{invalidView = True}
+        pure (hasTransfers (join known) && not (hasTransfers status))
+    when transfersEnded wakeReclaimer
+  where
+    hasTransfers = maybe False (any (transferInProgress . coldFileState) . coldStatusFiles)
+
+transferInProgress :: ColdFileState -> Bool
+transferInProgress state = case state of
+    Onloading _ _ -> True
+    Offloading _ _ -> True
+    _ -> False
 
 isOffloadingState :: ColdFileState -> Bool
 isOffloadingState state = case state of
@@ -455,9 +467,11 @@ recordOffloadProgress path progress = atomically $ do
     invalidateSTM mempty{invalidView = True}
 
 endOffload :: Text -> Either Text () -> IO ()
-endOffload path outcome = atomically $ do
-    modifyTVar' offloadsVar (Map.alter (const (either (Just . OffloadFailed) (const Nothing) outcome)) path)
-    invalidateSTM mempty{invalidCold = RecheckPaths (Set.singleton path)}
+endOffload path outcome = do
+    atomically $ do
+        modifyTVar' offloadsVar (Map.alter (const (either (Just . OffloadFailed) (const Nothing) outcome)) path)
+        invalidateSTM mempty{invalidCold = RecheckPaths (Set.singleton path)}
+    wakeReclaimer
 
 offloadStates :: IO (Map Text OffloadState)
 offloadStates = readTVarIO offloadsVar

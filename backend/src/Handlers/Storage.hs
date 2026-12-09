@@ -143,9 +143,6 @@ data Caches = Caches
     , cachedHistoryError :: Maybe Text
     }
 
-scanRetryDelaySeconds :: Int
-scanRetryDelaySeconds = 60
-
 pathInfoChunkSize :: Int
 pathInfoChunkSize = 200
 
@@ -176,7 +173,8 @@ rewarmablePathsVar = unsafePerformIO (newTVarIO Map.empty)
 
 data ScanState = ScanState
     { scanRunning :: Bool
-    , scanUnavailable :: Maybe (UTCTime, Text)
+    , scanUnavailable :: Maybe Text
+    , scanRetryPending :: Bool
     }
 
 data ScanQueue = ScanQueue
@@ -186,7 +184,7 @@ data ScanQueue = ScanQueue
 
 {-# NOINLINE scanStateRef #-}
 scanStateRef :: MVar ScanState
-scanStateRef = unsafePerformIO (newMVar (ScanState False Nothing))
+scanStateRef = unsafePerformIO (newMVar (ScanState False Nothing False))
 
 {-# NOINLINE capacityCacheRef #-}
 capacityCacheRef :: MVar (Maybe (UTCTime, Maybe StorageCapacity))
@@ -922,7 +920,7 @@ refresh keyedSteps work running = do
         scannedCount = length [() | (commit, _) <- relevant, evaluatedCommit commit evaluations]
         pending = [commit | (commit, _) <- relevant, not (evaluatedCommit commit evaluations)]
         seedPaths = Set.fromList (map seedPath seeds) `Set.difference` Set.map T.pack released
-    liftIO (startScan keyedSteps repoPath pending)
+    liftIO (startScan keyedSteps repoPath pending (invalidHead work))
     storeOutcome <- storeSnapshot
     let accounting = either (const emptyAccounting) snapshotAccounting storeOutcome
         infos = either (const Map.empty) snapshotInfos storeOutcome
@@ -943,7 +941,7 @@ refresh keyedSteps work running = do
     capacity <- liftIO (capacityUsage (invalidBroadcast work))
     (liveRunning, closures) <- resolveActiveClosures running
     now <- liftIO getCurrentTime
-    scanFailure <- liftIO (fmap (fmap snd . scanUnavailable) (readMVar scanStateRef))
+    scanFailure <- liftIO (scanUnavailable <$> readMVar scanStateRef)
     let blockedFor paths = listToMaybe
             [ blocker
             | path <- paths
@@ -1300,33 +1298,30 @@ gitHistory repoPath = do
         ExitSuccess -> Right (parseHistory output)
         ExitFailure _ -> Left (T.pack err)
 
-startScan :: IORef KeyedSteps -> FilePath -> [Text] -> IO ()
-startScan _ _ [] = pure ()
-startScan keyedSteps repoPath pending = do
-    now <- getCurrentTime
+startScan :: IORef KeyedSteps -> FilePath -> [Text] -> Bool -> IO ()
+startScan _ _ [] _ = pure ()
+startScan keyedSteps repoPath pending headMoved' = do
     shouldStart <- modifyMVar scanStateRef $ \state ->
-        let retryBlocked = case scanUnavailable state of
-                Just (failedAt, _) -> diffUTCTime now failedAt < fromIntegral scanRetryDelaySeconds
-                Nothing -> False
-         in if scanRunning state || retryBlocked
-                then pure (state, False)
-                else pure (state{scanRunning = True}, True)
+        let retryReady = case scanUnavailable state of
+                Nothing -> True
+                Just _ -> headMoved'
+         in if scanRunning state || not retryReady
+                then pure (state{scanRetryPending = scanRetryPending state || headMoved'}, False)
+                else pure (state{scanRunning = True, scanUnavailable = Nothing, scanRetryPending = False}, True)
     when shouldStart $
         void $
             forkIO $ do
                 outcome <- try (scanCommits keyedSteps repoPath pending)
                 unavailable <- case outcome of
-                    Right unavailable -> pure unavailable
-                    Left (err :: SomeException) -> do
-                        failedAt <- getCurrentTime
-                        pure (Just (failedAt, T.pack (displayException err)))
-                modifyMVar_ scanStateRef $ \state -> pure state{scanRunning = False, scanUnavailable = unavailable}
-                mapM_
-                    ( \(_, reason) -> do
-                        putStrLn ("Storage history scan paused: " ++ T.unpack reason)
-                        void $ forkIO (threadDelay (scanRetryDelaySeconds * 1000000) >> viewInputsChanged)
-                    )
-                    unavailable
+                    Right unavailable -> pure (fmap snd unavailable)
+                    Left (err :: SomeException) -> pure (Just (T.pack (displayException err)))
+                modifyMVar_ scanStateRef $ \state ->
+                    pure
+                        state
+                            { scanRunning = False
+                            , scanUnavailable = if scanRetryPending state then Nothing else unavailable
+                            }
+                mapM_ (\reason -> putStrLn ("Storage history scan paused: " ++ T.unpack reason)) unavailable
                 viewInputsChanged
 
 scanCommits :: IORef KeyedSteps -> FilePath -> [Text] -> IO (Maybe (UTCTime, Text))
