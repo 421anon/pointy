@@ -16,4 +16,8 @@ runCommand "rpiv-ask-user-question-2.10.1" { } ''
   mkdir -p $out/node_modules/@juicesharp/rpiv-config
   tar -xzf ${extensionTarball} -C $out --strip-components=1
   tar -xzf ${configTarball} -C $out/node_modules/@juicesharp/rpiv-config --strip-components=1
+  sed -i \
+    -e '/maxLength: MAX_HEADER_LENGTH,/d' \
+    -e 's|description: `MAX ''\${MAX_HEADER_LENGTH} CHARACTERS.*`|description: "Short topic label shown next to the question."|' \
+    $out/tool/types.ts
 ''

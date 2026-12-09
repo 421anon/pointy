@@ -129,7 +129,7 @@ Templates can then use `pkgs.myLab.helper`. `packages/` is copied into the same 
 
 ## Exposing tools to the agent's step shell
 
-The embedded agent has a `step_shell` tool that runs commands inside a step's build environment (`nix print-dev-env`) to test scripts or inspect upstream outputs without submitting a Slurm build. If a template runs tools that are not listed in `buildInputs` / `nativeBuildInputs` (for example, interpreters wrapped only inside `installPhase`), list them in `mkDerivation.passthru.devPackages`:
+The embedded agent has a `step_shell` tool that runs commands inside a step's runtime environment to test scripts or inspect upstream outputs without submitting a Slurm build. If a template runs tools that are not listed in `buildInputs` / `nativeBuildInputs` (for example, interpreters wrapped only inside `installPhase`), list them in `mkDerivation.passthru.devPackages`:
 
 ```nix
 mkDerivation = {

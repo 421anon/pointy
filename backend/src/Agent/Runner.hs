@@ -575,7 +575,8 @@ withConfiguredRunner cfg session_ role logPath sessionFlag outputMarker reviewed
     movePiSessions toolHome piHome
     createDirectoryIfMissing True worktreeMask
     TIO.writeFile systemPromptFile (renderEmbeddedRules memoryMax <> maybe "" ("\n# AGENTS.md\n\n" <>) agentsMd <> (if role == Answerer then answererRules else ""))
-    createDirectoryIfMissing True toolHome
+    let toolTmpDir = toolHome </> "tmp"
+    createDirectoryIfMissing True toolTmpDir
     forM_ [socketDir, piTmpDir] $ \dir -> removePathForcibly dir >> createDirectoryIfMissing True dir
     let toolArgs =
             map expand (agentSboxArgs cfg)
@@ -614,6 +615,7 @@ withConfiguredRunner cfg session_ role logPath sessionFlag outputMarker reviewed
     toolEnv <-
         toolEnvironment
             [ ("HOME", toolHome)
+            , ("TMPDIR", toolTmpDir)
             , ("POINTY_AGENT_WORKTREE", worktree)
             , ("POINTY_AGENT_SESSION_ID", T.unpack (sessionId session_))
             , ("POINTY_RUN_LEDGER_DIR", ledgerDir)
@@ -621,6 +623,8 @@ withConfiguredRunner cfg session_ role logPath sessionFlag outputMarker reviewed
     runnerEnv <-
         runnerEnvironment
             [ ("HOME", piHome)
+            , ("POINTY_TOOL_HOME", toolHome)
+            , ("POINTY_INSTRUCTIONS_DIR", instructionsDir)
             , ("POINTY_AGENT_SESSION_ID", T.unpack (sessionId session_))
             , ("POINTY_AGENT_WORKTREE", worktree)
             , ("POINTY_HOSTED_TOOLS", T.unpack (T.intercalate "," (foldMap chatHostedTools chat)))

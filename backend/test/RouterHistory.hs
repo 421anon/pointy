@@ -3,14 +3,16 @@
 module Main (main) where
 
 import Agent.Exchange (Exchange (..), exchangeReply)
-import Agent.Router (capExchangeHistory, routerHistoryCharacterBudget)
+import Agent.Router (capExchangeHistory, routerHistoryCharacterBudget, stepMetadataFields)
 import Control.Monad (unless)
+import Data.Aeson (object, (.=))
 import qualified Data.Text as T
 
 main :: IO ()
 main = do
     keepsRecentExchangesWithinBudget
     truncatesLongReplies
+    extractsStructuredStepMetadata
 
 keepsRecentExchangesWithinBudget :: IO ()
 keepsRecentExchangesWithinBudget = do
@@ -33,6 +35,31 @@ truncatesLongReplies = do
     assertBool "a long reply is truncated" (T.length latestReply < T.length longReply)
     assertBool "a truncated reply carries a marker" ("[truncated]" `T.isInfixOf` latestReply)
     assertEqual "truncation keeps the latest exchange" "latest question" (exchangeMessage (last capped))
+
+extractsStructuredStepMetadata :: IO ()
+extractsStructuredStepMetadata = do
+    let definition =
+            T.unlines
+                [ "{"
+                , "  args = {"
+                , "    stepDeps = ["
+                , "      { path = [ 1 ]; step = 20; }"
+                , "      { path = [ 1 ]; step = 10; }"
+                , "      { path = [ 1 ]; step = 20; }"
+                , "    ];"
+                , "  };"
+                , "  name = \"Summary report\";"
+                , "  note = \"A very long multi-kilobyte note that should not bloat router context\";"
+                , "  type = \"script\";"
+                , "}"
+                ]
+        expected =
+            object
+                [ "stepName" .= ("Summary report" :: T.Text)
+                , "stepType" .= ("script" :: T.Text)
+                , "upstreamSteps" .= ([10, 20] :: [Int])
+                ]
+    assertEqual "structured metadata keeps name, type, and sorted unique upstream steps without note" expected (object (stepMetadataFields definition))
 
 exchange :: Int -> Exchange
 exchange index =

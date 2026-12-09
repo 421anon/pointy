@@ -36,8 +36,9 @@ Each sandbox receives only these environment variables:
 | --- | --- | --- |
 | `PATH` | explicit allowlist | explicit allowlist |
 | `USER`, `LANG`, `LOCALE_ARCHIVE` | yes | yes |
-| `HOME`, `POINTY_AGENT_WORKTREE`, `POINTY_AGENT_SESSION_ID` | yes | yes |
-| `POINTY_AGENT_OUTPUT_MARKER`, `PI_GLOVEBOX_SOCKET`, `TMPDIR` | yes | no |
+| `HOME`, `TMPDIR`, `POINTY_AGENT_WORKTREE`, `POINTY_AGENT_SESSION_ID` | yes | yes |
+| `POINTY_TOOL_HOME`, `POINTY_INSTRUCTIONS_DIR`, `POINTY_AGENT_OUTPUT_MARKER`, `PI_GLOVEBOX_SOCKET` | yes | no |
+| `NIX_CONFIG` | no | yes |
 | Keys named by the `api-key-env` of the coder's and answerer's providers | yes | no |
 | `NIX_REMOTE` | when `storeUrl` is set | when `storeUrl` is set |
 
@@ -53,9 +54,11 @@ The module grants the `backend` user a narrow polkit rule for managing systemd u
 
 ### Step shell
 
-The bundled `pointy-step-shell` extension gives agents a `step_shell` tool that runs a command in a step's build environment through the tool sandbox's `bash`, under the same limits. It evaluates the step from the session worktree, including unapplied edits, and refuses to run when an upstream step has no output, so it never builds one. Otherwise it sources `nix print-dev-env` of the step's derivation and adds the derivation's `devPackages` passthru to `PATH`. Templates whose tools are not build inputs, such as a script template that wraps its interpreters in its install phase, list them there; the passthru does not change the derivation's hash. The command runs in `$HOME/steps/<id>/`, which holds the step's `srcFiles` linked from the worktree, each upstream output linked as `<id>/`, `out/`, and any files the agent left there earlier.
+The bundled `pointy-step-shell` extension gives agents a `step_shell` tool that runs a command in a step's build environment through the tool sandbox's `bash`, under the same limits. It evaluates the step from the session worktree, including unapplied edits, and refuses to run when an upstream step has no output, so it never builds one. Otherwise it collects the step's runtime packages from `devPackages` and build inputs, uses cached store paths or binary-cache substitutes (building locally only single-derivation `preferLocalBuild` wrappers such as wrapped interpreters whose inputs are already available), and prepends their `bin` directories to `PATH`. Templates whose tools are not build inputs, such as a script template that wraps its interpreters in its install phase, list them in `devPackages`; the passthru does not change the derivation's hash. The command runs in `$HOME/steps/<id>/`, which holds the step's `srcFiles` linked from the worktree, each upstream output linked as `<id>/`, `out/`, and any files the agent left there earlier.
 
 Pass `step` and `command` as separate top-level JSON properties, for example `{"step":4242,"command":"pwd"}`. Keep inputs small: do not run the full step body or multi-million-record samples.
+
+The bundled `pointy-step-info` extension gives agents a `step_info` tool to query step metadata, upstream and downstream step references, listing projects, `srcFiles`, output paths, build status, step search (excluding multi-kilobyte notes by default), and next unused step and project IDs as compact JSON. The `pointy-home-paths` extension expands `~/`, `$HOME/`, and `${HOME}/` to the tool sandbox's `$HOME` on `read`, `write`, `edit`, and `show_image`. The `pointy-tool-guards` extension automatically runs `nix-instantiate --parse` after `write` or `edit` calls on `steps/<id>.nix` and `projects/<id>.nix`, rewrites `skill://<name>` read paths to the session's snapshotted skills, and appends a hint when a command fails against the read-only Git metadata.
 
 The tool sandbox has no network and no Git credentials, so it resolves the user-repo flake's inputs from the Nix store. Before a turn, the backend archives the target branch's locked inputs with `nix flake archive` when `flake.lock` changes, and registers a GC root for every input under `/home/backend/.local/state/pointy/flake-inputs/<flake-lock-blob>/`. It keeps the current and previous lock's roots; older ones are removed.
 

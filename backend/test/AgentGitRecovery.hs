@@ -3,6 +3,8 @@
 module Main (main) where
 
 import Agent.Git (advanceCleanWorktreeToCommit, attachAgentWorktreeToBranch, commitAgentTurnOutputs)
+import Agent.Policy (StepChange (..), StepChangeKind (..), renderUpstreamAdvance)
+import Agent.Sandbox (toolEnvironment)
 import Agent.Session (AgentSession (..), AgentTurn (..))
 import Control.Monad (void)
 import Control.Monad.Except (runExceptT)
@@ -47,6 +49,8 @@ main = withSystemTempDirectory "agent-git-recovery" $ \root -> do
     detachedCommitReattachesBeforeCommit session_ turn worktree repo
     detachedCommitReattachesBeforeApply session_ worktree repo
     dirtyWorktreeSurvivesApplyAdvance session_ worktree
+    upstreamAdvanceReflectsMergeOutcome
+    toolEnvironmentEnablesNixFeatures
 
 detachedCommitReattachesBeforeCommit :: AgentSession -> AgentTurn -> FilePath -> FilePath -> IO ()
 detachedCommitReattachesBeforeCommit session_ turn worktree repo = do
@@ -87,6 +91,26 @@ dirtyWorktreeSurvivesApplyAdvance session_ worktree = do
     exists <- doesFileExist (worktree </> "steps" </> "4.nix")
     assertEqual "a dirty worktree is not advanced" False advanced
     assertBool "uncommitted agent output survives apply" exists
+
+upstreamAdvanceReflectsMergeOutcome :: IO ()
+upstreamAdvanceReflectsMergeOutcome = do
+    let changes = [StepChange 12 StepAppeared "Summary table" "script"]
+        merged = renderUpstreamAdvance "main" "aaaaaaa" "bbbbbbb" True 12 changes
+        conflicted = renderUpstreamAdvance "main" "aaaaaaa" "bbbbbbb" False 12 changes
+    assertBool "merged advance says worktree holds new state" ("and the worktree already holds that state" `T.isInfixOf` merged)
+    assertBool "conflicted advance does not claim worktree holds new state" (not ("and the worktree already holds that state" `T.isInfixOf` conflicted))
+    assertBool "conflicted advance states worktree stayed on old base" ("session worktree is still at aaaaaaa" `T.isInfixOf` conflicted)
+
+toolEnvironmentEnablesNixFeatures :: IO ()
+toolEnvironmentEnablesNixFeatures = do
+    setEnv "POINTY_AGENT_SANDBOX_PATH" "/usr/bin"
+    env <- toolEnvironment [("HOME", "/tmp/home")]
+    case lookup "NIX_CONFIG" env of
+        Nothing -> fail "toolEnvironment must export NIX_CONFIG"
+        Just value -> do
+            assertBool "NIX_CONFIG enables nix-command" ("nix-command" `T.isInfixOf` T.pack value)
+            assertBool "NIX_CONFIG enables flakes" ("flakes" `T.isInfixOf` T.pack value)
+            assertBool "NIX_CONFIG enables pipe-operators" ("pipe-operators" `T.isInfixOf` T.pack value)
 
 setupRepo :: FilePath -> FilePath -> FilePath -> IO ()
 setupRepo repo seed worktree = do

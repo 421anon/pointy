@@ -9,7 +9,7 @@ const showImageTool = defineTool({
 	description:
 		"Show an image file to the user. It appears in the chat at this point of your reply. The user sees no image you only read or write, so call this for every image you want them to look at. Accepts PNG, JPEG, GIF, and WebP.",
 	parameters: Type.Object({
-		path: Type.String({ description: "Path to the image file, absolute or relative to the working directory" }),
+		path: Type.String({ description: "Path to the image file, absolute, under ~/ or $HOME/, or relative to the working directory" }),
 	}),
 
 	async execute(_toolCallId, params, signal, _onUpdate, ctx) {

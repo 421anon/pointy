@@ -111,8 +111,11 @@ expandSandboxArg paths = T.unpack . flip (foldr (uncurry T.replace)) placeholder
 runnerEnvironment :: [(String, String)] -> IO [(String, String)]
 runnerEnvironment ownVars = chatApiKeyEnvs >>= sandboxEnvironment ownVars
 
+sandboxNixConfig :: String
+sandboxNixConfig = "experimental-features = nix-command flakes pipe-operators"
+
 toolEnvironment :: [(String, String)] -> IO [(String, String)]
-toolEnvironment ownVars = sandboxEnvironment ownVars []
+toolEnvironment ownVars = sandboxEnvironment (("NIX_CONFIG", sandboxNixConfig) : ownVars) []
 
 sandboxEnvironment :: [(String, String)] -> [String] -> IO [(String, String)]
 sandboxEnvironment ownVars chatKeyEnvs = do

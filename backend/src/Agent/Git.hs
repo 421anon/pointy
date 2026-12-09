@@ -311,14 +311,14 @@ refreshSessionBase session_ = do
         then return (session_, fetchNotes, Nothing)
         else do
             (updated, syncNote) <- syncWorktreeToTarget session_ latest
-            context <- upstreamAdvanceContext session_ repoPath (baseCommit session_) latest
+            context <- upstreamAdvanceContext session_ repoPath (baseCommit session_) latest (baseCommit updated == latest)
             return (updated, fetchNotes ++ [syncNote], Just context)
 
-upstreamAdvanceContext :: AgentSession -> FilePath -> Text -> Text -> ExceptT String IO Text
-upstreamAdvanceContext session_ repoPath fromCommit toCommit = do
+upstreamAdvanceContext :: AgentSession -> FilePath -> Text -> Text -> Bool -> ExceptT String IO Text
+upstreamAdvanceContext session_ repoPath fromCommit toCommit worktreeUpdated = do
     changes <- upstreamStepChanges repoPath fromCommit toCommit
     highest <- highestStepId repoPath toCommit
-    return $ renderUpstreamAdvance (targetBranch session_) (shortCommit fromCommit) (shortCommit toCommit) highest changes
+    return $ renderUpstreamAdvance (targetBranch session_) (shortCommit fromCommit) (shortCommit toCommit) worktreeUpdated highest changes
 
 upstreamStepChanges :: FilePath -> Text -> Text -> ExceptT String IO [StepChange]
 upstreamStepChanges repoPath fromCommit toCommit = do

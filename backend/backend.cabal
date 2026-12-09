@@ -446,6 +446,7 @@ test-suite router-history
   type:             exitcode-stdio-1.0
   main-is:          RouterHistory.hs
   build-depends:
+    , aeson
     , backend
     , base
     , text

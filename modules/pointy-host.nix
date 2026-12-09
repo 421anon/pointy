@@ -23,9 +23,15 @@ let
     (with pkgs; [
       bashInteractive
       coreutils
+      diffutils
       findutils
+      gawk
       gnugrep
       gnused
+      gzip
+      jq
+      ripgrep
+      which
       file
       (diffoscope.override { enableBloat = false; })
       gitMinimal

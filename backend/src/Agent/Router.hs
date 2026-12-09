@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
-module Agent.Router (JudgedMessage (..), Route (..), routeTurn, capExchangeHistory, routerHistoryCharacterBudget) where
+module Agent.Router (JudgedMessage (..), Route (..), routeTurn, capExchangeHistory, routerHistoryCharacterBudget, stepMetadataFields) where
 
 import Agent.Exchange (Exchange (..), exchangeReply, turnExchanges)
 import Agent.Model (AgentRole (..))
@@ -9,13 +9,15 @@ import Agent.Session (AgentTurn (..), ViewedArtifact (..), isChangesetLifecycleT
 import Config (Config (..), RouterConfig (..), loadConfig, resolveConfigPath)
 import Data.Aeson (Key, Value, object, (.=))
 import qualified Data.Aeson as Aeson
-import Data.List (find, sortOn, stripPrefix)
+import Data.Char (isDigit)
+import Data.List (find, nub, sort, sortOn, stripPrefix)
 import qualified Data.ByteString.Lazy as LBS
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import qualified Data.Text.Read as TR
 import ProviderHttp (choiceRequest)
 import System.Exit (ExitCode (..))
 import UserRepo (runGitIn, userRepoPath)
@@ -74,8 +76,34 @@ viewingContext artifact = do
             [ "step" .= viewedArtifactStepId artifact
             , "file" .= T.intercalate "/" (viewedArtifactPath artifact)
             ]
-                ++ ["stepDefinition" .= T.pack definition | definitionCode == ExitSuccess]
+                ++ (if definitionCode == ExitSuccess then stepMetadataFields (T.pack definition) else [])
                 ++ ["sourceFiles" .= [fromMaybe path (stripPrefix sourceDir path) | path <- lines listing] | listingCode == ExitSuccess]
+
+stepMetadataFields :: Text -> [(Key, Value)]
+stepMetadataFields definition =
+    ["stepName" .= name | Just name <- [extractNixString "name" definition]]
+        ++ ["stepType" .= stepType | Just stepType <- [extractNixString "type" definition]]
+        ++ ["upstreamSteps" .= upstream | not (null upstream)]
+  where
+    upstream = sort (nub (extractUpstreamSteps definition))
+
+extractNixString :: Text -> Text -> Maybe Text
+extractNixString field contents =
+    listToMaybe
+        [ value
+        | line <- T.lines contents
+        , Just rest <- [T.stripPrefix (field <> " = \"") (T.stripStart line)]
+        , Just value <- [T.stripSuffix "\";" (T.stripEnd rest)]
+        ]
+
+extractUpstreamSteps :: Text -> [Int]
+extractUpstreamSteps = mapMaybe parseStepRef . drop 1 . T.splitOn "step = "
+  where
+    parseStepRef chunk = do
+        let digits = T.takeWhile isDigit (T.stripStart chunk)
+        case TR.decimal digits of
+            Right (n, rest) | not (T.null digits) && T.null rest -> Just n
+            _ -> Nothing
 
 earlierExchanges :: AgentTurn -> IO [Exchange]
 earlierExchanges current = do

@@ -5,31 +5,83 @@ command=$2
 inputs_expression=$3
 worktree=$POINTY_AGENT_WORKTREE
 installable="path:$worktree#pointy.steps.\"$step\""
+nix_flags=(--extra-experimental-features "nix-command flakes pipe-operators")
 
-inputs=$(nix eval --raw "$installable" --apply "$inputs_expression")
+inputs=$(nix "${nix_flags[@]}" eval --raw "$installable" --apply "$inputs_expression")
 
 dependency_links=()
-packages=()
+package_specs=()
 missing_steps=()
-while read -r kind dependency_step path; do
+declare -A seen_dependencies=()
+declare -A seen_packages=()
+while read -r kind qualifier path drv; do
+	[ -n "$kind" ] || continue
 	case $kind in
 	dependency)
-		if nix path-info "$path" >/dev/null 2>&1; then
-			dependency_links+=("$dependency_step=$path")
-		else
-			missing_steps+=("$dependency_step")
+		if [ -z "${seen_dependencies[$qualifier]+x}" ]; then
+			seen_dependencies[$qualifier]=1
+			if nix "${nix_flags[@]}" path-info "$path" >/dev/null 2>&1; then
+				dependency_links+=("$qualifier=$path")
+			else
+				missing_steps+=("$qualifier")
+			fi
 		fi
 		;;
-	package) packages+=("$path") ;;
+	package)
+		if [ -z "${seen_packages[$path]+x}" ]; then
+			seen_packages[$path]=1
+			package_specs+=("$qualifier|$path|$drv")
+		fi
+		;;
 	esac
-done < <(sort -u <<<"$inputs")
+done <<<"$inputs"
 
 if ((${#missing_steps[@]})); then
 	printf 'Step %s has no output yet. step_shell never builds dependencies: ask the user to run it.\n' "${missing_steps[@]}" >&2
 	exit 1
 fi
 
-environment=$(nix print-dev-env "$installable")
+is_single_local_build() {
+	local target_drv=${1%%^*}
+	local dry_run line in_builds=0 count=0 only_drv=""
+	dry_run=$(nix-store --realise --dry-run "$target_drv" 2>&1) || return 1
+	while IFS= read -r line; do
+		case $line in
+		"this derivation will be built:" | "these "*" derivations will be built:")
+			in_builds=1
+			;;
+		"  /"*)
+			if ((in_builds)); then
+				only_drv=${line#"  "}
+				count=$((count + 1))
+			fi
+			;;
+		*)
+			in_builds=0
+			;;
+		esac
+	done <<<"$dry_run"
+	((count == 0)) || { ((count == 1)) && [ "$only_drv" = "$target_drv" ]; }
+}
+
+packages=()
+missing_packages=()
+for spec in "${package_specs[@]}"; do
+	IFS='|' read -r mode path drv <<<"$spec"
+	if nix "${nix_flags[@]}" path-info "$path" >/dev/null 2>&1; then
+		packages+=("$path")
+	elif nix "${nix_flags[@]}" build --no-link --max-jobs 0 --builders "" "$drv" >/dev/null 2>&1; then
+		packages+=("$path")
+	elif [ "$mode" = "local" ] && is_single_local_build "$drv" && nix "${nix_flags[@]}" build --no-link "$drv" >/dev/null 2>&1; then
+		packages+=("$path")
+	else
+		missing_packages+=("${path#/nix/store/*-}")
+	fi
+done
+
+if ((${#missing_packages[@]})); then
+	printf 'Some tools for step %s are not cached yet (%s) and need a full build; run the step on the platform to populate them.\n' "$step" "$(IFS=', '; echo "${missing_packages[*]}")" >&2
+fi
 
 directory=$HOME/steps/$step
 mkdir -p "$directory/out" "$HOME/tmp"
@@ -43,12 +95,13 @@ done
 
 set +euo pipefail
 export TMPDIR=$HOME/tmp
-eval "$environment"
-for package in "${packages[@]}"; do
-	PATH=$package/bin:$PATH
+for ((i = ${#packages[@]} - 1; i >= 0; i--)); do
+	package=${packages[i]}
+	if [ -d "$package/bin" ]; then
+		PATH=$package/bin:$PATH
+	fi
 done
 cd "$directory" || exit
 bash -c "$command"
 status=$?
-rm -rf "$NIX_BUILD_TOP"
 exit "$status"

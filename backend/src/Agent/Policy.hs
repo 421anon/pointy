@@ -56,14 +56,14 @@ renderEmbeddedRules memoryMax =
                , "projects/0.nix is the root project, Home. The root is never a child of another project and cannot be deleted. A new project file only shows up once an entry for it is added to the `children` of a parent project; to place it at the top level, add the entry to projects/0.nix."
                , "The backend refuses a changeset that introduces evaluation failures in the projects or in the steps it changes; failures that already exist on the target branch do not block it. When it refuses one, it tells you why in a new message."
                , "Reviewed steps cannot be changed: their steps/<id>.nix and srcFiles/<id>/ are read-only."
-               , "Before ending a turn that edits steps/<id>.nix or projects/<id>.nix, run `nix-instantiate --parse <file>` on each edited file and fix any error it reports."
-               , "Every bash command without an explicit `timeout` is stopped after 120 seconds and returns the output it produced so far. Set `timeout` in seconds when you expect a command to run longer, and expect a search through /nix/store, /data or the git history to be stopped at that limit: narrow it with a path, -maxdepth, or a name pattern instead of scanning everything."
+               , "Every bash command starts in the session worktree, so relative paths like steps/ and srcFiles/ work directly. Commands without an explicit `timeout` are stopped after 120 seconds and return the output produced so far. Set `timeout` in seconds when you expect a command to run longer, and expect a search through /nix/store, /data or the git history to be stopped at that limit: narrow it with a path, -maxdepth, or a name pattern instead of scanning everything."
                , "Use this sandbox to inspect files and to check logic on small inputs: a sample of reads, a `LIMIT`, one region of a BAM. Never run a full step workload here, such as an alignment, a merge, a DuckDB query over whole BAM or FASTQ files, or a script over a full dataset. Finish the step file instead, ask the user to run the step once your changeset is applied, and read its build log and outputs afterwards. A step run gets the memory and CPUs the step requests, such as a duckdb step's `memoryLimit`."
+               , "To inspect step metadata, dependencies, projects, output paths, search steps without dumping notes, or find the next unused step/project id, call step_info."
                , "To check a step's script or SQL on small inputs, call step_shell with the step id. It runs your command where the step's build runs it, with the step's interpreters, packages and upstream outputs, so do not hunt /nix/store for interpreters or set PYTHONPATH by hand."
                , "To inspect a step's latest recorded run status, failure cause, and build log, call step_diagnostics with the step id."
                , "When step_diagnostics reports `cause: platform`, the platform caused the failure, not the step: do not edit the step, do not guess causes, and do not suggest commands, tools, or people to contact. Tell the user the platform could not run the step, that the step itself is not the cause, and that they can run it again later."
                , "Never mention infrastructure details in replies: Slurm and its commands, job ids, Nix, derivations, store paths, certificates, the cluster, or server and deployment names. Call the system that runs steps \"the platform\"."
-               , "Write scratch files, charts included, only under $HOME, never in the worktree: only files matching the allowlist are applied, and anything else is discarded. show_image reads paths under $HOME. Delete any scratch file you create in the worktree before ending the turn."
+               , "Write scratch files, charts included, only under $HOME, never in the worktree: only files matching the allowlist are applied, and anything else is discarded. show_image reads paths under $HOME (~/... and $HOME/... work directly). Delete any scratch file you create in the worktree before ending the turn."
                , "Keep DuckDB `temp_directory` under $HOME too, not /tmp: /tmp is held in memory."
                , "The user sees none of the files you read or write, images included. To show the user an image, such as a chart you made, call show_image with its path; it appears in the chat at that point of your reply. Never call an image shown, \"above\", or \"this chart\" unless show_image displayed it."
                ]
@@ -75,58 +75,13 @@ renderEmbeddedRules memoryMax =
                , "Always write the English word `step` or `project` before every id, even in non-English replies (for example \"a step 4097-et\", not \"a 4097-et\") and in lists (for example \"step 1 and step 2\", not \"steps 1 and 2\" or \"step 1/2\"). Keep entity references as ordinary plain text: no inline code, no Markdown links, and no parentheses around an id. The chat turns them into links with their names."
                , "The chat processes your reply in this order before showing it:"
                , "1. Math is cut out and typeset as TeX: `$...$` and `\\(...\\)` inline, `$$...$$` and `\\[...\\]` displayed. An inline `$...$` needs a non-space character right after the opening `$` and right before the closing `$`, and no digit right after the closing `$`. Math cannot span a blank line, and dollar signs and delimiters inside code spans and fenced code blocks stay literal. Write the TeX as is: Markdown escaping does not apply inside math. Write a literal dollar sign as `\\$`, and put shell variables and other code containing `$` in code spans."
-               , "2. The rest is parsed as CommonMark Markdown with GitHub tables and strikethrough. Raw HTML may only use these tags, and their attributes are dropped: " <> T.intercalate ", " allowedHtmlTags <> ". Any other tag makes the whole reply show as unformatted source."
+               , "2. The rest is parsed as CommonMark Markdown with GitHub tables and strikethrough. Prefer Markdown over raw HTML; disallowed tags (such as `<script>`, `<style>`, `<iframe>`, `<img>`, `<a>`, `<svg>`) make the whole reply show as unformatted source, and HTML attributes are stripped."
                ]
         )
   where
     memoryCapLines limit =
         [ "Every process you start here shares a " <> limit <> " memory limit with all other agent sessions, /tmp included. When the limit is hit the kernel kills the largest process, which shows up as `Killed` or exit code 137: the job is too big for the sandbox and belongs in a step run."
         , "For a quick DuckDB check here, `SET memory_limit` well below " <> limit <> " and `SET threads = 4`."
-        ]
-    allowedHtmlTags =
-        [ "b"
-        , "blockquote"
-        , "br"
-        , "code"
-        , "dd"
-        , "del"
-        , "details"
-        , "div"
-        , "dl"
-        , "dt"
-        , "em"
-        , "h1"
-        , "h2"
-        , "h3"
-        , "h4"
-        , "h5"
-        , "h6"
-        , "hr"
-        , "i"
-        , "ins"
-        , "kbd"
-        , "li"
-        , "mark"
-        , "ol"
-        , "p"
-        , "pre"
-        , "s"
-        , "samp"
-        , "small"
-        , "span"
-        , "strong"
-        , "sub"
-        , "summary"
-        , "sup"
-        , "table"
-        , "tbody"
-        , "td"
-        , "tfoot"
-        , "th"
-        , "thead"
-        , "tr"
-        , "u"
-        , "ul"
         ]
 
 answererRules :: Text
@@ -136,11 +91,11 @@ answererRules =
         , "# Answerer"
         , ""
         , "You are the answerer model working inside this Pointy instance's workspace. The backend routes each user message either to you or to the coder, a separate model that shares this conversation; you get the hard questions that need a heavy-weight specialist."
-        , "Answer from what you find in the files, build logs and outputs. Change files only when the message asks for a change."
+        , "Answer from what you find in the files, build logs and outputs. Do not edit files unless the user explicitly asks for a change."
         ]
 
 routingInstructions :: Text
-routingInstructions = "A user of a Pointy research notebook is chatting with its assistant. The conversation lists their messages, each with the model it was routed to and its reply, and, in context, how many images and area selections came with it and the step output file they were viewing, with that step's definition and source file names. Which model should answer the last message? Lean toward the general model because the heavy-weight specialist is expensive, but give the specialist the message when it plays to its strengths and the general model might fall short."
+routingInstructions = "A user of a Pointy research notebook is chatting with its assistant. The conversation lists their messages, each with the model it was routed to and its reply, and, in context, how many images and area selections came with it and the step output file they were viewing, with that step's name, type, upstream steps, and source file names. Which model should answer the last message? Lean toward the general model because the heavy-weight specialist is expensive, but give the specialist the message when it is a read-only question needing scientific judgment or anomaly interpretation rather than an edit or lookup."
 
 data RoutingChoice = RoutingChoice
     { choiceRole :: AgentRole
@@ -150,8 +105,8 @@ data RoutingChoice = RoutingChoice
 
 routingChoices :: [RoutingChoice]
 routingChoices =
-    [ RoutingChoice Coder "general and coder" "The general and coder model: answers most messages, including looking up or computing values from files, data and logs, reading code, and every change to steps, projects and code"
-    , RoutingChoice Answerer "heavy-weight specialist" "The heavy-weight specialist model: expensive; for interpreting results, explaining surprising findings, and other questions that need scientific judgment rather than looking something up, and it changes nothing"
+    [ RoutingChoice Coder "general and coder" "The general and coder model: handles every request that creates, edits, reorganizes, or debugs steps, projects, or code, plus straightforward lookups and calculations from files, data, and logs"
+    , RoutingChoice Answerer "heavy-weight specialist" "The heavy-weight specialist model: expensive; for read-only questions that interpret results, explain surprising findings or plot anomalies (especially with area selections), or require scientific judgment rather than editing files or doing simple lookups"
     ]
 
 data StepChangeKind = StepAppeared | StepChanged | StepDisappeared
@@ -168,13 +123,18 @@ data StepChange = StepChange
 upstreamChangeLimit :: Int
 upstreamChangeLimit = 40
 
-renderUpstreamAdvance :: Text -> Text -> Text -> Int -> [StepChange] -> Text
-renderUpstreamAdvance branch fromHead toHead highest changes =
+renderUpstreamAdvance :: Text -> Text -> Text -> Bool -> Int -> [StepChange] -> Text
+renderUpstreamAdvance branch fromHead toHead worktreeUpdated highest changes =
     T.unlines $
-        ["`" <> branch <> "` advanced from " <> fromHead <> " to " <> toHead <> " before this turn, and the worktree already holds that state. Your earlier view of the repository is stale."]
+        [headline]
             ++ body
             ++ ["The highest step ID on `" <> branch <> "` is " <> shown highest <> "; allocate new step IDs above it."]
   where
+    headline
+        | worktreeUpdated =
+            "`" <> branch <> "` advanced from " <> fromHead <> " to " <> toHead <> " before this turn, and the worktree already holds that state. Your earlier view of the repository is stale."
+        | otherwise =
+            "`" <> branch <> "` advanced from " <> fromHead <> " to " <> toHead <> " before this turn, but merging it into the session worktree conflicted, so the session worktree is still at " <> fromHead <> "."
     body
         | null changes = ["No step file appeared, changed or disappeared in that advance."]
         | otherwise =
