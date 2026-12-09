@@ -41,10 +41,10 @@ if ((${#missing_steps[@]})); then
 	exit 1
 fi
 
-is_single_local_build() {
-	local target_drv=${1%%^*}
-	local dry_run line in_builds=0 count=0 only_drv=""
-	dry_run=$(nix-store --realise --dry-run "$target_drv" 2>&1) || return 1
+all_local_builds() {
+	local dry_run line in_builds=0
+	local build_drvs=()
+	dry_run=$(nix-store --realise --dry-run "${1%%^*}" 2>&1) || return 1
 	while IFS= read -r line; do
 		case $line in
 		"this derivation will be built:" | "these "*" derivations will be built:")
@@ -52,8 +52,7 @@ is_single_local_build() {
 			;;
 		"  /"*)
 			if ((in_builds)); then
-				only_drv=${line#"  "}
-				count=$((count + 1))
+				build_drvs+=("${line#"  "}")
 			fi
 			;;
 		*)
@@ -61,7 +60,9 @@ is_single_local_build() {
 			;;
 		esac
 	done <<<"$dry_run"
-	((count == 0)) || { ((count == 1)) && [ "$only_drv" = "$target_drv" ]; }
+	((${#build_drvs[@]} == 0)) ||
+		nix "${nix_flags[@]}" derivation show "${build_drvs[@]}" 2>/dev/null |
+		jq -e --argjson n "${#build_drvs[@]}" '(.derivations // .) | length == $n and all(.[]; .env.preferLocalBuild == "1")' >/dev/null
 }
 
 packages=()
@@ -72,7 +73,7 @@ for spec in "${package_specs[@]}"; do
 		packages+=("$path")
 	elif nix "${nix_flags[@]}" build --no-link --max-jobs 0 --builders "" "$drv" >/dev/null 2>&1; then
 		packages+=("$path")
-	elif [ "$mode" = "local" ] && is_single_local_build "$drv" && nix "${nix_flags[@]}" build --no-link "$drv" >/dev/null 2>&1; then
+	elif [ "$mode" = "local" ] && all_local_builds "$drv" && nix "${nix_flags[@]}" build --no-link "$drv" >/dev/null 2>&1; then
 		packages+=("$path")
 	else
 		missing_packages+=("${path#/nix/store/*-}")
