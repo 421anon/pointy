@@ -6,7 +6,7 @@ description: "The backend's config.toml and environment variables."
 
 ## Backend configuration
 
-The backend reads `/home/backend/config.toml` by default; set `POINTY_CONFIG_PATH` when the deployment keeps this instance-specific configuration elsewhere. A config file that does not parse crashes startup with `Failed to parse config: …`, and runtime requests that re-read it fail until it is fixed.
+The backend reads `/home/backend/config.toml` by default; set `POINTY_CONFIG_PATH` when the deployment keeps this instance-specific configuration elsewhere. A config file that does not parse crashes startup with `Failed to parse config: …`, and runtime requests that re-read it fail until it is fixed. The settings panel writes `[[providers]]`, `[models.*]`, and `[search]` to `settings.toml` beside it (or `POINTY_SETTINGS_PATH`); when that file exists, its sections replace those in `config.toml`. See [Editing settings in Pointy](providers.md#editing-settings-in-pointy).
 
 The current configuration format is:
 
@@ -138,6 +138,7 @@ The `[agent]` section configures the embedded agent runner. When this section is
 | Variable | Set by | Effect |
 | --- | --- | --- |
 | `POINTY_CONFIG_PATH` | admin (optional) | Config file path instead of `/home/backend/config.toml`. |
+| `POINTY_SETTINGS_PATH` | admin (optional) | Settings file path instead of `settings.toml` beside the config file. |
 | `POINTY_LISTEN_HOST` | `services.pointy-backend.listenHost` | Address the backend HTTP listener binds; default `127.0.0.1`. |
 | `POINTY_LISTEN_PORT` | `services.pointy-backend.listenPort` | Backend listener port; default `8081`, also used by the supplied vhost. |
 | `NIX_REMOTE` | `services.pointy-backend.storeUrl` | Store used by every backend `nix` call; read once at startup. |
@@ -147,13 +148,13 @@ The `[agent]` section configures the embedded agent runner. When this section is
 | `POINTY_UPLOAD_DIR` | `services.pointy-backend.uploadDirectory` | Roots upload staging; when unset, the canonical system temporary directory. |
 | `POINTY_COLD_STORAGE_COMMAND` | `services.pointy-backend.coldStorage.command` | Cold storage provider executable; see [Storage](storage.md#provider-interface). |
 | `POINTY_STORE_RELEASE_COMMAND` | `services.pointy-backend.storeReleaseCommand` | Shared-store claim executable, run as `<command> hold <path>...` for the paths a run newly roots (an existing GC root is skipped unless its hold or release is pending or it was released) and once at startup for every current GC root target (in batches of at most 500 paths), `<command> release <path>...` for the durable released set, `<command> settle job <id>...` after a Slurm job finishes, and `<command> settle upload <store path>` after an ingest roots an upload. Set it for a shared lower store; when set, revision delete skips the cold provider, a failing release is logged instead of failing the delete, and ingest roots uploads. See [Delete with a shared store](storage.md#storage-panel-and-deletion-lifecycle). |
+| `POINTY_SETTINGS_COMMAND` | `services.pointy-backend.settingsCommand` | Executable that owns the settings panel's settings: `<command> get` prints `{ form, values, version }`, and `<command> put` reads `{ version, values }` on stdin and prints `{ restart }`. Both receive the session token in `POINTY_SESSION_TOKEN`; a non-zero exit refuses the save with stdout, or stderr when stdout is empty, as the reason. |
 | `POINTY_STORAGE_DISK_PATH` | `services.pointy-backend.storageDiskPath` | Path whose filesystem the Storage panel measures when `POINTY_STORAGE_CAPACITY_COMMAND` is unset; when this path is unset, the store directory. |
 | `POINTY_STORAGE_CAPACITY_COMMAND` | `services.pointy-backend.storageCapacityCommand` | Executable that reports the warm tier's capacity as one JSON object with a required `kind` and `totalBytes`, cached for up to 30 seconds; a quota may report `usedBytes` and otherwise uses the warm kept bytes, while a filesystem reports exactly one of `usedBytes` or `availableBytes`; when unset the panel measures the filesystem at `POINTY_STORAGE_DISK_PATH`. |
 | `POINTY_AGENT_MEMORY_MAX` | `services.pointy-backend.agentMemoryMax` | Memory limit shared by the agent sandboxes; default `24G`. |
 | `POINTY_AGENT_SANDBOX_PATH` | the module | Search path inside both agent sandboxes: the `bin` directories of the backend's tools except the Slurm client. Required; the backend refuses to start an agent sandbox without it. |
 | `POINTY_TOKEN_AUDIENCE` | `services.pointy-host.tokenAuth.audience` | Required `aud` claim of session tokens. |
 | `POINTY_TOKEN_PUBLIC_KEY` | `services.pointy-host.tokenAuth.publicKeyFile` | Ed25519 public key used to verify session tokens. |
-| `POINTY_TOKEN_SETTINGS_URL` | `services.pointy-host.tokenAuth.settingsUrl` | Account settings page the user menu links to. |
 | `POINTY_LINKED_DATA_BASE` | `services.pointy-host.linkedDataBase` | Origin used for `@base` in artifact Turtle. |
 | `SLURM_CONF` | `services.pointy-backend.slurm.confFile` | Slurm client configuration. |
 | `HOME` | the `backend` account | Root of every state path under `/home/backend`. |

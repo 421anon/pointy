@@ -4520,6 +4520,7 @@ body:has(dialog[open]) {
 
   .status-bar__agent span:not(.material-symbols-outlined),
   .status-bar__help span:not(.material-symbols-outlined),
+  .status-bar__settings span:not(.material-symbols-outlined),
   .status-bar__user-name {
     display: none;
   }
@@ -4605,6 +4606,220 @@ body:has(dialog[open]) {
   100% {
     margin-left: 0;
   }
+}
+
+.dialog.settings-dialog {
+  width: min(820px, calc(100vw - var(--spacing-md) - var(--spacing-md)));
+  max-height: 90vh;
+}
+
+.settings-content {
+  max-height: 90vh;
+  padding: var(--spacing-md) var(--spacing-md) 0;
+  gap: var(--spacing-md);
+}
+
+.settings-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.settings-form {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.settings-cards {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-md);
+}
+
+.settings-hint {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.settings-card,
+.settings-subsection {
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+
+  > summary {
+    display: flex;
+    align-items: baseline;
+    gap: var(--spacing-sm);
+    padding: var(--spacing-sm) var(--spacing-md);
+    cursor: pointer;
+    list-style: none;
+
+    &::-webkit-details-marker {
+      display: none;
+    }
+
+    &::before {
+      content: "▸";
+      color: var(--text-muted);
+      transition: transform 0.15s;
+    }
+  }
+
+  &[open] > summary::before {
+    transform: rotate(90deg);
+  }
+
+  &:has(> summary > .settings-switch:not(:checked)) > summary::before {
+    visibility: hidden;
+  }
+}
+
+.settings-card {
+  background: var(--bg-primary);
+}
+
+.settings-heading {
+  font-weight: 600;
+}
+
+.settings-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-sm);
+  padding: 0 var(--spacing-md) var(--spacing-md);
+
+  &:empty {
+    display: none;
+  }
+}
+
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: var(--spacing-sm) var(--spacing-md);
+
+  &:empty {
+    display: none;
+  }
+}
+
+.settings-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.settings-field-wide {
+  grid-column: 1 / -1;
+}
+
+.settings-label {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.settings-textarea {
+  resize: vertical;
+  font-family: monospace;
+}
+
+.settings-badge,
+.settings-switch {
+  margin-left: auto;
+}
+
+.settings-badge {
+  padding: 0 var(--spacing-sm);
+  border-radius: 999px;
+  background: var(--bg-secondary);
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.settings-switch {
+  appearance: none;
+  flex: none;
+  align-self: center;
+  position: relative;
+  width: 30px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--border-color);
+  cursor: pointer;
+  transition: background 0.15s;
+
+  &::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #ffffff;
+    transition: transform 0.15s;
+  }
+
+  &:checked {
+    background: var(--state-info);
+  }
+
+  &:checked::after {
+    transform: translateX(12px);
+  }
+}
+
+.settings-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: var(--spacing-sm);
+  align-items: start;
+  padding: var(--spacing-sm);
+  border-radius: var(--radius-sm);
+  background: var(--bg-secondary);
+}
+
+.settings-add {
+  align-self: flex-start;
+}
+
+.settings-actions {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-sm);
+  margin-top: var(--spacing-md);
+  padding: var(--spacing-sm) 0 var(--spacing-md);
+  border-top: 1px solid var(--border-color);
+  background: var(--bg-secondary);
+}
+
+.settings-actions-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--spacing-md);
+}
+
+.settings-save:not(:disabled) {
+  background: var(--state-info);
+  border-color: var(--state-info);
+  color: #ffffff;
+}
+
+.settings-error {
+  margin: 0;
+  max-height: 30vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--state-danger);
+  font-size: var(--font-size-sm);
 }
 
 .dialog.scratch-picker-dialog {

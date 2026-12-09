@@ -35,7 +35,6 @@ import Web.FormUrlEncoded (Form, FromForm (..), parseUnique)
 data TokenAuth = TokenAuth
     { tokenAudience :: Text
     , tokenPublicKey :: Ed25519.PublicKey
-    , tokenSettingsUrl :: Maybe Text
     }
 
 data Claims = Claims
@@ -54,11 +53,10 @@ instance FromJSON Claims where
 data TokenSession = TokenSession
     { sessionAccount :: Text
     , sessionUser :: Maybe Text
-    , sessionSettingsUrl :: Maybe Text
     }
 
 instance ToJSON TokenSession where
-    toJSON session = object ["account" .= sessionAccount session, "user" .= sessionUser session, "settingsUrl" .= sessionSettingsUrl session]
+    toJSON session = object ["account" .= sessionAccount session, "user" .= sessionUser session]
 
 data TokenLoginForm = TokenLoginForm
     { formToken :: Text
@@ -84,9 +82,8 @@ tokenAuth :: Maybe TokenAuth
 tokenAuth = unsafePerformIO $ do
     audience <- lookupEnv "POINTY_TOKEN_AUDIENCE"
     keyFile <- lookupEnv "POINTY_TOKEN_PUBLIC_KEY"
-    settingsUrl <- lookupEnv "POINTY_TOKEN_SETTINGS_URL"
     case (audience, keyFile) of
-        (Just name, Just path) -> Just <$> (TokenAuth (T.pack name) <$> readPublicKey path <*> pure (T.pack <$> settingsUrl))
+        (Just name, Just path) -> Just . TokenAuth (T.pack name) <$> readPublicKey path
         _ -> pure Nothing
 
 readPublicKey :: FilePath -> IO Ed25519.PublicKey
@@ -114,7 +111,7 @@ tokenSessionHandler cookies = do
     when (isNothing tokenAuth) $ throwError err404
     now <- liftIO currentSeconds
     case cookieClaims now cookies of
-        Just claims -> pure (TokenSession (claimsAudience claims) (claimsUser claims) (tokenSettingsUrl =<< tokenAuth))
+        Just claims -> pure (TokenSession (claimsAudience claims) (claimsUser claims))
         Nothing -> throwError err401
 
 tokenLoginHandler :: TokenLoginForm -> Handler SessionRedirect

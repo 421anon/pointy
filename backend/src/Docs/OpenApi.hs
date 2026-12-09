@@ -23,6 +23,7 @@ import Data.Typeable (Typeable)
 import GHC.Exts (fromList, toList)
 import GHC.TypeLits (KnownSymbol)
 import Handlers.Agent (ApplyRequest, AutoApplyRequest, RenameSessionRequest, SessionRequest, TurnRequest)
+import Handlers.Settings (SettingsDocument)
 import Handlers.TokenAuth (TokenLoginForm, TokenSession)
 import ProjectTree (ChildRef, ProjectFields, TreeOp)
 import Handlers.Autocomplete (AutocompleteRequest)
@@ -228,8 +229,15 @@ instance ToSchema TokenLoginForm where
 instance ToSchema TokenSession where
     declareNamedSchema _ =
         pure $
-            objectSchema "TokenSession" [("account", stringField), ("user", nullableField OpenApiString), ("settingsUrl", nullableField OpenApiString)]
-                & schema . required .~ ["account", "user", "settingsUrl"]
+            objectSchema "TokenSession" [("account", stringField), ("user", nullableField OpenApiString)]
+                & schema . required .~ ["account", "user"]
+
+instance ToSchema SettingsDocument where
+    declareNamedSchema _ =
+        pure . NamedSchema (Just "SettingsDocument") $
+            mempty
+                & type_ ?~ OpenApiObject
+                & description ?~ "Settings as { form, values, version } from GET, { version, values } for PUT, and { restart } from PUT."
 
 instance ToSchema ApplyRequest where
     declareNamedSchema _ =

@@ -1,6 +1,7 @@
 module Api.Decode exposing (..)
 
 import Api.ApiData exposing (ApiData(..))
+import ConfigForm
 import Dict exposing (Dict)
 import Http
 import Iso8601
@@ -17,12 +18,18 @@ userRepoInfo =
         |> required "branch" Decode.string
 
 
+loadedSettings : Decoder Model.LoadedSettings
+loadedSettings =
+    Decode.map2 (\version form -> Model.LoadedSettings version form form)
+        (Decode.field "version" Decode.string)
+        ConfigForm.decoder
+
+
 tokenSession : Decoder Model.TokenSession
 tokenSession =
     Decode.succeed Model.TokenSession
         |> required "account" Decode.string
         |> required "user" (Decode.nullable Decode.string)
-        |> optional "settingsUrl" (Decode.nullable Decode.string) Nothing
 
 
 type alias SearchInfo =

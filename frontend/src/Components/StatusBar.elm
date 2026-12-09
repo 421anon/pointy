@@ -484,6 +484,16 @@ viewIndependentControls model =
             , Html.span [] [ Html.text "Docs" ]
             ]
         , Html.button
+            [ class "status-bar__control status-bar__settings"
+            , type_ "button"
+            , Events.onClick Actions.openSettings
+            , title "Settings"
+            , attribute "aria-label" "Settings"
+            ]
+            [ iconCustom False "settings" [ attribute "aria-hidden" "true" ]
+            , Html.span [] [ Html.text "Settings" ]
+            ]
+        , Html.button
             [ class "status-bar__control status-bar__theme"
             , type_ "button"
             , Events.onClick Actions.toggleTheme
@@ -568,14 +578,6 @@ viewUserMenu model =
                         [ Html.strong [] [ Html.text user ]
                         , Html.span [] [ Html.text session.account ]
                         ]
-                    , Html.viewMaybe
-                        (\url ->
-                            Html.a [ class "listing-menu-item", href url, target "_self" ]
-                                [ iconCustom False "settings" [ attribute "aria-hidden" "true" ]
-                                , Html.text "Settings"
-                                ]
-                        )
-                        session.settingsUrl
                     , Html.form [ method "post", action "/token-logout" ]
                         [ Html.button [ class "listing-menu-item", type_ "submit" ]
                             [ iconCustom False "logout" [ attribute "aria-hidden" "true" ]

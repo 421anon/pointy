@@ -32,6 +32,7 @@ module Api.Api exposing
     , fetchStepInputsCold
     , fetchStepLog
     , fetchStorage
+    , fetchSettings
     , fetchTokenSession
     , fetchUserRepoInfo
     , offloadStorage
@@ -54,6 +55,7 @@ module Api.Api exposing
     , srcFileRawUrl
     , stepFileBundleUrl
     , stepFileDownloadUrl
+    , saveSettings
     , stopStep
     , uploadFiles
     , wrapScratch
@@ -61,6 +63,7 @@ module Api.Api exposing
 
 import Api.Decode as Decode
 import Api.Encode as Encode
+import ConfigForm
 import Dict exposing (Dict)
 import File exposing (File)
 import Flow exposing (Flow)
@@ -588,6 +591,29 @@ fetchTokenSession =
         Http.get
             { url = "/backend/token-session"
             , expect = Http.expectJson Result.toMaybe Decode.tokenSession
+            }
+
+
+fetchSettings : Flow s (Result Http.Error Model.Core.LoadedSettings)
+fetchSettings =
+    Flow.lift <|
+        Http.get
+            { url = "/backend/settings"
+            , expect = Http.expectStringResponse identity (jsonResponse Decode.loadedSettings)
+            }
+
+
+saveSettings : Model.Core.LoadedSettings -> Flow s (Result Http.Error Bool)
+saveSettings settings =
+    Flow.lift <|
+        Http.request
+            { method = "PUT"
+            , headers = []
+            , url = "/backend/settings"
+            , body = Http.jsonBody (Json.Encode.object [ ( "version", Json.Encode.string settings.version ), ( "values", ConfigForm.encode settings.form ) ])
+            , expect = Http.expectStringResponse identity (jsonResponse (Json.Decode.field "restart" Json.Decode.bool))
+            , timeout = Nothing
+            , tracker = Nothing
             }
 
 

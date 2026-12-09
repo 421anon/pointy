@@ -92,6 +92,7 @@ let
   // lib.optionalAttrs (cfg.uploadDirectory != null) { POINTY_UPLOAD_DIR = cfg.uploadDirectory; }
   // lib.optionalAttrs (cfg.coldStorage.command != null) { POINTY_COLD_STORAGE_COMMAND = cfg.coldStorage.command; }
   // lib.optionalAttrs (cfg.storeReleaseCommand != null) { POINTY_STORE_RELEASE_COMMAND = cfg.storeReleaseCommand; }
+  // lib.optionalAttrs (cfg.settingsCommand != null) { POINTY_SETTINGS_COMMAND = cfg.settingsCommand; }
   // lib.optionalAttrs (cfg.storageDiskPath != null) { POINTY_STORAGE_DISK_PATH = cfg.storageDiskPath; }
   // lib.optionalAttrs (cfg.storageCapacityCommand != null) { POINTY_STORAGE_CAPACITY_COMMAND = cfg.storageCapacityCommand; }
   // lib.optionalAttrs (cfg.agentMemoryMax != null) { POINTY_AGENT_MEMORY_MAX = cfg.agentMemoryMax; }
@@ -99,9 +100,6 @@ let
   // lib.optionalAttrs (hostCfg.tokenAuth != null) {
     POINTY_TOKEN_AUDIENCE = hostCfg.tokenAuth.audience;
     POINTY_TOKEN_PUBLIC_KEY = "${hostCfg.tokenAuth.publicKeyFile}";
-  }
-  // lib.optionalAttrs (hostCfg.tokenAuth != null && hostCfg.tokenAuth.settingsUrl != null) {
-    POINTY_TOKEN_SETTINGS_URL = hostCfg.tokenAuth.settingsUrl;
   }
   // lib.optionalAttrs (hostCfg.linkedDataBase != null) { POINTY_LINKED_DATA_BASE = hostCfg.linkedDataBase; };
 
@@ -268,6 +266,21 @@ in
       example = "/run/current-system/sw/bin/pointy-store-release";
     };
 
+    settingsCommand = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Executable that owns the settings panel's settings, exported as
+        POINTY_SETTINGS_COMMAND. The backend runs `<command> get` to read
+        `{ form, values, version }` from stdout, and `<command> put` with
+        `{ version, values }` on stdin to save them; `put` prints `{ restart }`.
+        Both get the signed-in session token in POINTY_SESSION_TOKEN. A non-zero
+        exit refuses the save with stdout, or stderr when stdout is empty, as the
+        reason. Null keeps the settings in `settings.toml` next to `config.toml`.
+      '';
+      example = "/run/current-system/sw/bin/pointy-settings";
+    };
+
     scratchDirectory = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -400,12 +413,6 @@ in
             type = lib.types.path;
             description = "Ed25519 public key in PEM format that verifies the session token signatures.";
             example = lib.literalExpression "./session.pub";
-          };
-          settingsUrl = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "Page of the login provider where the signed-in user manages their account. When set, the user menu links to it as Settings.";
-            example = "https://login.example.com/settings";
           };
         };
       });

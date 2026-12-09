@@ -19,6 +19,10 @@ The backend has no model access by default. Each `[[providers]]` entry defines a
 
 The backend rewrites Pi's `models.json` and `settings.json` from these tables before a turn, and passes `--model` itself. Without `[models.coder]`, the agent starts with no chat model. A provider referenced by `[models.coder]`, `[models.answerer]`, `[models.router]`, `[search.embedding]`, or `[search.judge]` whose key is not set at startup produces `Warning: … reads its key from …, which is not set`; turns or searches that use it then fail.
 
+## Editing settings in Pointy
+
+**Settings** in the status bar opens a form for `[[providers]]`, `[models.coder]`, `[models.answerer]`, `[models.router]`, and `[search]`, grouped into collapsible sections; optional sections switch on and off in their heading. Saving checks the values the way startup does and shows the reason when it refuses them. The backend then writes them to `settings.toml` next to `config.toml`, whose sections they replace, and reloads the page; these sections are re-read when used, so no restart is needed. API keys stay in the backend's environment. With `services.pointy-backend.settingsCommand`, the form and its values come from that command instead, and saving hands them to it.
+
 ## Routing messages to the answerer
 
 `[models.answerer]` needs `[models.coder]`, and `[models.answerer]` and `[models.router]` must be set together; otherwise startup fails. `[models.router]` names a `provider`, `protocol = "systemone"`, and the decision `model`. With all three set, the router reads each message the user writes, together with the earlier messages, the model each went to, and its reply, and hands the message to the answerer when it needs a heavy-weight specialist and to the coder otherwise. It also sees how many images and area selections came with each message and which step output file was open, with that step's definition and source file names. Turns the backend starts itself, such as automatic fixes, go to the coder, and so do chat titles and compaction. If routing fails, the coder takes the turn. The agent panel labels each reply **Coder** or **Answerer**.

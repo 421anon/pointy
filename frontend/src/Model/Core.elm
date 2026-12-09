@@ -3,6 +3,7 @@ module Model.Core exposing (..)
 import Api.AgentPaths as AgentPaths
 import Api.ApiData as ApiData exposing (ApiData(..))
 import Array
+import ConfigForm
 import Browser.Navigation
 import Components.Select exposing (Item, Ranked, SelectState, initSelectState)
 import Csv.Parser
@@ -1129,7 +1130,20 @@ type alias UserRepoInfo =
 type alias TokenSession =
     { account : String
     , user : Maybe String
-    , settingsUrl : Maybe String
+    }
+
+
+type alias SettingsPanel =
+    { loaded : ApiData LoadedSettings
+    , saving : Bool
+    , error : Maybe String
+    }
+
+
+type alias LoadedSettings =
+    { version : String
+    , original : ConfigForm.Form
+    , form : ConfigForm.Form
     }
 
 
@@ -2244,6 +2258,7 @@ type Model
         , rollupRequests : Dict Int Int
         , rollupInFlight : Dict Int Bool
         , tokenSession : Maybe TokenSession
+        , settingsPanel : SettingsPanel
         }
 
 
@@ -2587,6 +2602,11 @@ getRollupInFlight (Model model) =
 getTokenSession : Model -> Maybe TokenSession
 getTokenSession (Model model) =
     model.tokenSession
+
+
+getSettingsPanel : Model -> SettingsPanel
+getSettingsPanel (Model model) =
+    model.settingsPanel
 
 
 getOrigin : Model -> String
@@ -2955,6 +2975,7 @@ initialModel key route flags =
         , rollupRequests = Dict.empty
         , rollupInFlight = Dict.empty
         , tokenSession = Nothing
+        , settingsPanel = { loaded = NotAsked, saving = False, error = Nothing }
         }
 
 

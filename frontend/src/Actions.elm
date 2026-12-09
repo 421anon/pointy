@@ -12,6 +12,7 @@ import Browser.Dom as Dom
 import Browser.Navigation as Nav
 import Channels
 import Components.Select as Select exposing (itemRef, selected)
+import ConfigForm
 import Debounce
 import Dict exposing (Dict)
 import Dict.Accessors
@@ -37,6 +38,7 @@ import Model.Selection as Selection
 import Model.Shadow exposing (Field, StepArgValue(..), Widget(..))
 import Model.TableSpec as TableSpec exposing (StepSpec, TableSpec)
 import Ports
+import Process
 import Route exposing (Route)
 import Scroll
 import Set exposing (Set)
@@ -3884,6 +3886,59 @@ openDialog id =
 closeDialog : String -> Flow Model ()
 closeDialog id =
     callJs "closeDialog" Encode.string (Decode.succeed ()) id
+
+
+settingsDialogId : String
+settingsDialogId =
+    "settings-dialog"
+
+
+openSettings : Flow Model ()
+openSettings =
+    Flow.setAll settingsError Nothing
+        |> Flow.seq (Flow.setAll settingsLoaded (Loading Nothing))
+        |> Flow.seq (openDialog settingsDialogId)
+        |> Flow.seq Api.fetchSettings
+        |> Flow.andThen (Flow.setAll settingsLoaded << ApiData.fromResult)
+
+
+editSettings : List ConfigForm.PathStep -> (ConfigForm.Node -> ConfigForm.Node) -> Flow Model ()
+editSettings path =
+    Flow.over settingsValues << ConfigForm.update path
+
+
+saveSettings : Model.LoadedSettings -> Flow Model ()
+saveSettings settings =
+    Flow.setAll settingsError Nothing
+        |> Flow.seq (Api.saveSettings settings)
+        |> FlowError.foldResult
+            (\restart ->
+                if restart then
+                    reloadAfterRestart 0 False
+
+                else
+                    Flow.lift Nav.reload
+            )
+            (Flow.setAll settingsError << Just << Http.errorMessage)
+        |> Flow.locking settingsSaving
+
+
+reloadAfterRestart : Int -> Bool -> Flow Model ()
+reloadAfterRestart attempt restarted =
+    Flow.performTask (Process.sleep 200)
+        |> Flow.seq Api.fetchCommitHash
+        |> Flow.andThen
+            (\answer ->
+                case ( answer, restarted || attempt >= 40 ) of
+                    ( Ok _, True ) ->
+                        Flow.lift Nav.reload
+
+                    ( Ok _, False ) ->
+                        reloadAfterRestart (attempt + 1) False
+
+                    ( Err _, _ ) ->
+                        reloadAfterRestart (attempt + 1) True
+            )
 
 
 toggleTheme : Flow Model ()
