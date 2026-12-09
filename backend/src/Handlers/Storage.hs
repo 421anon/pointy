@@ -16,6 +16,7 @@ module Handlers.Storage (
     onloadRevisionHandler,
     onloadStepHandler,
     pathInfos,
+    orphanedOffloads,
     revisionColdSummary,
     HeadStep (..),
     RunningJob (..),
@@ -38,9 +39,9 @@ import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.Async (forConcurrently_)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
-import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVarIO, retry, writeTVar)
+import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, retry, writeTVar)
 import Control.Exception (IOException, SomeException, bracket_, displayException, try)
-import Control.Monad (forM, join, unless, void, when)
+import Control.Monad (forM, forM_, join, unless, void, when)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.Trans.Class (lift)
 import Data.Aeson (FromJSON (..), Value (..), eitherDecodeStrict', withObject, (.!=), (.:), (.:?))
@@ -235,9 +236,33 @@ startOffloads paths = unless (null paths) $ void $ forkIO $ mapM_ offloadPath (n
             liftIO (beginOffload outPath)))
         case outcome of
             Left _ -> pure ()
-            Right started -> when started $ do
-                result <- try (runAppEffects (coldStorageOffload outPath (recordOffloadProgress outPath)))
-                endOffload outPath (either (\(err :: SomeException) -> Left (T.pack (displayException err))) id result)
+            Right started -> when started (runOffload outPath)
+
+{-# NOINLINE resumedOffloadsVar #-}
+resumedOffloadsVar :: TVar (Set Text)
+resumedOffloadsVar = unsafePerformIO (newTVarIO Set.empty)
+
+resumeOffloads :: [Text] -> IO ()
+resumeOffloads paths = forM_ paths $ \outPath -> do
+    firstResume <- atomically $ do
+        resumed <- readTVar resumedOffloadsVar
+        writeTVar resumedOffloadsVar (Set.insert outPath resumed)
+        pure (Set.notMember outPath resumed)
+    started <- if firstResume then beginOffload outPath else pure False
+    when started $ void $ forkIO (runOffload outPath)
+
+runOffload :: Text -> IO ()
+runOffload outPath = do
+    result <- try (runAppEffects (coldStorageOffload outPath (recordOffloadProgress outPath)))
+    endOffload outPath (either (\(err :: SomeException) -> Left (T.pack (displayException err))) id result)
+
+orphanedOffloads :: Map Text (Maybe ColdStatus) -> Map Text OffloadState -> [Text]
+orphanedOffloads colds offloads =
+    [ path
+    | (path, Just cold) <- Map.toList colds
+    , any isOffloadingFile (coldStatusFiles cold)
+    , Map.notMember path offloads
+    ]
 
 onloadRevisionHandler :: Int -> Maybe Text -> AppM NoContent
 onloadRevisionHandler stepId mCommit = do
@@ -937,6 +962,7 @@ refresh keyedSteps work running = do
     datasets <- liftIO knownColdDatasets
     coldCapacityBytes <- liftIO knownColdCapacity
     offloads <- liftIO offloadStates
+    when coldConfigured $ liftIO (resumeOffloads (orphanedOffloads colds offloads))
     refusedDeletions <- liftIO deletionRefusals
     capacity <- liftIO (capacityUsage (invalidBroadcast work))
     (liveRunning, closures) <- resolveActiveClosures running

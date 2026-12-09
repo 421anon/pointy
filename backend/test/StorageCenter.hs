@@ -564,6 +564,16 @@ checkUploadCold = do
         "one dataset's offload progress is not summed twice"
         (ColdSummary "offloading" 500 0 250 500 Nothing)
         (Storage.revisionColdSummary True idleColds sameDataset offloads infos account)
+    let offloadingStatus = status [ColdFile "data.bin" 500 (Offloading 250 500)]
+        interruptedColds = Map.fromList [(alias, Just coldStatus), (payload, Just offloadingStatus)]
+    assertEqual
+        "an offload a restarted backend no longer runs is resumed"
+        [payload]
+        (Storage.orphanedOffloads interruptedColds Map.empty)
+    assertEqual
+        "an offload this backend runs or saw fail is not started again"
+        []
+        (Storage.orphanedOffloads interruptedColds (Map.fromList [(payload, OffloadFailed "box unreachable")]))
     assertEqual
         "distinct datasets under one upload still count separately"
         (ColdSummary "cold" 0 504 0 0 Nothing)
