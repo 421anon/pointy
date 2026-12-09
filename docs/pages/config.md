@@ -153,6 +153,7 @@ The `[agent]` section configures the embedded agent runner. When this section is
 | `POINTY_AGENT_SANDBOX_PATH` | the module | Search path inside both agent sandboxes: the `bin` directories of the backend's tools except the Slurm client. Required; the backend refuses to start an agent sandbox without it. |
 | `POINTY_TOKEN_AUDIENCE` | `services.pointy-host.tokenAuth.audience` | Required `aud` claim of session tokens. |
 | `POINTY_TOKEN_PUBLIC_KEY` | `services.pointy-host.tokenAuth.publicKeyFile` | Ed25519 public key used to verify session tokens. |
+| `POINTY_TOKEN_SETTINGS_URL` | `services.pointy-host.tokenAuth.settingsUrl` | Account settings page the user menu links to. |
 | `POINTY_LINKED_DATA_BASE` | `services.pointy-host.linkedDataBase` | Origin used for `@base` in artifact Turtle. |
 | `SLURM_CONF` | `services.pointy-backend.slurm.confFile` | Slurm client configuration. |
 | `HOME` | the `backend` account | Root of every state path under `/home/backend`. |

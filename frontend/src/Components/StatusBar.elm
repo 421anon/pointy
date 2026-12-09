@@ -568,6 +568,14 @@ viewUserMenu model =
                         [ Html.strong [] [ Html.text user ]
                         , Html.span [] [ Html.text session.account ]
                         ]
+                    , Html.viewMaybe
+                        (\url ->
+                            Html.a [ class "listing-menu-item", href url, target "_self" ]
+                                [ iconCustom False "settings" [ attribute "aria-hidden" "true" ]
+                                , Html.text "Settings"
+                                ]
+                        )
+                        session.settingsUrl
                     , Html.form [ method "post", action "/token-logout" ]
                         [ Html.button [ class "listing-menu-item", type_ "submit" ]
                             [ iconCustom False "logout" [ attribute "aria-hidden" "true" ]

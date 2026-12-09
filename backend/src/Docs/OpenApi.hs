@@ -228,8 +228,8 @@ instance ToSchema TokenLoginForm where
 instance ToSchema TokenSession where
     declareNamedSchema _ =
         pure $
-            objectSchema "TokenSession" [("account", stringField), ("user", nullableField OpenApiString)]
-                & schema . required .~ ["account", "user"]
+            objectSchema "TokenSession" [("account", stringField), ("user", nullableField OpenApiString), ("settingsUrl", nullableField OpenApiString)]
+                & schema . required .~ ["account", "user", "settingsUrl"]
 
 instance ToSchema ApplyRequest where
     declareNamedSchema _ =

@@ -100,6 +100,9 @@ let
     POINTY_TOKEN_AUDIENCE = hostCfg.tokenAuth.audience;
     POINTY_TOKEN_PUBLIC_KEY = "${hostCfg.tokenAuth.publicKeyFile}";
   }
+  // lib.optionalAttrs (hostCfg.tokenAuth != null && hostCfg.tokenAuth.settingsUrl != null) {
+    POINTY_TOKEN_SETTINGS_URL = hostCfg.tokenAuth.settingsUrl;
+  }
   // lib.optionalAttrs (hostCfg.linkedDataBase != null) { POINTY_LINKED_DATA_BASE = hostCfg.linkedDataBase; };
 
   agentMemoryServiceConfig = lib.optionalAttrs (cfg.agentMemoryMax != null) {
@@ -397,6 +400,12 @@ in
             type = lib.types.path;
             description = "Ed25519 public key in PEM format that verifies the session token signatures.";
             example = lib.literalExpression "./session.pub";
+          };
+          settingsUrl = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "Page of the login provider where the signed-in user manages their account. When set, the user menu links to it as Settings.";
+            example = "https://login.example.com/settings";
           };
         };
       });

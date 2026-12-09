@@ -1129,6 +1129,7 @@ type alias UserRepoInfo =
 type alias TokenSession =
     { account : String
     , user : Maybe String
+    , settingsUrl : Maybe String
     }
 
 

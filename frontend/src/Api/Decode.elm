@@ -22,6 +22,7 @@ tokenSession =
     Decode.succeed Model.TokenSession
         |> required "account" Decode.string
         |> required "user" (Decode.nullable Decode.string)
+        |> optional "settingsUrl" (Decode.nullable Decode.string) Nothing
 
 
 type alias SearchInfo =
