@@ -95,7 +95,7 @@ answererRules =
         ]
 
 routingInstructions :: Text
-routingInstructions = "A user of a Pointy research notebook is chatting with its assistant. The conversation lists their messages, each with the model it was routed to and its reply, and, in context, how many images and area selections came with it and the step output file they were viewing, with that step's name, type, upstream steps, and source file names. Which model should answer the last message? Lean toward the general model because the heavy-weight specialist is expensive, but give the specialist the message when it is a read-only question needing scientific judgment or anomaly interpretation rather than an edit or lookup."
+routingInstructions = "A user of a Pointy research notebook is chatting with its assistant. The conversation lists their messages, each with the model it was routed to and its reply, and, in context, how many images and area selections came with it and the step output file they were viewing, with that step's name, type, upstream steps, and source file names. Which model should answer the last message? Lean strongly toward the general model because the heavy-weight specialist is expensive; route to the specialist only when the user asks a substantive scientific interpretation or anomaly-diagnosis question where the general model might fall short, or explicitly asks for the answerer."
 
 data RoutingChoice = RoutingChoice
     { choiceRole :: AgentRole
@@ -105,8 +105,8 @@ data RoutingChoice = RoutingChoice
 
 routingChoices :: [RoutingChoice]
 routingChoices =
-    [ RoutingChoice Coder "general and coder" "The general and coder model: handles every request that creates, edits, reorganizes, or debugs steps, projects, or code, plus straightforward lookups and calculations from files, data, and logs"
-    , RoutingChoice Answerer "heavy-weight specialist" "The heavy-weight specialist model: expensive; for read-only questions that interpret results, explain surprising findings or plot anomalies (especially with area selections), or require scientific judgment rather than editing files or doing simple lookups"
+    [ RoutingChoice Coder "general and coder" "The general and coder model: answers most messages, including every edit or fix to steps, projects, or code (including terse factual corrections to labels or data), ad-hoc plots or calculations, reading or verifying what code and filters do, simple definitions, and straightforward lookups from files, data, and logs"
+    , RoutingChoice Answerer "heavy-weight specialist" "The heavy-weight specialist model: expensive and never edits files; reserved for deep scientific judgment, explaining surprising biological or experimental anomalies, evaluating hypotheses or analytical bias, or when the user explicitly requests the answerer"
     ]
 
 data StepChangeKind = StepAppeared | StepChanged | StepDisappeared
