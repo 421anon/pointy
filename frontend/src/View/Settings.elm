@@ -1,10 +1,11 @@
 module View.Settings exposing (viewSettingsDialog)
 
-import Accessors exposing (get)
+import Accessors exposing (get, has, just)
 import Actions
 import Api.ApiData as ApiData
-import ConfigForm exposing (Field, Kind(..), Node(..), PathStep(..), Values)
+import ConfigForm exposing (Field, Kind(..), Node(..), Values)
 import Dict
+import Extra.Accessors exposing (A_Traversal, into)
 import Extra.Http as Http
 import Flow exposing (Flow)
 import Html exposing (Html)
@@ -13,14 +14,18 @@ import Html.Events as Events
 import Html.Extra as Html
 import Json.Decode as Decode
 import Json.Encode as Encode
+import List.Accessors
+import List.Extra as List
+import Maybe.Extra as Maybe
 import Model.Core exposing (LoadedSettings, Model, SettingsPanel)
-import Model.Lenses exposing (settingsPanel)
+import Model.Lenses exposing (settingsPanel, settingsValues)
+import String.Extra as String
 import View.Icons exposing (icon)
 
 
 type alias Entry =
     { names : List String
-    , path : List PathStep
+    , optic : A_Traversal Model Node
     , field : Field
     , node : Node
     }
@@ -109,40 +114,32 @@ viewError =
     Html.viewMaybe (\message -> Html.pre [ class "settings-error" ] [ Html.text message ])
 
 
-entries : List String -> List PathStep -> List Field -> Values -> List Entry
-entries names path fields current =
+entries : List String -> A_Traversal Model Values -> List Field -> Values -> List Entry
+entries names base fields current =
     List.filterMap
-        (\field -> Dict.get field.key current |> Maybe.map (Entry (names ++ [ field.key ]) (path ++ [ Key field.key ]) field))
+        (\field -> Dict.get field.key current |> Maybe.map (Entry (names ++ [ field.key ]) (into base (ConfigForm.child field.key)) field))
         fields
 
 
 isSection : Entry -> Bool
-isSection entry =
-    case entry.field.kind of
-        TableKind _ ->
-            True
-
-        TablesKind _ ->
-            True
-
-        _ ->
-            False
+isSection =
+    .node >> has ConfigForm.input >> not
 
 
 viewCards : List String -> List Field -> Values -> List (Html (Flow Model ()))
 viewCards providers fields current =
     let
         ( sections, inputs ) =
-            entries [] [] fields current
+            entries [] settingsValues fields current
                 |> List.concatMap
                     (\entry ->
                         case ( entry.field.kind, entry.node ) of
-                            ( TableKind tableFields, Table (Just table) ) ->
+                            ( SectionKind sectionFields, Section (Just values) ) ->
                                 if ConfigForm.isOptional entry.field || entry.field.doc /= Nothing then
                                     [ entry ]
 
                                 else
-                                    entries entry.names entry.path tableFields table
+                                    entries entry.names (into entry.optic (ConfigForm.section << just)) sectionFields values
 
                             _ ->
                                 [ entry ]
@@ -185,7 +182,7 @@ viewDetails depth heading doc extras body =
 viewSection : List String -> Int -> Entry -> Html (Flow Model ())
 viewSection providers depth entry =
     case ( entry.field.kind, entry.node ) of
-        ( TableKind fields, Table table ) ->
+        ( SectionKind fields, Section values ) ->
             viewDetails depth
                 (humanize entry.field.key)
                 entry.field.doc
@@ -193,9 +190,18 @@ viewSection providers depth entry =
                     [ Html.input
                         [ type_ "checkbox"
                         , class "settings-switch"
-                        , checked (table /= Nothing)
+                        , checked (values /= Nothing)
                         , title "Enabled"
-                        , Events.onCheck (Actions.editSettings entry.path << ConfigForm.toggleTable fields)
+                        , Events.onCheck
+                            (\enabled ->
+                                Flow.setAll (into entry.optic ConfigForm.section)
+                                    (if enabled then
+                                        Just (ConfigForm.blank fields)
+
+                                     else
+                                        Nothing
+                                    )
+                            )
                         ]
                         []
                     ]
@@ -203,31 +209,31 @@ viewSection providers depth entry =
                  else
                     []
                 )
-                (Maybe.withDefault [] (Maybe.map (viewChildren providers (depth + 1) << entries entry.names entry.path fields) table))
+                (Maybe.unwrap [] (viewChildren providers (depth + 1) << entries entry.names (into entry.optic (ConfigForm.section << just)) fields) values)
 
-        ( TablesKind fields, Tables rows ) ->
+        ( RowsKind fields, Rows rowValues ) ->
             viewDetails depth
                 (humanize entry.field.key)
                 entry.field.doc
-                [ Html.span [ class "settings-badge" ] [ Html.text (String.fromInt (List.length rows)) ] ]
+                [ Html.span [ class "settings-badge" ] [ Html.text (String.fromInt (List.length rowValues)) ] ]
                 (List.indexedMap
                     (\index row ->
                         Html.div [ class "settings-row" ]
-                            [ viewGrid providers (entries entry.names (entry.path ++ [ Index index ]) fields row)
+                            [ viewGrid providers (entries entry.names (into entry.optic (ConfigForm.rows << List.Accessors.at index)) fields row)
                             , Html.button
                                 [ class "icon-btn"
                                 , type_ "button"
                                 , title "Remove"
-                                , Events.onClick (Actions.editSettings entry.path (ConfigForm.removeEntry index))
+                                , Events.onClick (Flow.over (into entry.optic ConfigForm.rows) (List.removeAt index))
                                 ]
                                 [ icon True "close" ]
                             ]
                     )
-                    rows
+                    rowValues
                     ++ [ Html.button
                             [ class "btn settings-add"
                             , type_ "button"
-                            , Events.onClick (Actions.editSettings entry.path (ConfigForm.addEntry fields))
+                            , Events.onClick (Flow.over (into entry.optic ConfigForm.rows) (\current -> current ++ [ ConfigForm.blank fields ]))
                             ]
                             [ Html.text "Add" ]
                        ]
@@ -252,7 +258,7 @@ viewField providers entry =
                 , title (String.join "." entry.names)
                 ]
                 [ Html.span [ class "settings-label" ] [ Html.text (humanize entry.field.key) ]
-                , viewInput providers entry.field input (Actions.editSettings entry.path << always << Input)
+                , viewInput providers entry.field input (Flow.setAll entry.optic << Input)
                 , Html.viewMaybe (Html.span [ class "settings-hint" ] << List.singleton << Html.text) (inputDoc entry.field)
                 ]
 
@@ -344,7 +350,7 @@ inputDoc : Field -> Maybe String
 inputDoc field =
     let
         withNote note =
-            Just (String.join " " (List.filterMap identity [ field.doc, Just note ]))
+            Just (String.join " " (Maybe.toList field.doc ++ [ note ]))
     in
     case field.kind of
         ListKind ->
@@ -358,36 +364,28 @@ inputDoc field =
 
 
 humanize : String -> String
-humanize key =
-    case
-        String.foldr
-            (\character ( word, words ) ->
+humanize =
+    String.toList
+        >> List.concatMap
+            (\character ->
                 if character == '-' then
-                    ( "", word :: words )
+                    [ ' ' ]
 
                 else if Char.isUpper character then
-                    ( "", String.cons character word :: words )
+                    [ ' ', Char.toLower character ]
 
                 else
-                    ( String.cons character word, words )
+                    [ character ]
             )
-            ( "", [] )
-            key
-            |> (\( word, words ) -> word :: words)
-            |> List.filter (not << String.isEmpty)
-            |> List.map
-                (\word ->
-                    if List.member (String.toLower word) [ "url", "api" ] then
-                        String.toUpper word
+        >> String.fromList
+        >> String.words
+        >> List.map
+            (\word ->
+                if List.member word [ "url", "api" ] then
+                    String.toUpper word
 
-                    else
-                        String.toLower word
-                )
-            |> String.join " "
-            |> String.uncons
-    of
-        Just ( first, rest ) ->
-            String.cons (Char.toUpper first) rest
-
-        Nothing ->
-            key
+                else
+                    word
+            )
+        >> String.join " "
+        >> String.toSentenceCase

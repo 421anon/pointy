@@ -3,21 +3,25 @@ module ConfigForm exposing
     , Form
     , Kind(..)
     , Node(..)
-    , PathStep(..)
     , Values
-    , addEntry
+    , blank
+    , child
     , decoder
     , encode
+    , input
     , isOptional
     , providerNames
-    , removeEntry
-    , toggleTable
-    , update
+    , rows
+    , section
     )
 
+import Accessors exposing (Prism, Traversal, all, just, prism)
 import Dict exposing (Dict)
+import Dict.Accessors
 import Json.Decode as Decode exposing (Decoder, Value)
 import Json.Encode as Encode
+import List.Accessors
+import Maybe.Extra as Maybe
 
 
 type alias Form =
@@ -44,8 +48,8 @@ type Kind
     | EnumKind (List String)
     | ListKind
     | MapKind
-    | TableKind (List Field)
-    | TablesKind (List Field)
+    | SectionKind (List Field)
+    | RowsKind (List Field)
 
 
 type alias Values =
@@ -54,18 +58,62 @@ type alias Values =
 
 type Node
     = Input String
-    | Table (Maybe Values)
-    | Tables (List Values)
+    | Section (Maybe Values)
+    | Rows (List Values)
 
 
-type PathStep
-    = Key String
-    | Index Int
+input : Prism pr Node String x y
+input =
+    prism ">Input" Input <|
+        \node ->
+            case node of
+                Input text ->
+                    Ok text
+
+                _ ->
+                    Err node
+
+
+section : Prism pr Node (Maybe Values) x y
+section =
+    prism ">Section" Section <|
+        \node ->
+            case node of
+                Section values ->
+                    Ok values
+
+                _ ->
+                    Err node
+
+
+rows : Prism pr Node (List Values) x y
+rows =
+    prism ">Rows" Rows <|
+        \node ->
+            case node of
+                Rows values ->
+                    Ok values
+
+                _ ->
+                    Err node
+
+
+child : String -> Traversal Values Node x y
+child key =
+    Dict.Accessors.at key << just
+
+
+providerNames : Values -> List String
+providerNames values =
+    (all (child "providers" << rows << List.Accessors.each << child "name" << input) values
+        ++ List.concatMap providerNames (all (Dict.Accessors.each << section << just) values)
+    )
+        |> List.filter (not << String.isEmpty)
 
 
 decoder : Decoder Form
 decoder =
-    Decode.map2 init
+    Decode.map2 (\fields values -> Form fields (initValues fields values))
         (Decode.field "form" (Decode.list fieldDecoder))
         (Decode.field "values" Decode.value)
 
@@ -82,6 +130,10 @@ fieldDecoder =
 
 kindDecoder : String -> Decoder Kind
 kindDecoder kind =
+    let
+        fields =
+            Decode.field "fields" (Decode.list (Decode.lazy (\_ -> fieldDecoder)))
+    in
     case kind of
         "text" ->
             Decode.succeed TextKind
@@ -107,50 +159,39 @@ kindDecoder kind =
         "map" ->
             Decode.succeed MapKind
 
-        "table" ->
-            Decode.map TableKind (Decode.field "fields" (Decode.list (Decode.lazy (\_ -> fieldDecoder))))
+        "section" ->
+            Decode.map SectionKind fields
 
-        "tables" ->
-            Decode.map TablesKind (Decode.field "fields" (Decode.list (Decode.lazy (\_ -> fieldDecoder))))
+        "rows" ->
+            Decode.map RowsKind fields
 
         _ ->
             Decode.fail ("Unknown field kind: " ++ kind)
 
 
-init : List Field -> Value -> Form
-init fields values =
-    { fields = fields, values = initValues fields values }
+blank : List Field -> Values
+blank fields =
+    initValues fields (Encode.object [])
 
 
 initValues : List Field -> Value -> Values
 initValues fields json =
     fields
-        |> List.map (\field -> ( field.key, initNode field (fieldValue field json) ))
+        |> List.map (\field -> ( field.key, initNode field (decodeMaybe (Decode.field field.key Decode.value) json |> Maybe.orElse field.default) ))
         |> Dict.fromList
-
-
-fieldValue : Field -> Value -> Maybe Value
-fieldValue field json =
-    case Decode.decodeValue (Decode.field field.key Decode.value) json of
-        Ok value ->
-            Just value
-
-        Err _ ->
-            field.default
 
 
 initNode : Field -> Maybe Value -> Node
 initNode field value =
     case field.kind of
-        TableKind fields ->
-            Table (Maybe.map (initValues fields) value)
+        SectionKind fields ->
+            Section (Maybe.map (initValues fields) value)
 
-        TablesKind fields ->
+        RowsKind fields ->
             value
                 |> Maybe.andThen (decodeMaybe (Decode.list Decode.value))
-                |> Maybe.withDefault []
-                |> List.map (initValues fields)
-                |> Tables
+                |> Maybe.unwrap [] (List.map (initValues fields))
+                |> Rows
 
         kind ->
             value
@@ -179,7 +220,7 @@ decodeMaybe valueDecoder =
 
 isOptional : Field -> Bool
 isOptional field =
-    not field.required && field.default == Nothing
+    not field.required && Maybe.isNothing field.default
 
 
 encode : Form -> Value
@@ -197,52 +238,48 @@ encodeValues fields values =
 encodeNode : Field -> Node -> Maybe Value
 encodeNode field node =
     case ( field.kind, node ) of
-        ( TableKind fields, Table table ) ->
-            Maybe.map (encodeValues fields) table
+        ( SectionKind fields, Section values ) ->
+            Maybe.map (encodeValues fields) values
 
-        ( TablesKind fields, Tables entries ) ->
-            Just (Encode.list (encodeValues fields) entries)
+        ( RowsKind fields, Rows values ) ->
+            Just (Encode.list (encodeValues fields) values)
 
-        ( kind, Input input ) ->
-            if isOptional field && String.isEmpty (String.trim input) then
+        ( kind, Input text ) ->
+            if isOptional field && String.isEmpty (String.trim text) then
                 Nothing
 
             else
-                Just (encodeInput kind input)
+                Just (encodeInput kind text)
 
         _ ->
             Nothing
 
 
 encodeInput : Kind -> String -> Value
-encodeInput kind input =
+encodeInput kind text =
     case kind of
         IntegerKind ->
-            encodeNumber String.toInt Encode.int input
+            encodeNumber String.toInt Encode.int text
 
         NumberKind ->
-            encodeNumber String.toFloat Encode.float input
+            encodeNumber String.toFloat Encode.float text
 
         BoolKind ->
-            Encode.bool (input == "true")
+            Encode.bool (text == "true")
 
         ListKind ->
-            Encode.list Encode.string (inputLines input)
+            Encode.list Encode.string (inputLines text)
 
         MapKind ->
-            Encode.object (List.map mapEntry (inputLines input))
+            Encode.object (List.map mapEntry (inputLines text))
 
         _ ->
-            Encode.string input
+            Encode.string text
 
 
 encodeNumber : (String -> Maybe number) -> (number -> Value) -> String -> Value
-encodeNumber parse encodeWith input =
-    let
-        trimmed =
-            String.trim input
-    in
-    parse trimmed |> Maybe.map encodeWith |> Maybe.withDefault (Encode.string trimmed)
+encodeNumber parse encodeWith =
+    String.trim >> (\trimmed -> parse trimmed |> Maybe.unwrap (Encode.string trimmed) encodeWith)
 
 
 inputLines : String -> List String
@@ -258,102 +295,3 @@ mapEntry line =
 
         [] ->
             ( line, Encode.string "" )
-
-
-update : List PathStep -> (Node -> Node) -> Values -> Values
-update path change values =
-    case path of
-        (Key key) :: rest ->
-            Dict.update key (Maybe.map (updateNode rest change)) values
-
-        _ ->
-            values
-
-
-updateNode : List PathStep -> (Node -> Node) -> Node -> Node
-updateNode path change node =
-    case ( path, node ) of
-        ( [], _ ) ->
-            change node
-
-        ( (Index index) :: rest, Tables entries ) ->
-            Tables
-                (List.indexedMap
-                    (\entryIndex entry ->
-                        if entryIndex == index then
-                            update rest change entry
-
-                        else
-                            entry
-                    )
-                    entries
-                )
-
-        ( _, Table (Just values) ) ->
-            Table (Just (update path change values))
-
-        _ ->
-            node
-
-
-toggleTable : List Field -> Bool -> Node -> Node
-toggleTable fields enabled _ =
-    if enabled then
-        Table (Just (initValues fields (Encode.object [])))
-
-    else
-        Table Nothing
-
-
-addEntry : List Field -> Node -> Node
-addEntry fields node =
-    case node of
-        Tables entries ->
-            Tables (entries ++ [ initValues fields (Encode.object []) ])
-
-        _ ->
-            node
-
-
-removeEntry : Int -> Node -> Node
-removeEntry index node =
-    case node of
-        Tables entries ->
-            Tables (List.take index entries ++ List.drop (index + 1) entries)
-
-        _ ->
-            node
-
-
-providerNames : Values -> List String
-providerNames =
-    Dict.toList
-        >> List.concatMap
-            (\( key, node ) ->
-                case node of
-                    Tables entries ->
-                        if key == "providers" then
-                            List.filterMap
-                                (\entry ->
-                                    case Dict.get "name" entry of
-                                        Just (Input name) ->
-                                            if String.isEmpty name then
-                                                Nothing
-
-                                            else
-                                                Just name
-
-                                        _ ->
-                                            Nothing
-                                )
-                                entries
-
-                        else
-                            []
-
-                    Table (Just values) ->
-                        providerNames values
-
-                    _ ->
-                        []
-            )

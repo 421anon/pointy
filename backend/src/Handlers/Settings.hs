@@ -175,14 +175,14 @@ scalarValue value = case value of
 
 standaloneForm :: [Value]
 standaloneForm =
-    [ input "tables" "providers" "API endpoints the models use." `with` ["default" .= ([] :: [Value]), "fields" .= providerFields]
-    , table "models" (Just "Models the agent chat uses.") [optionalTable "coder" "Model the agent runs on." chatModelFields, optionalTable "answerer" "Second model that answers questions. Needs coder and router." chatModelFields, optionalTable "router" "Reads each message the user writes and hands questions to the answerer. Needs answerer." (modelFields ["systemone"])] `with` ["default" .= object []]
-    , optionalTable
+    [ input "rows" "providers" "API endpoints the models use." `with` ["default" .= ([] :: [Value]), "fields" .= providerFields]
+    , section "models" "Models the agent chat uses." [optionalSection "coder" "Model the agent runs on." chatModelFields, optionalSection "answerer" "Second model that answers questions. Needs coder and router." chatModelFields, optionalSection "router" "Reads each message the user writes and hands questions to the answerer. Needs answerer." (modelFields ["systemone"])]
+    , optionalSection
         "search"
         "Semantic search over steps and chats."
         [ input "integer" "limit" "Results per search." `with` ["default" .= (10 :: Int)]
         , input "integer" "judge-candidates" "Results the judge re-ranks, at most 64." `with` ["default" .= (24 :: Int)]
-        , optionalTable
+        , optionalSection
             "embedding"
             "Model that embeds steps and files for semantic search."
             ( modelFields ["openai-embeddings"]
@@ -194,7 +194,7 @@ standaloneForm =
                    , input "number" "min-similarity" "Lowest similarity a result needs." `with` ["default" .= (0.4 :: Double)]
                    ]
             )
-        , optionalTable
+        , optionalSection
             "judge"
             "Model that ranks semantic search results. Needs embedding."
             ( modelFields ["systemone"]
@@ -221,9 +221,9 @@ standaloneForm =
         modelFields ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"]
             ++ [ input "text" "thinking" "Reasoning effort, for example high or max."
                , input "list" "hosted-tools" "Provider-side tools. Needs protocol openai-completions."
-               , table
+               , section
                     "pi"
-                    (Just "Model details for the agent.")
+                    "Model details for the agent."
                     [ input "text" "name" "Display name."
                     , input "integer" "contextWindow" "Context window in tokens."
                     , input "integer" "maxTokens" "Maximum output tokens."
@@ -231,24 +231,22 @@ standaloneForm =
                     , input "bool" "reasoning" "Whether the model reasons."
                     , input "map" "thinkingLevelMap" "Pointy thinking level = the provider's level."
                     , input "list" "disabledThinkingLevels" "Thinking levels the model does not offer."
-                    , optionalTable "cost" "Prices per million tokens." (map (\name -> required (input "number" name "")) ["input", "output", "cacheRead", "cacheWrite"])
-                    , table
+                    , optionalSection "cost" "Prices per million tokens." (map (\name -> required (input "number" name "")) ["input", "output", "cacheRead", "cacheWrite"])
+                    , section
                         "compat"
-                        (Just "Provider quirks; unset ones keep the agent's default.")
+                        "Provider quirks; unset ones keep the agent's default."
                         ( map (\name -> input "bool" name "") ["supportsStore", "supportsDeveloperRole", "supportsReasoningEffort", "supportsUsageInStreaming", "supportsFinishReason"]
                             ++ [input "text" "maxTokensField" ""]
                             ++ map (\name -> input "bool" name "") ["requiresToolResultName", "requiresAssistantAfterToolResult", "requiresThinkingAsText", "requiresReasoningContentOnAssistantMessages"]
                             ++ [input "text" "thinkingFormat" ""]
                         )
-                        `with` ["default" .= object []]
                     , input "map" "headers" "Extra HTTP headers."
                     ]
-                    `with` ["default" .= object []]
                ]
     input kind name doc = object ["kind" .= (kind :: Text), "key" .= (name :: Text), "doc" .= if T.null doc then Nothing else Just (doc :: Text), "required" .= False, "default" .= Null]
     required field = field `with` ["required" .= True]
-    table name doc fields = object ["kind" .= ("table" :: Text), "key" .= (name :: Text), "doc" .= (doc :: Maybe Text), "required" .= False, "default" .= Null, "fields" .= (fields :: [Value])]
-    optionalTable name doc = table name (Just doc)
+    optionalSection name doc fields = object ["kind" .= ("section" :: Text), "key" .= (name :: Text), "doc" .= (doc :: Text), "required" .= False, "default" .= Null, "fields" .= (fields :: [Value])]
+    section name doc fields = optionalSection name doc fields `with` ["default" .= object []]
     with field pairs = case (field, object pairs) of
         (Object current, Object extra) -> Object (KeyMap.union extra current)
         _ -> field

@@ -12,7 +12,6 @@ import Browser.Dom as Dom
 import Browser.Navigation as Nav
 import Channels
 import Components.Select as Select exposing (itemRef, selected)
-import ConfigForm
 import Debounce
 import Dict exposing (Dict)
 import Dict.Accessors
@@ -3900,11 +3899,6 @@ openSettings =
         |> Flow.seq (openDialog settingsDialogId)
         |> Flow.seq Api.fetchSettings
         |> Flow.andThen (Flow.setAll settingsLoaded << ApiData.fromResult)
-
-
-editSettings : List ConfigForm.PathStep -> (ConfigForm.Node -> ConfigForm.Node) -> Flow Model ()
-editSettings path =
-    Flow.over settingsValues << ConfigForm.update path
 
 
 saveSettings : Model.LoadedSettings -> Flow Model ()
