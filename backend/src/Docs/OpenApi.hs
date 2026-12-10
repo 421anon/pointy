@@ -237,7 +237,7 @@ instance ToSchema SettingsDocument where
         pure . NamedSchema (Just "SettingsDocument") $
             mempty
                 & type_ ?~ OpenApiObject
-                & description ?~ "Settings as { form, values, version } from GET and { version, values } for PUT."
+                & description ?~ "Settings as { form, values, version, providerKeyStatus } from GET and { version, values } for PUT. GET includes providerKeyStatus entries { name, env, set } and omits form fields listed by the settings command's omitPaths. A stale version answers 409; a settings command's exit 2 also answers 409."
 
 instance ToSchema ApplyRequest where
     declareNamedSchema _ =

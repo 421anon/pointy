@@ -113,6 +113,7 @@ library
 
   build-depends:
     , aeson
+    , aeson-pretty
     , asn1-encoding
     , asn1-types
     , base16-bytestring
@@ -157,7 +158,6 @@ library
     , temporary
     , text
     , time
-    , tomland
     , transformers
     , unix
     , unordered-containers
@@ -694,8 +694,63 @@ test-suite settings-values
     , aeson
     , backend
     , base
+    , containers
     , text
-    , tomland
+
+  hs-source-dirs:   test
+  default-language: Haskell2010
+
+test-suite settings-standalone
+  import:           warnings
+  type:             exitcode-stdio-1.0
+  main-is:          SettingsStandalone.hs
+  build-depends:
+    , aeson
+    , backend
+    , base
+    , bytestring
+    , crypton
+    , directory
+    , filepath
+    , servant-server
+    , temporary
+    , text
+
+  hs-source-dirs:   test
+  default-language: Haskell2010
+
+test-suite settings-command
+  import:           warnings
+  type:             exitcode-stdio-1.0
+  main-is:          SettingsCommand.hs
+  build-depends:
+    , aeson
+    , backend
+    , base
+    , bytestring
+    , directory
+    , filepath
+    , servant-server
+    , temporary
+    , text
+
+  hs-source-dirs:   test
+  default-language: Haskell2010
+
+test-suite user-repo-follow
+  import:           warnings
+  type:             exitcode-stdio-1.0
+  main-is:          UserRepoFollow.hs
+  build-depends:
+    , aeson
+    , backend
+    , base
+    , bytestring
+    , directory
+    , filepath
+    , process
+    , temporary
+    , text
 
   hs-source-dirs:   test
   default-language: Haskell2010

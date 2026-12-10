@@ -20,9 +20,21 @@ userRepoInfo =
 
 loadedSettings : Decoder Model.LoadedSettings
 loadedSettings =
-    Decode.map2 (\version form -> Model.LoadedSettings version form form)
+    Decode.map2
+        (\version ( form, statuses ) -> Model.LoadedSettings version form form statuses)
         (Decode.field "version" Decode.string)
-        ConfigForm.decoder
+        (Decode.map2 Tuple.pair
+            ConfigForm.decoder
+            (Decode.field "providerKeyStatus" (Decode.list providerKeyStatus))
+        )
+
+
+providerKeyStatus : Decoder Model.ProviderKeyStatus
+providerKeyStatus =
+    Decode.map3 Model.ProviderKeyStatus
+        (Decode.field "name" Decode.string)
+        (Decode.field "env" Decode.string)
+        (Decode.field "set" Decode.bool)
 
 
 tokenSession : Decoder Model.TokenSession

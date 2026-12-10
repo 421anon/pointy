@@ -1,0 +1,30 @@
+{
+  "user-repo": {
+    "url": "git@example.com:your-org/user-repo.git",
+    "keyfile": "/home/backend/.ssh/id_ed25519_deploy",
+    "branch": "main"
+  },
+  "slurm": {
+    "partition": "",
+    "account": "",
+    "time-limit": "",
+    "extra": [],
+    "enforcement": "scheduler"
+  },
+  "agent": {
+    "sbox-command": "sbox",
+    "sbox-args": ["--bind", "{home}", "{home}"],
+    "runner-command": "pi",
+    "runner-args": [],
+    "timeout-seconds": 1800,
+    "output-limit-bytes": 1048576,
+    "session-retention-days": 7
+  },
+  "providers": [
+    {
+      "name": "neuralwatt",
+      "base-url": "https://api.neuralwatt.com/v1",
+      "timeout-seconds": 60
+    }
+  ]
+}

@@ -65,6 +65,7 @@ import Api.Decode as Decode
 import Api.Encode as Encode
 import ConfigForm
 import Dict exposing (Dict)
+import Extra.Http as ExtraHttp
 import File exposing (File)
 import Flow exposing (Flow)
 import Http
@@ -603,7 +604,7 @@ fetchSettings =
             }
 
 
-saveSettings : Model.Core.LoadedSettings -> Flow s (Result Http.Error ())
+saveSettings : Model.Core.LoadedSettings -> Flow s Model.Core.SettingsSaveOutcome
 saveSettings settings =
     Flow.lift <|
         Http.request
@@ -611,10 +612,28 @@ saveSettings settings =
             , headers = []
             , url = "/backend/settings"
             , body = Http.jsonBody (Json.Encode.object [ ( "version", Json.Encode.string settings.version ), ( "values", ConfigForm.encode settings.form ) ])
-            , expect = Http.expectStringResponse identity (stringResponse (always ()))
+            , expect = Http.expectStringResponse (Result.withDefault Model.Core.SettingsSaved) settingsSaveOutcome
             , timeout = Nothing
             , tracker = Nothing
             }
+
+
+settingsSaveOutcome : Http.Response String -> Result Never Model.Core.SettingsSaveOutcome
+settingsSaveOutcome response =
+    Ok <|
+        case ( response, stringResponse (always ()) response ) of
+            ( _, Ok () ) ->
+                Model.Core.SettingsSaved
+
+            ( Http.BadStatus_ metadata _, Err error ) ->
+                if metadata.statusCode == 409 then
+                    Model.Core.SettingsConflict (ExtraHttp.errorMessage error)
+
+                else
+                    Model.Core.SettingsSaveFailed (ExtraHttp.errorMessage error)
+
+            ( _, Err error ) ->
+                Model.Core.SettingsSaveFailed (ExtraHttp.errorMessage error)
 
 
 fetchUserRepoInfo : Flow s (Result Http.Error Model.Core.UserRepoInfo)

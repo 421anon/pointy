@@ -137,8 +137,8 @@ in
       default = "/home/backend";
       readOnly = true;
       description = ''
-        Home directory of the backend account. It holds the backend's state, `config.toml`
-        (unless `POINTY_CONFIG_PATH` points elsewhere), the SSH keys `config.toml` names,
+        Home directory of the backend account. It holds the backend's state, `config.json`
+        (unless `POINTY_CONFIG_PATH` points elsewhere), the SSH keys `config.json` names,
         and the `agent-env` link.
       '';
     };
@@ -292,11 +292,13 @@ in
       default = null;
       description = ''
         Executable that owns the settings panel's settings, exported as
-        POINTY_SETTINGS_COMMAND. The backend runs `<command> get` to read
-        `{ form, values, version }` from stdout, and `<command> put` with
-        `{ version, values }` on stdin to save them. A non-zero exit refuses the
-        save with stdout, or stderr when stdout is empty, as the reason. Null
-        keeps the settings in `settings.toml` next to `config.toml`.
+        POINTY_SETTINGS_COMMAND. The backend runs `<command> get`, which prints
+        `{ "version": "...", "values": {...}, "omitPaths": [...] }`; `omitPaths` is
+        optional and hides the named form fields. A save runs `<command> put` with
+        `{ "version": "...", "values": {...} }` on stdin. Exit 0 accepts the save and
+        exit 2 rejects it as a conflict, answering 409 with the command's stdout, or
+        stderr when stdout is empty; any other non-zero exit refuses the save with
+        that message. Null keeps the settings in `settings.json` next to `config.json`.
       '';
       example = "/run/current-system/sw/bin/pointy-settings";
     };

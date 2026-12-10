@@ -36,6 +36,7 @@ module UserRepo (
 
 import Config (Config (..), UserRepoConfig (..), loadConfig, resolveConfigPath)
 import Control.Concurrent (threadDelay)
+import qualified Control.Exception as Exception
 import Control.Monad (void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.IO.Class (MonadIO, liftIO)
@@ -121,24 +122,38 @@ lockMode ReadWrite = Exclusive
 
 withUserRepoExclusiveIO :: ExceptT String IO a -> IO (Either String a)
 withUserRepoExclusiveIO action = do
-    lockPath <- userRepoLockPath
-    System.FileLock.withFileLock lockPath Exclusive $ const (runExceptT action)
+    cfg <- resolveConfigPath >>= loadConfig
+    followed <- followUserRepo (configUserRepo cfg)
+    case followed of
+        Left problem -> pure (Left problem)
+        Right () -> do
+            lockPath <- userRepoLockPath
+            System.FileLock.withFileLock lockPath Exclusive $ const (runExceptT action)
 
 withUserRepoSharedIO :: IO a -> IO a
 withUserRepoSharedIO action = do
-    lockPath <- userRepoLockPath
-    System.FileLock.withFileLock lockPath Shared (const action)
+    cfg <- resolveConfigPath >>= loadConfig
+    followed <- followUserRepo (configUserRepo cfg)
+    case followed of
+        Left problem -> ioError (userError problem)
+        Right () -> do
+            lockPath <- userRepoLockPath
+            System.FileLock.withFileLock lockPath Shared (const action)
 
 withReadRepoTransactionIO :: (ReadRepoContext -> ExceptT String IO a) -> IO (Either String a)
 withReadRepoTransactionIO action = do
     cfg <- resolveConfigPath >>= loadConfig
-    let userRepo = configUserRepo cfg
-        branch = T.unpack $ userRepoBranch userRepo
-    repoPath <- userRepoPath
-    lockPath <- userRepoLockPath
-    System.FileLock.withFileLock lockPath Shared $ \_ -> runExceptT $ do
-        ctx <- repoHeadContext repoPath branch
-        action ctx
+    followed <- followUserRepo (configUserRepo cfg)
+    case followed of
+        Left problem -> pure (Left problem)
+        Right () -> do
+            let userRepo = configUserRepo cfg
+                branch = T.unpack $ userRepoBranch userRepo
+            repoPath <- userRepoPath
+            lockPath <- userRepoLockPath
+            System.FileLock.withFileLock lockPath Shared $ \_ -> runExceptT $ do
+                ctx <- repoHeadContext repoPath branch
+                action ctx
 data RepoAccess = ReadOnly | ReadWrite deriving (Eq, Show)
 
 runGit :: [String] -> IO (ExitCode, String, String)
@@ -178,12 +193,52 @@ shellQuote value = "'" ++ concatMap escape value ++ "'"
     escape '\'' = "'\\''"
     escape char = [char]
 
-getRemoteUrl :: IO (Maybe Text)
-getRemoteUrl = do
-    (exitCode, stdout, _) <- runGit ["remote", "get-url", "origin"]
+getRemoteUrl :: FilePath -> IO (Maybe Text)
+getRemoteUrl repoPath = do
+    (exitCode, stdout, _) <- runGitIn repoPath ["remote", "get-url", "origin"]
     case exitCode of
         ExitSuccess -> return $ Just $ T.strip $ T.pack stdout
         ExitFailure _ -> return Nothing
+
+followUserRepo :: UserRepoConfig -> IO (Either String ())
+followUserRepo userRepo = do
+    repoPath <- userRepoPath
+    exists <- doesDirectoryExist repoPath
+    remote <- if exists then getRemoteUrl repoPath else pure Nothing
+    if exists && remote == Just (userRepoUrl userRepo)
+        then pure (Right ())
+        else do
+            lockPath <- userRepoLockPath
+            System.FileLock.withFileLock lockPath Exclusive $ const (reconcileUserRepo userRepo)
+
+followUserRepoWithoutBlocking :: UserRepoConfig -> IO (Either String ())
+followUserRepoWithoutBlocking userRepo = do
+    repoPath <- userRepoPath
+    exists <- doesDirectoryExist repoPath
+    remote <- if exists then getRemoteUrl repoPath else pure Nothing
+    if exists && remote == Just (userRepoUrl userRepo)
+        then pure (Right ())
+        else do
+            lockPath <- userRepoLockPath
+            mLock <- System.FileLock.tryLockFile lockPath Exclusive
+            case mLock of
+                Nothing -> pure (Left "The user repository is being replaced; retry the operation.")
+                Just lock ->
+                    Exception.finally
+                        (reconcileUserRepo userRepo)
+                        (System.FileLock.unlockFile lock)
+
+reconcileUserRepo :: UserRepoConfig -> IO (Either String ())
+reconcileUserRepo userRepo = do
+    repoPath <- userRepoPath
+    exists <- doesDirectoryExist repoPath
+    remote <- if exists then getRemoteUrl repoPath else pure Nothing
+    if exists && remote == Just (userRepoUrl userRepo)
+        then pure (Right ())
+        else
+            if exists
+                then replaceAndClone (repoPath ++ "-replaced") userRepo
+                else cloneRepoFresh userRepo
 
 ensureUserRepo :: Config -> IO ()
 ensureUserRepo cfg = do
@@ -197,17 +252,19 @@ ensureUserRepo cfg = do
         putStrLn "Removing stale lockfile..."
         removeFile lockPath
 
-    exists <- doesDirectoryExist repoPath
-    if exists
-        then do
-            mUrl <- getRemoteUrl
-            let urlMatches = mUrl == Just (userRepoUrl userRepo)
-            if urlMatches
-                then do
-                    putStrLn "User repo already configured correctly"
-                    cleanWorktrees repoPath
-                else replaceAndClone backupPath userRepo
-        else cloneRepoFresh userRepo
+    result <- System.FileLock.withFileLock lockPath Exclusive $ const $ do
+        exists <- doesDirectoryExist repoPath
+        remote <- if exists then getRemoteUrl repoPath else pure Nothing
+        if exists && remote == Just (userRepoUrl userRepo)
+            then do
+                putStrLn "User repo already configured correctly"
+                cleanWorktrees repoPath
+                pure (Right ())
+            else
+                if exists
+                    then replaceAndClone backupPath userRepo
+                    else cloneRepoFresh userRepo
+    either error pure result
 
 cleanWorktrees :: FilePath -> IO ()
 cleanWorktrees repoPath = do
@@ -217,7 +274,7 @@ cleanWorktrees repoPath = do
         ExitSuccess -> return ()
         ExitFailure code -> putStrLn $ "Warning: git worktree prune failed (exit " ++ show code ++ "): " ++ stderr
 
-replaceAndClone :: FilePath -> UserRepoConfig -> IO ()
+replaceAndClone :: FilePath -> UserRepoConfig -> IO (Either String ())
 replaceAndClone backupPath cfg = do
     repoPath <- userRepoPath
     putStrLn "User repo configuration mismatch, replacing..."
@@ -226,10 +283,12 @@ replaceAndClone backupPath cfg = do
         putStrLn "Removing old backup..."
         removeDirectoryRecursive backupPath
     putStrLn $ "Moving " ++ repoPath ++ " to " ++ backupPath
-    renameDirectory repoPath backupPath
-    cloneRepoFresh cfg
+    moved <- Exception.try (renameDirectory repoPath backupPath) :: IO (Either Exception.IOException ())
+    case moved of
+        Left problem -> pure (Left ("Failed to move " ++ repoPath ++ " to " ++ backupPath ++ ": " ++ show problem))
+        Right () -> cloneRepoFresh cfg
 
-cloneRepoFresh :: UserRepoConfig -> IO ()
+cloneRepoFresh :: UserRepoConfig -> IO (Either String ())
 cloneRepoFresh cfg = do
     repoPath <- userRepoPath
     putStrLn $ "Cloning bare repo " ++ T.unpack (userRepoUrl cfg) ++ " branch " ++ T.unpack (userRepoBranch cfg)
@@ -244,8 +303,8 @@ cloneRepoFresh cfg = do
                 ExitFailure code -> return $ Left $ "Failed to clone repo (exit " ++ show code ++ "): " ++ stderr ++ stdout
     res <- retry 3 action
     case res of
-        Right () -> putStrLn "User repo cloned successfully"
-        Left err -> error err
+        Right () -> putStrLn "User repo cloned successfully" >> pure (Right ())
+        Left err -> pure (Left err)
 
 commitContext :: FilePath -> Text -> ExceptT String IO ReadRepoContext
 commitContext repoPath hash = do
@@ -281,35 +340,38 @@ fetchRepo = ExceptT $ do
     let userRepo = configUserRepo cfg
         keyfile = userRepoKeyfile userRepo
         branch = T.unpack $ userRepoBranch userRepo
-
-    repoPath <- userRepoPath
-    let refspec = branch ++ ":" ++ branch
-        fetchFromRemote = runGitWithSshKey keyfile repoPath ["fetch", "origin", refspec]
-        pushUnpushedLocalCommits = do
-            putStrLn "Fetch rejected (non-fast-forward): pushing unpushed local commits..."
-            runGitWithSshKey keyfile repoPath ["push", "origin", refspec]
-        forceFetchFromRemote pushErr = do
-            putStrLn $ "Push also failed (" ++ pushErr ++ "), force-fetching from remote..."
-            runGitWithSshKey keyfile repoPath ["fetch", "origin", "+" ++ refspec]
-        retryFetchAfterPush = do
-            putStrLn "Push succeeded, retrying fetch..."
-            fetchFromRemote
-        action = do
-            (fetchCode, _, fetchErr) <- fetchFromRemote
-            case fetchCode of
-                ExitSuccess -> return $ Right ()
-                ExitFailure _ | "non-fast-forward" `isInfixOf` fetchErr -> do
-                    (pushCode, _, pushErr) <- pushUnpushedLocalCommits
-                    (fetchCode2, _, fetchErr2) <- case pushCode of
-                        ExitSuccess -> retryFetchAfterPush
-                        ExitFailure _ -> forceFetchFromRemote pushErr
-                    case fetchCode2 of
+    followed <- followUserRepoWithoutBlocking userRepo
+    case followed of
+        Left problem -> pure (Left problem)
+        Right () -> do
+            repoPath <- userRepoPath
+            let refspec = branch ++ ":" ++ branch
+                fetchFromRemote = runGitWithSshKey keyfile repoPath ["fetch", "origin", refspec]
+                pushUnpushedLocalCommits = do
+                    putStrLn "Fetch rejected (non-fast-forward): pushing unpushed local commits..."
+                    runGitWithSshKey keyfile repoPath ["push", "origin", refspec]
+                forceFetchFromRemote pushErr = do
+                    putStrLn $ "Push also failed (" ++ pushErr ++ "), force-fetching from remote..."
+                    runGitWithSshKey keyfile repoPath ["fetch", "origin", "+" ++ refspec]
+                retryFetchAfterPush = do
+                    putStrLn "Push succeeded, retrying fetch..."
+                    fetchFromRemote
+                action = do
+                    (fetchCode, _, fetchErr) <- fetchFromRemote
+                    case fetchCode of
                         ExitSuccess -> return $ Right ()
-                        ExitFailure code2 -> return $ Left $ "git fetch failed with exit code " ++ show code2 ++ ": " ++ fetchErr2
-                ExitFailure code -> return $ Left $ "git fetch failed with exit code " ++ show code ++ ": " ++ fetchErr
-    result <- retry 3 action
-    headMoved
-    pure result
+                        ExitFailure _ | "non-fast-forward" `isInfixOf` fetchErr -> do
+                            (pushCode, _, pushErr) <- pushUnpushedLocalCommits
+                            (fetchCode2, _, fetchErr2) <- case pushCode of
+                                ExitSuccess -> retryFetchAfterPush
+                                ExitFailure _ -> forceFetchFromRemote pushErr
+                            case fetchCode2 of
+                                ExitSuccess -> return $ Right ()
+                                ExitFailure code2 -> return $ Left $ "git fetch failed with exit code " ++ show code2 ++ ": " ++ fetchErr2
+                        ExitFailure code -> return $ Left $ "git fetch failed with exit code " ++ show code ++ ": " ++ fetchErr
+            result <- retry 3 action
+            headMoved
+            pure result
 
 fetchRepoStrict :: ExceptT String IO ()
 fetchRepoStrict = ExceptT $ do
@@ -317,17 +379,20 @@ fetchRepoStrict = ExceptT $ do
     let userRepo = configUserRepo cfg
         keyfile = userRepoKeyfile userRepo
         branch = T.unpack $ userRepoBranch userRepo
-
-    repoPath <- userRepoPath
-    let refspec = "+" ++ branch ++ ":" ++ branch
-        action = do
-            (fetchCode, fetchOut, fetchErr) <- runGitWithSshKey keyfile repoPath ["fetch", "origin", refspec]
-            case fetchCode of
-                ExitSuccess -> return $ Right ()
-                ExitFailure code -> return $ Left $ "git fetch failed with exit code " ++ show code ++ formatGitOutput fetchOut fetchErr
-    result <- retry 3 action
-    headMoved
-    pure result
+    followed <- followUserRepoWithoutBlocking userRepo
+    case followed of
+        Left problem -> pure (Left problem)
+        Right () -> do
+            repoPath <- userRepoPath
+            let refspec = "+" ++ branch ++ ":" ++ branch
+                action = do
+                    (fetchCode, fetchOut, fetchErr) <- runGitWithSshKey keyfile repoPath ["fetch", "origin", refspec]
+                    case fetchCode of
+                        ExitSuccess -> return $ Right ()
+                        ExitFailure code -> return $ Left $ "git fetch failed with exit code " ++ show code ++ formatGitOutput fetchOut fetchErr
+            result <- retry 3 action
+            headMoved
+            pure result
   where
     formatGitOutput stdout stderr =
         (if null stdout then "" else "\nstdout:\n" ++ stdout)
@@ -357,12 +422,15 @@ withReadRepoTransaction action = do
     let userRepo = configUserRepo cfg
         branch = T.unpack $ userRepoBranch userRepo
 
-    repoPath <- liftIO userRepoPath
-    lockPath <- liftIO userRepoLockPath
-
-    withRepoLock lockPath ReadOnly $ runExceptT $ do
-        ctx <- repoHeadContext repoPath branch
-        action ctx
+    followed <- liftIO $ followUserRepo userRepo
+    case followed of
+        Left problem -> pure (Left problem)
+        Right () -> do
+            repoPath <- liftIO userRepoPath
+            lockPath <- liftIO userRepoLockPath
+            withRepoLock lockPath ReadOnly $ runExceptT $ do
+                ctx <- repoHeadContext repoPath branch
+                action ctx
 
 fetchAndWarn :: String -> IO ()
 fetchAndWarn context = do
@@ -414,32 +482,36 @@ withWriteRepoTransactionRaw action = do
     let userRepo = configUserRepo cfg
         branch = T.unpack $ userRepoBranch userRepo
 
-    repoPath <- liftIO userRepoPath
-    lockPath <- liftIO userRepoLockPath
+    followed <- liftIO $ followUserRepo userRepo
+    case followed of
+        Left problem -> pure (Left problem)
+        Right () -> do
+            repoPath <- liftIO userRepoPath
+            lockPath <- liftIO userRepoLockPath
 
-    withRepoLock lockPath ReadWrite $ do
-        worktreePath <- liftIO $ createTempDirectory "/tmp" "pointy-worktree"
-        let cleanup = liftIO $ do
-                void $ runGitIn repoPath ["update-ref", "-d", "refs/pointy/write-snapshot"]
-                void $ runGitIn repoPath ["worktree", "remove", "--force", worktreePath]
-        res <-
-            ( runExceptT $ do
-                (addCode, _, addErr) <- liftIO $ runGitIn repoPath ["worktree", "add", worktreePath, branch]
-                case addCode of
-                    ExitFailure _ -> ExceptT $ return $ Left $ "git worktree add failed: " ++ addErr
-                    ExitSuccess -> return ()
+            withRepoLock lockPath ReadWrite $ do
+                worktreePath <- liftIO $ createTempDirectory "/tmp" "pointy-worktree"
+                let cleanup = liftIO $ do
+                        void $ runGitIn repoPath ["update-ref", "-d", "refs/pointy/write-snapshot"]
+                        void $ runGitIn repoPath ["worktree", "remove", "--force", worktreePath]
+                res <-
+                    ( runExceptT $ do
+                        (addCode, _, addErr) <- liftIO $ runGitIn repoPath ["worktree", "add", worktreePath, branch]
+                        case addCode of
+                            ExitFailure _ -> ExceptT $ return $ Left $ "git worktree add failed: " ++ addErr
+                            ExitSuccess -> return ()
 
-                _ <- liftIO $ runGitIn worktreePath ["config", "user.email", "backend@invalid.local"]
-                _ <- liftIO $ runGitIn worktreePath ["config", "user.name", "backend"]
+                        _ <- liftIO $ runGitIn worktreePath ["config", "user.email", "backend@invalid.local"]
+                        _ <- liftIO $ runGitIn worktreePath ["config", "user.name", "backend"]
 
-                action (WriteRepoContext worktreePath)
-            )
-                `finally` cleanup
+                        action (WriteRepoContext worktreePath)
+                    )
+                    `finally` cleanup
 
-        when (case res of Left e -> "Concurrent modification detected" `isInfixOf` e; _ -> False) $
-            liftIO $ fetchAndWarn "after write transaction"
+                when (case res of Left e -> "Concurrent modification detected" `isInfixOf` e; _ -> False) $
+                    liftIO $ fetchAndWarn "after write transaction"
 
-        pure res
+                pure res
 
 commitAndPushChanges :: (IOE :> es) => WriteRepoContext -> String -> ExceptT String (Eff es) ()
 commitAndPushChanges ctx message = do
@@ -478,11 +550,15 @@ commitRepoChanges (WriteRepoContext worktreePath) message = ExceptT $ liftIO $ d
 pushRepoChanges :: (IOE :> es) => WriteRepoContext -> ExceptT String (Eff es) ()
 pushRepoChanges (WriteRepoContext worktreePath) = ExceptT $ liftIO $ do
     cfg <- resolveConfigPath >>= loadConfig
-    let keyfile = userRepoKeyfile (configUserRepo cfg)
-        branch = T.unpack $ userRepoBranch (configUserRepo cfg)
-    result <- pushWithRetry worktreePath keyfile branch
-    headMoved
-    pure result
+    followed <- followUserRepoWithoutBlocking (configUserRepo cfg)
+    case followed of
+        Left problem -> pure (Left problem)
+        Right () -> do
+            let keyfile = userRepoKeyfile (configUserRepo cfg)
+                branch = T.unpack $ userRepoBranch (configUserRepo cfg)
+            result <- pushWithRetry worktreePath keyfile branch
+            headMoved
+            pure result
   where
     pushWithRetry wp kf br = do
         (exitCode, _, stderr) <- runGitWithSshKey kf wp ["push", "origin", "HEAD:" ++ br]

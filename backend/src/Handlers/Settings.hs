@@ -1,171 +1,228 @@
 {-# LANGUAGE DerivingStrategies #-}
-{-# LANGUAGE GADTs #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE OverloadedStrings #-}
 
-module Handlers.Settings (SettingsDocument, settingsHandler, saveSettingsHandler, settingsValues, settingsFromValues) where
+module Handlers.Settings (SettingsDocument (..), settingsHandler, saveSettingsHandler, settingsValues, settingsFromValues) where
 
+import Config (Settings, configProblems, configSettings, defaultProviderApiKeyEnv, loadConfig, readConfigFile, resolveConfigPath, resolveSettingsPath, withSettings)
+import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Exception (IOException, try)
 import Control.Monad.IO.Class (liftIO)
-import Data.Aeson (FromJSON, ToJSON, Value (..), eitherDecodeStrict', encode, object, (.=))
-import qualified Data.Aeson.Key as Key
+import Crypto.Hash (Digest, SHA256, hash)
+import Data.Aeson (FromJSON (..), ToJSON, Value (..), eitherDecodeStrict', encode, object, toJSON, (.=))
+import qualified Data.Aeson.Encode.Pretty as Pretty
 import qualified Data.Aeson.KeyMap as KeyMap
+import Data.Aeson.Types (parseEither)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as LBS
 import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.Foldable (toList)
-import qualified Data.HashMap.Strict as HashMap
-import Data.List (intercalate)
-import Data.List.NonEmpty (NonEmpty (..), nonEmpty)
-import qualified Data.List.NonEmpty as NonEmpty
-import Data.Maybe (fromMaybe, mapMaybe)
-import qualified Data.Scientific as Scientific
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import qualified Data.Text.IO as TIO
 import qualified Data.Vector as Vector
-import Servant (Handler, NoContent (..), ServerError (..), err400, err500, throwError)
-import System.Directory (renameFile)
+import Servant (Handler, NoContent (..), ServerError (..), err400, err409, err500, throwError)
+import System.Directory (doesFileExist, renameFile)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((<.>))
+import System.IO.Unsafe (unsafePerformIO)
 import System.Process (proc, readCreateProcessWithExitCode)
-import qualified Toml
-import Toml.Type.AnyValue (AnyValue (..))
-import Toml.Type.Key (Key (..), Piece (..))
-import Toml.Type.PrefixTree (PrefixTree (..))
-import Toml.Type.Printer (prettyKey)
-import Toml.Type.TOML (TOML (..), insertKeyAnyVal, insertTable, insertTableArrays)
-import qualified Toml.Type.Value as TomlValue
-
-import Config (Settings, configProblems, configSettings, loadConfig, readConfigFile, resolveConfigPath, resolveSettingsPath, settingsCodec, withSettings)
 
 newtype SettingsDocument = SettingsDocument Value
     deriving newtype (FromJSON, ToJSON)
 
+{-# NOINLINE settingsSaveLock #-}
+settingsSaveLock :: MVar ()
+settingsSaveLock = unsafePerformIO (newMVar ())
+
+data SaveOutcome
+    = SaveSucceeded
+    | SaveInvalid String
+    | SaveStale String
+
 settingsHandler :: Handler SettingsDocument
 settingsHandler =
     liftIO settingsCommand >>= \command -> case command of
-        Just program -> runSettingsCommand program "get" "" >>= either (\problem -> throwError err500{errBody = BL8.pack problem}) (pure . SettingsDocument) . eitherDecodeStrict' . TE.encodeUtf8 . T.pack
+        Just program -> getFromCommand program
         Nothing -> do
-            config <- liftIO (resolveConfigPath >>= loadConfig)
-            pure (SettingsDocument (object ["form" .= standaloneForm, "values" .= settingsValues (configSettings config), "version" .= ("" :: Text)]))
+            configPath <- liftIO resolveConfigPath
+            config <- liftIO (loadConfig configPath)
+            settingsPath <- liftIO (resolveSettingsPath configPath)
+            version <- liftIO (settingsFileVersion settingsPath)
+            let values = settingsValues (configSettings config)
+            status <- liftIO (providerKeyStatus values)
+            pure (SettingsDocument (object ["form" .= settingsForm, "values" .= values, "version" .= version, "providerKeyStatus" .= status]))
 
 saveSettingsHandler :: SettingsDocument -> Handler NoContent
 saveSettingsHandler (SettingsDocument request) =
-    NoContent <$ (liftIO settingsCommand >>= \command -> case command of
-        Just program -> () <$ runSettingsCommand program "put" (BL8.unpack (encode request))
-        Nothing -> saveStandalone request)
+    NoContent
+        <$ ( liftIO settingsCommand >>= \command -> case command of
+                Just program -> saveToCommand program request
+                Nothing -> saveStandalone request
+           )
+
+getFromCommand :: FilePath -> Handler SettingsDocument
+getFromCommand program = do
+    (exitCode, out, err) <- runSettingsCommand program "get" ""
+    case exitCode of
+        ExitSuccess -> case eitherDecodeStrict' (TE.encodeUtf8 (T.pack out)) of
+            Right (Object fields) -> do
+                let omitPaths = case KeyMap.lookup "omitPaths" fields of
+                        Just (Array paths) -> [path | String path <- toList paths]
+                        _ -> []
+                    values = fromMaybe (Object KeyMap.empty) (KeyMap.lookup "values" fields)
+                    version = fromMaybe (String "") (KeyMap.lookup "version" fields)
+                status <- liftIO (providerKeyStatus values)
+                pure (SettingsDocument (object ["form" .= applyOmitPaths omitPaths settingsForm, "values" .= values, "version" .= version, "providerKeyStatus" .= status]))
+            Right _ -> throwError err500{errBody = BL8.pack "The settings command printed something that is not a settings object."}
+            Left problem -> throwError err500{errBody = BL8.pack problem}
+        ExitFailure _ -> throwError err500{errBody = BL8.pack (commandFailureMessage exitCode out err)}
 
 saveStandalone :: Value -> Handler ()
 saveStandalone request = do
-    values <- case request of
-        Object fields | Just (Object current) <- KeyMap.lookup "values" fields -> pure current
-        _ -> rejectWith "The request needs a values object."
-    settings <- either rejectWith pure (settingsFromValues values)
+    configPath <- liftIO resolveConfigPath
+    config <- liftIO (readConfigFile configPath)
+    settingsPath <- liftIO (resolveSettingsPath configPath)
+    (version, fields) <- either rejectWith400 pure (parseRequest request)
+    outcome <- liftIO $ withMVar settingsSaveLock $ \_ ->
+        case settingsFromValues fields of
+            Left problem -> pure (SaveInvalid problem)
+            Right settings ->
+                case configProblems (withSettings settings config) of
+                    problem : _ -> pure (SaveInvalid problem)
+                    [] -> do
+                        current <- settingsFileVersion settingsPath
+                        if version /= current
+                            then pure (SaveStale "The settings changed since you opened them. Reopen Settings to see the current ones.")
+                            else do
+                                writeSettingsFile settingsPath settings
+                                pure SaveSucceeded
+    case outcome of
+        SaveSucceeded -> pure ()
+        SaveInvalid problem -> rejectWith400 problem
+        SaveStale problem -> throwError err409{errBody = BL8.pack problem}
+
+saveToCommand :: FilePath -> Value -> Handler ()
+saveToCommand program request = do
+    (version, fields) <- either rejectWith400 pure (parseRequest request)
+    settings <- either rejectWith400 pure (settingsFromValues fields)
     configPath <- liftIO resolveConfigPath
     config <- liftIO (readConfigFile configPath)
     case configProblems (withSettings settings config) of
-        problem : _ -> rejectWith problem
+        problem : _ -> rejectWith400 problem
         [] -> do
-            path <- liftIO (resolveSettingsPath configPath)
-            liftIO $ do
-                TIO.writeFile (path <.> "new") (Toml.encode settingsCodec settings)
-                renameFile (path <.> "new") path
-  where
-    rejectWith message = throwError err400{errBody = BL8.pack message}
+            let input = encode (object ["version" .= version, "values" .= Object fields])
+            (exitCode, out, err) <- runSettingsCommand program "put" (BL8.unpack input)
+            case exitCode of
+                ExitSuccess -> pure ()
+                ExitFailure 2 -> throwError err409{errBody = BL8.pack (commandFailureMessage exitCode out err)}
+                ExitFailure _ -> throwError err400{errBody = BL8.pack (commandFailureMessage exitCode out err)}
 
-settingsValues :: Settings -> Value
-settingsValues = settingsToJson . Toml.execTomlCodec settingsCodec
+parseRequest :: Value -> Either String (Text, KeyMap.KeyMap Value)
+parseRequest (Object fields) = do
+    version <- case KeyMap.lookup "version" fields of
+        Just (String text) -> Right text
+        _ -> Left "The request needs a version string."
+    values <- case KeyMap.lookup "values" fields of
+        Just (Object valueFields) -> Right valueFields
+        _ -> Left "The request needs a values object."
+    pure (version, values)
+parseRequest _ = Left "The request needs a version and a values object."
 
-settingsFromValues :: KeyMap.KeyMap Value -> Either String Settings
-settingsFromValues = either (Left . intercalate "\n" . map describe) Right . Toml.decode settingsCodec . Toml.pretty . jsonToSettingsToml
+rejectWith400 :: String -> Handler a
+rejectWith400 message = throwError err400{errBody = BL8.pack message}
+
+runSettingsCommand :: FilePath -> String -> String -> Handler (ExitCode, String, String)
+runSettingsCommand program action input = do
+    result <- liftIO (try (readCreateProcessWithExitCode (proc program [action]) input) :: IO (Either IOException (ExitCode, String, String)))
+    either (\problem -> throwError err500{errBody = BL8.pack (show problem)}) pure result
+
+commandFailureMessage :: ExitCode -> String -> String -> String
+commandFailureMessage exitCode out err =
+    fromMaybe ("settings command exited with code " ++ showCode exitCode) (firstNonBlank [out, err])
   where
-    describe problem = case problem of
-        Toml.KeyNotFound key -> T.unpack (prettyKey key) ++ " is required."
-        Toml.TableNotFound key -> T.unpack (prettyKey key) ++ " is required."
-        Toml.BiMapError key _ -> T.unpack (prettyKey key) ++ " has an invalid value."
-        other -> T.unpack (Toml.prettyTomlDecodeError other)
+    showCode (ExitFailure code) = show code
+    showCode ExitSuccess = "0"
+
+firstNonBlank :: [String] -> Maybe String
+firstNonBlank =
+    fmap T.unpack . foldr (\text found -> if T.null (T.strip text) then found else Just (T.strip text)) Nothing . map T.pack
 
 settingsCommand :: IO (Maybe FilePath)
 settingsCommand = (>>= \command -> if null command then Nothing else Just command) <$> lookupEnv "POINTY_SETTINGS_COMMAND"
 
-runSettingsCommand :: FilePath -> String -> String -> Handler String
-runSettingsCommand program action input = do
-    result <- liftIO (try (readCreateProcessWithExitCode (proc program [action]) input) :: IO (Either IOException (ExitCode, String, String)))
-    case result of
-        Left problem -> throwError err500{errBody = BL8.pack (show problem)}
-        Right (ExitSuccess, out, _) -> pure out
-        Right (ExitFailure code, out, err) ->
-            throwError err400{errBody = BL8.pack (fromMaybe ("settings command exited with code " ++ show code) (firstNonBlank [out, err]))}
+settingsFileVersion :: FilePath -> IO Text
+settingsFileVersion path = do
+    exists <- doesFileExist path
+    if exists
+        then do
+            bytes <- BS.readFile path
+            pure (T.pack (show (hash bytes :: Digest SHA256)))
+        else pure ""
+
+writeSettingsFile :: FilePath -> Settings -> IO ()
+writeSettingsFile path settings = do
+    let temporary = path <.> "new"
+        pretty = Pretty.encodePretty' Pretty.defConfig{Pretty.confIndent = Pretty.Spaces 2, Pretty.confCompare = compare} settings
+        bytes = LBS.toStrict pretty
+    BS.writeFile temporary (if BS.isSuffixOf "\n" bytes then bytes else bytes <> "\n")
+    renameFile temporary path
+
+settingsValues :: Settings -> Value
+settingsValues = toJSON
+
+settingsFromValues :: KeyMap.KeyMap Value -> Either String Settings
+settingsFromValues fields = parseEither parseJSON (Object fields)
+
+providerKeyStatus :: Value -> IO [Value]
+providerKeyStatus values = case values of
+    Object fields | Just (Array providers) <- KeyMap.lookup "providers" fields ->
+        concat <$> mapM providerStatus (toList providers)
+    _ -> pure []
   where
-    firstNonBlank = fmap T.unpack . foldr (\text found -> if T.null (T.strip text) then found else Just (T.strip text)) Nothing . map T.pack
+    providerStatus (Object provider) = case KeyMap.lookup "name" provider of
+        Just (String name) -> do
+            let fallback = defaultProviderApiKeyEnv name
+                env = case KeyMap.lookup "api-key-env" provider of
+                    Just (String explicit) | not (T.null explicit) -> explicit
+                    _ -> fallback
+            set <- maybe False (not . null) <$> lookupEnv (T.unpack env)
+            pure [object ["name" .= name, "env" .= env, "set" .= set]]
+        _ -> pure []
+    providerStatus _ = pure []
 
-settingsToJson :: TOML -> Value
-settingsToJson toml =
-    Object $
-        foldr
-            (uncurry insertAt)
-            KeyMap.empty
-            ( [(pieces key, anyValueToJson value) | (key, value) <- HashMap.toList (tomlPairs toml)]
-                ++ concatMap (treeEntries []) (HashMap.elems (tomlTables toml))
-                ++ [(pieces key, Array (Vector.fromList (map settingsToJson (toList tables)))) | (key, tables) <- HashMap.toList (tomlTableArrays toml)]
-            )
-  where
-    treeEntries prefix tree = case tree of
-        Leaf key table -> [(prefix ++ pieces key, settingsToJson table)]
-        Branch key table children ->
-            maybe [] (\value -> [(prefix ++ pieces key, settingsToJson value)]) table
-                ++ concatMap (treeEntries (prefix ++ pieces key)) (HashMap.elems children)
-    pieces = map (Key.fromText . unPiece) . NonEmpty.toList . unKey
-    insertAt path value fields = case path of
-        [name] -> KeyMap.insertWith merge name value fields
-        name : rest -> KeyMap.insertWith merge name (Object (insertAt rest value KeyMap.empty)) fields
-        [] -> fields
-    merge (Object new) (Object old) = Object (KeyMap.unionWith merge new old)
-    merge new _ = new
+applyOmitPaths :: [Text] -> [Value] -> [Value]
+applyOmitPaths paths form = foldl (flip omitPath) form (map (T.splitOn ".") paths)
 
-anyValueToJson :: AnyValue -> Value
-anyValueToJson (AnyValue value) = case value of
-    TomlValue.Bool flag -> Bool flag
-    TomlValue.Integer number -> Number (fromInteger number)
-    TomlValue.Double number -> Number (Scientific.fromFloatDigits number)
-    TomlValue.Text text -> String text
-    TomlValue.Array items -> Array (Vector.fromList (map (anyValueToJson . AnyValue) items))
-    other -> String (T.pack (show other))
+omitPath :: [Text] -> [Value] -> [Value]
+omitPath [] form = form
+omitPath [key] form = filter (not . isField key) form
+omitPath (key : rest) form = map (descendField key rest) form
 
-jsonToSettingsToml :: KeyMap.KeyMap Value -> TOML
-jsonToSettingsToml fields = foldr (insertTables []) (tableOf fields) (KeyMap.toList fields)
-  where
-    tableOf = foldr insertValue mempty . KeyMap.toList
-    insertValue (name, value) toml = case value of
-        Object _ -> toml
-        Array items | Just tables <- nonEmpty (toList items) >>= traverse asObject -> insertTableArrays (key [] name) (NonEmpty.map jsonToSettingsToml tables) toml
-        _ -> maybe toml (\scalar -> insertKeyAnyVal (key [] name) scalar toml) (scalarValue value)
-    insertTables prefix (name, value) toml = case value of
-        Object inner -> foldr (insertTables (prefix ++ [name])) (insertTable (key prefix name) (tableOf inner) toml) (KeyMap.toList inner)
-        _ -> toml
-    key prefix name = Key (NonEmpty.prependList (map piece prefix) (piece name :| []))
-    piece = Piece . Key.toText
-    asObject value = case value of
-        Object inner -> Just inner
-        _ -> Nothing
+isField :: Text -> Value -> Bool
+isField key (Object field) = KeyMap.lookup "key" field == Just (String key)
+isField _ _ = False
 
-scalarValue :: Value -> Maybe AnyValue
-scalarValue value = case value of
-    Bool flag -> Just (AnyValue (TomlValue.Bool flag))
-    String text -> Just (AnyValue (TomlValue.Text text))
-    Number number -> Just (either (AnyValue . TomlValue.Double) (AnyValue . TomlValue.Integer) (Scientific.floatingOrInteger number))
-    Array items -> Just (AnyValue (TomlValue.Array (mapMaybe asText (toList items))))
-    Null -> Nothing
-    Object _ -> Nothing
-  where
-    asText item = case item of
-        String text -> Just (TomlValue.Text text)
-        _ -> Nothing
+descendField :: Text -> [Text] -> Value -> Value
+descendField key rest field@(Object fields)
+    | KeyMap.lookup "key" fields == Just (String key) =
+        case KeyMap.lookup "fields" fields of
+            Just (Array form) -> Object (KeyMap.insert "fields" (Array (Vector.fromList (omitPath rest (toList form)))) fields)
+            _ -> field
+    | otherwise = field
+descendField _ _ field = field
 
-standaloneForm :: [Value]
-standaloneForm =
-    [ input "rows" "providers" "API endpoints the models use." `with` ["default" .= ([] :: [Value]), "fields" .= providerFields]
+settingsForm :: [Value]
+settingsForm =
+    [ section
+        "user-repo"
+        "Repository that holds the projects of this notebook."
+        [ required (input "text" "url" "Git URL of the user repository.")
+        , input "text" "branch" "Branch the backend reads and writes." `with` ["default" .= ("main" :: Text)]
+        ]
+    , input "rows" "providers" "API endpoints the models use." `with` ["default" .= ([] :: [Value]), "fields" .= providerFields]
     , section "models" "Models the agent chat uses." [optionalSection "coder" "Model the agent runs on." chatModelFields, optionalSection "answerer" "Second model that answers questions. Needs coder and router." chatModelFields, optionalSection "router" "Reads each message the user writes and hands questions to the answerer. Needs answerer." (modelFields ["systemone"])]
     , optionalSection
         "search"
@@ -199,7 +256,6 @@ standaloneForm =
     providerFields =
         [ required (input "text" "name" "Name the models refer to.")
         , required (input "text" "base-url" "API root, for example https://api.example.com/v1.")
-        , required (input "text" "api-key-env" "Environment variable of the backend that holds the API key.")
         , input "integer" "timeout-seconds" "Timeout of embedding, judge and router calls." `with` ["default" .= (10 :: Int)]
         ]
     modelFields protocols =

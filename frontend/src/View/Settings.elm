@@ -17,7 +17,7 @@ import Json.Encode as Encode
 import List.Accessors
 import List.Extra as List
 import Maybe.Extra as Maybe
-import Model.Core exposing (LoadedSettings, Model, SettingsPanel)
+import Model.Core exposing (LoadedSettings, Model, ProviderKeyStatus, SettingsPanel)
 import Model.Lenses exposing (settingsPanel, settingsValues)
 import String.Extra as String
 import View.Icons exposing (icon)
@@ -81,9 +81,10 @@ viewForm panel settings =
             ConfigForm.providerNames settings.form.values
     in
     Html.div [ class "settings-form" ]
-        [ Html.div [ class "settings-cards" ] (viewCards providers settings.form.fields settings.form.values)
+        [ Html.div [ class "settings-cards" ] (viewCards providers settings.providerKeyStatus settings.form.fields settings.form.values)
         , Html.div [ class "settings-actions" ]
             [ viewError panel.error
+            , viewConflict panel
             , Html.div [ class "settings-actions-row" ]
                 [ Html.span [ class "settings-hint" ]
                     [ Html.text
@@ -114,6 +115,21 @@ viewError =
     Html.viewMaybe (\message -> Html.pre [ class "settings-error" ] [ Html.text message ])
 
 
+viewConflict : SettingsPanel -> Html (Flow Model ())
+viewConflict panel =
+    Html.viewIf panel.conflict
+        (Html.div [ class "settings-conflict" ]
+            [ Html.span [ class "settings-hint" ] [ Html.text "Reloading discards your edits." ]
+            , Html.button
+                [ class "btn"
+                , type_ "button"
+                , Events.onClick Actions.reloadSettings
+                ]
+                [ Html.text "Reload settings" ]
+            ]
+        )
+
+
 entries : List String -> A_Traversal Model Values -> List Field -> Values -> List Entry
 entries names base fields current =
     List.filterMap
@@ -126,8 +142,8 @@ isSection =
     .node >> has ConfigForm.input >> not
 
 
-viewCards : List String -> List Field -> Values -> List (Html (Flow Model ()))
-viewCards providers fields current =
+viewCards : List String -> List ProviderKeyStatus -> List Field -> Values -> List (Html (Flow Model ()))
+viewCards providers statuses fields current =
     let
         ( sections, inputs ) =
             entries [] settingsValues fields current
@@ -147,16 +163,16 @@ viewCards providers fields current =
                 |> List.partition isSection
     in
     Html.viewIf (not (List.isEmpty inputs)) (viewDetails 0 "General" Nothing [] [ viewGrid providers inputs ])
-        :: List.map (viewSection providers 0) sections
+        :: List.map (viewSection providers statuses 0) sections
 
 
-viewChildren : List String -> Int -> List Entry -> List (Html (Flow Model ()))
-viewChildren providers depth children =
+viewChildren : List String -> List ProviderKeyStatus -> Int -> List Entry -> List (Html (Flow Model ()))
+viewChildren providers statuses depth children =
     let
         ( sections, inputs ) =
             List.partition isSection children
     in
-    viewGrid providers inputs :: List.map (viewSection providers depth) sections
+    viewGrid providers inputs :: List.map (viewSection providers statuses depth) sections
 
 
 viewDetails : Int -> String -> Maybe String -> List (Html msg) -> List (Html msg) -> Html msg
@@ -181,8 +197,8 @@ viewDetails depth heading doc extras body =
         ]
 
 
-viewSection : List String -> Int -> Entry -> Html (Flow Model ())
-viewSection providers depth entry =
+viewSection : List String -> List ProviderKeyStatus -> Int -> Entry -> Html (Flow Model ())
+viewSection providers statuses depth entry =
     case ( entry.field.kind, entry.node ) of
         ( SectionKind fields, Section values ) ->
             viewDetails depth
@@ -211,7 +227,7 @@ viewSection providers depth entry =
                  else
                     []
                 )
-                (Maybe.unwrap [] (viewChildren providers (depth + 1) << entries entry.names (into entry.optic (ConfigForm.section << just)) fields) values)
+                (Maybe.unwrap [] (viewChildren providers statuses (depth + 1) << entries entry.names (into entry.optic (ConfigForm.section << just)) fields) values)
 
         ( RowsKind fields, Rows rowValues ) ->
             viewDetails depth
@@ -221,7 +237,10 @@ viewSection providers depth entry =
                 (List.indexedMap
                     (\index row ->
                         Html.div [ class "settings-row" ]
-                            [ viewGrid providers (entries entry.names (into entry.optic (ConfigForm.rows << List.Accessors.at index)) fields row)
+                            [ Html.div [ class "settings-row-body" ]
+                                [ viewGrid providers (entries entry.names (into entry.optic (ConfigForm.rows << List.Accessors.at index)) fields row)
+                                , Html.viewIf (entry.names == [ "providers" ]) (viewProviderKey statuses row)
+                                ]
                             , Html.button
                                 [ class "icon-btn settings-remove"
                                 , type_ "button"
@@ -244,6 +263,38 @@ viewSection providers depth entry =
 
         _ ->
             Html.nothing
+
+
+viewProviderKey : List ProviderKeyStatus -> Values -> Html msg
+viewProviderKey statuses row =
+    Dict.get "name" row
+        |> Maybe.andThen
+            (\node ->
+                case node of
+                    Input name ->
+                        Just (String.trim name)
+
+                    _ ->
+                        Nothing
+            )
+        |> Maybe.andThen (\name -> List.find (\status -> status.name == name) statuses)
+        |> Html.viewMaybe
+            (\status ->
+                Html.div
+                    [ classList [ ( "settings-provider-key", True ), ( "is-set", status.set ) ] ]
+                    [ Html.span [ class "settings-label" ] [ Html.text "API key" ]
+                    , Html.code [ class "settings-key-env" ] [ Html.text status.env ]
+                    , Html.span [ class "settings-key-state" ]
+                        [ Html.text
+                            (if status.set then
+                                "set"
+
+                             else
+                                "not set"
+                            )
+                        ]
+                    ]
+            )
 
 
 viewGrid : List String -> List Entry -> Html (Flow Model ())

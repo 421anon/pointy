@@ -55,8 +55,8 @@ import StorageReclaim (keptOutputMessage, pendingReclaims, reclaimPending, sched
 main :: IO ()
 main = withSystemTempDirectory "storage-center-test" $ \home -> do
     setEnv "HOME" home
-    let configPath = home ++ "/config.toml"
-    writeFile configPath "[user-repo]\nurl = \"git@example.invalid:repo\"\nkeyfile = \"/dev/null\"\nbranch = \"main\"\n"
+    let configPath = home ++ "/config.json"
+    writeFile configPath "{\"user-repo\": {\"url\": \"git@example.invalid:repo\", \"keyfile\": \"/dev/null\", \"branch\": \"main\"}}"
     setEnv "POINTY_CONFIG_PATH" configPath
     checkHistoryParsing
     checkRevisions

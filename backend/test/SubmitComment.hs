@@ -20,8 +20,8 @@ import System.IO.Temp (withSystemTempDirectory)
 
 main :: IO ()
 main = withSystemTempDirectory "submit-comment" $ \dir -> do
-    let configPath = dir </> "config.toml"
-    writeFile configPath "[user-repo]\nurl = \"git@example.invalid:repo\"\nkeyfile = \"/dev/null\"\nbranch = \"main\"\n"
+    let configPath = dir </> "config.json"
+    writeFile configPath "{\"user-repo\": {\"url\": \"git@example.invalid:repo\", \"keyfile\": \"/dev/null\", \"branch\": \"main\"}}"
     setEnv "POINTY_CONFIG_PATH" configPath
     requests <- newIORef []
     void $ recording requests $ submitJob requirements key [] (encodeJobComment comment) ["true"]

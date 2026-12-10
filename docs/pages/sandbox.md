@@ -6,7 +6,7 @@ description: "How the agent runner isolates its working copies, tools, and crede
 
 ## Agent runner configuration
 
-The embedded agent runner is configured through the `[agent]` table in `config.toml`; its models come from `[[providers]]`, `[models.coder]`, and `[models.answerer]` (see [Providers](providers.md)). Every field is optional; the backend falls back to the defaults shown in the [configuration reference](config.md#backend-configuration).
+The embedded agent runner is configured through the `agent` object in `config.json`; its models come from `providers`, `models.coder`, and `models.answerer` (see [Providers](providers.md)). Every field is optional; the backend falls back to the defaults shown in the [configuration reference](config.md#backend-configuration).
 
 ### Working copies and permitted files
 
@@ -39,10 +39,10 @@ Each sandbox receives only these environment variables:
 | `HOME`, `TMPDIR`, `POINTY_AGENT_WORKTREE`, `POINTY_AGENT_SESSION_ID` | yes | yes |
 | `POINTY_TOOL_HOME`, `POINTY_INSTRUCTIONS_DIR`, `POINTY_AGENT_OUTPUT_MARKER`, `PI_GLOVEBOX_SOCKET` | yes | no |
 | `NIX_CONFIG` | no | yes |
-| Keys named by the `api-key-env` of the coder's and answerer's providers | yes | no |
+| Keys named by the `api-key-env` of the coder's and answerer's providers (default `POINTY_PROVIDER_<NAME>_API_KEY`) | yes | no |
 | `NIX_REMOTE` | when `storeUrl` is set | when `storeUrl` is set |
 
-Other backend environment variables are not passed through. The sandboxes do not see the host's system profile, so `LANG` resolves only through `LOCALE_ARCHIVE`; without it, programs fall back to the C locale, and some, such as gnuplot, crash. Supply provider secrets through `services.pointy-backend.agentEnvFile`, not `config.toml`.
+Other backend environment variables are not passed through. The sandboxes do not see the host's system profile, so `LANG` resolves only through `LOCALE_ARCHIVE`; without it, programs fall back to the C locale, and some, such as gnuplot, crash. Supply provider secrets through `services.pointy-backend.agentEnvFile`, not `config.json`.
 
 Both sandboxes get `PATH` from `POINTY_AGENT_SANDBOX_PATH`. The module sets it to the `bin` directories of the backend service's tools except the Slurm client, so the agent cannot reach the scheduler by name. Each entry is a package's own store path rather than one joined directory, because a sandbox whose `/nix/store` is a separate account store only sees paths that store holds. A deployment that starts the backend without this module must set `POINTY_AGENT_SANDBOX_PATH`; the backend refuses to start an agent sandbox without it.
 
@@ -81,4 +81,4 @@ The backend manages RPC mode and session continuation itself. Do not put `--mode
 - `output-limit-bytes` (default `1048576`, 1 MiB): per-turn log size cap. Once the log reaches this limit, further output lines are discarded.
 - `session-retention-days` (default `7`): accepted by the current configuration schema but not yet used for automatic pruning. Users remove stored sessions with **Delete permanently** after archiving them.
 
-The `[agent]` section is re-read when a turn starts, when a session is created, and when a changeset is applied, so edits apply to the next turn without a restart.
+The `agent` settings are re-read when a turn starts, when a session is created, and when a changeset is applied, so edits apply to the next turn without a restart.

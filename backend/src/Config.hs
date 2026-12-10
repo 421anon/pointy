@@ -1,6 +1,5 @@
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE PatternSynonyms #-}
 
 module Config (
     Config (..),
@@ -26,35 +25,29 @@ module Config (
     loadConfig,
     readConfigFile,
     Settings (..),
-    settingsCodec,
     configSettings,
     withSettings,
     configProblems,
     warnMissingProviderKeys,
+    defaultProviderApiKeyEnv,
     defaultConfigPath,
     resolveConfigPath,
     resolveSettingsPath,
 ) where
 
-import Control.Applicative ((<|>))
 import Control.Monad (forM_, when)
-import Data.Bifunctor (first)
-import qualified Data.HashMap.Strict as HashMap
+import Data.Aeson (FromJSON (..), Object, ToJSON (..), Value (..), eitherDecodeStrict', object, withObject, withText, (.:), (.:?), (.!=), (.=))
+import qualified Data.Aeson.KeyMap as KeyMap
+import Data.Aeson.Types (Parser, parseEither)
+import qualified Data.ByteString as BS
 import Data.Map (Map)
 import qualified Data.Map as Map
-import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import System.Directory (doesFileExist)
 import System.Environment (lookupEnv)
 import System.FilePath (takeDirectory, (</>))
-import Toml (TomlCodec, (.=))
-import qualified Toml
-import Toml.Codec.Types (Codec (..))
-import Toml.Type.Key (KeysDiff (..), keysDiff, pattern (:||))
-import Toml.Type.PrefixTree (PrefixMap, PrefixTree (..))
-import qualified Toml.Type.PrefixTree as Prefix
-import Toml.Type.TOML (TOML (..))
 
 data UserRepoConfig = UserRepoConfig
     { userRepoUrl :: Text
@@ -62,6 +55,13 @@ data UserRepoConfig = UserRepoConfig
     , userRepoBranch :: Text
     }
     deriving (Show)
+
+instance FromJSON UserRepoConfig where
+    parseJSON = withObject "user-repo" $ \fields ->
+        UserRepoConfig
+            <$> fields .: "url"
+            <*> fields .: "keyfile"
+            <*> (fields .:? "branch" .!= "main")
 
 data SlurmConfig = SlurmConfig
     { slurmPartition :: Text
@@ -71,6 +71,18 @@ data SlurmConfig = SlurmConfig
     , slurmEnforcement :: Text
     }
     deriving (Show)
+
+defaultSlurmConfig :: SlurmConfig
+defaultSlurmConfig = SlurmConfig "" Nothing Nothing [] "scheduler"
+
+instance FromJSON SlurmConfig where
+    parseJSON = withObject "slurm" $ \fields -> do
+        partition <- fields .:? "partition" .!= ""
+        account <- fields .:? "account"
+        timeLimit <- fields .:? "time-limit"
+        extra <- fields .:? "extra" .!= []
+        enforcement <- fields .:? "enforcement" .!= ""
+        pure (SlurmConfig partition account timeLimit extra (if T.null enforcement then "scheduler" else enforcement))
 
 data AgentConfig = AgentConfig
     { agentSboxCommand :: FilePath
@@ -84,6 +96,31 @@ data AgentConfig = AgentConfig
     }
     deriving (Show)
 
+defaultAgentConfig :: AgentConfig
+defaultAgentConfig =
+    AgentConfig
+        { agentSboxCommand = "sbox"
+        , agentSboxArgs = ["--bind", "{home}", "{home}"]
+        , agentRunnerCommand = "pi"
+        , agentRunnerArgs = []
+        , agentTimeoutSeconds = 1800
+        , agentOutputLimitBytes = 1048576
+        , agentSessionRetentionDays = 7
+        , agentTitlePrompt = "Name the chat that opens with the request in this message. Reply with the title only: five words at most, no quotes, no punctuation, no explanation."
+        }
+
+instance FromJSON AgentConfig where
+    parseJSON = withObject "agent" $ \fields ->
+        AgentConfig
+            <$> (fields .:? "sbox-command" .!= agentSboxCommand defaultAgentConfig)
+            <*> (fields .:? "sbox-args" .!= agentSboxArgs defaultAgentConfig)
+            <*> (fields .:? "runner-command" .!= agentRunnerCommand defaultAgentConfig)
+            <*> (fields .:? "runner-args" .!= agentRunnerArgs defaultAgentConfig)
+            <*> (fields .:? "timeout-seconds" .!= agentTimeoutSeconds defaultAgentConfig)
+            <*> (fields .:? "output-limit-bytes" .!= agentOutputLimitBytes defaultAgentConfig)
+            <*> (fields .:? "session-retention-days" .!= agentSessionRetentionDays defaultAgentConfig)
+            <*> (fields .:? "title-prompt" .!= agentTitlePrompt defaultAgentConfig)
+
 data ProviderConfig = ProviderConfig
     { providerName :: Text
     , providerBaseUrl :: Text
@@ -91,6 +128,33 @@ data ProviderConfig = ProviderConfig
     , providerTimeoutSeconds :: Int
     }
     deriving (Show)
+
+defaultProviderApiKeyEnv :: Text -> Text
+defaultProviderApiKeyEnv name =
+    "POINTY_PROVIDER_" <> T.map replaceDash (T.toUpper name) <> "_API_KEY"
+  where
+    replaceDash character = if character == '-' then '_' else character
+
+instance FromJSON ProviderConfig where
+    parseJSON = withObject "provider" $ \fields -> do
+        name <- fields .: "name"
+        baseUrl <- fields .: "base-url"
+        let fallback = defaultProviderApiKeyEnv name
+        explicitEnv <- fields .:? "api-key-env"
+        let apiKeyEnv = case explicitEnv of
+                Just value | not (T.null value) -> value
+                _ -> fallback
+        timeoutSeconds <- fields .:? "timeout-seconds" .!= 10
+        pure (ProviderConfig name baseUrl apiKeyEnv timeoutSeconds)
+
+instance ToJSON ProviderConfig where
+    toJSON provider =
+        object $
+            [ "name" .= providerName provider
+            , "base-url" .= providerBaseUrl provider
+            ]
+                ++ ["api-key-env" .= providerApiKeyEnv provider | providerApiKeyEnv provider /= defaultProviderApiKeyEnv (providerName provider)]
+                ++ ["timeout-seconds" .= providerTimeoutSeconds provider]
 
 data ChatProtocol
     = ChatOpenAiCompletions
@@ -106,11 +170,38 @@ chatProtocolName protocol = case protocol of
     ChatAnthropicMessages -> "anthropic-messages"
     ChatGoogleGenerativeAi -> "google-generative-ai"
 
+instance FromJSON ChatProtocol where
+    parseJSON = withText "protocol" $ \name -> case name of
+        "openai-completions" -> pure ChatOpenAiCompletions
+        "openai-responses" -> pure ChatOpenAiResponses
+        "anthropic-messages" -> pure ChatAnthropicMessages
+        "google-generative-ai" -> pure ChatGoogleGenerativeAi
+        other -> fail ("Unknown value: " <> T.unpack other)
+
+instance ToJSON ChatProtocol where
+    toJSON = String . chatProtocolName
+
 data EmbeddingProtocol = EmbeddingsOpenAi
     deriving (Show, Eq)
 
+instance FromJSON EmbeddingProtocol where
+    parseJSON = withText "protocol" $ \name -> case name of
+        "openai-embeddings" -> pure EmbeddingsOpenAi
+        other -> fail ("Unknown value: " <> T.unpack other)
+
+instance ToJSON EmbeddingProtocol where
+    toJSON _ = String "openai-embeddings"
+
 data JudgeProtocol = JudgeSystemOne
     deriving (Show, Eq)
+
+instance FromJSON JudgeProtocol where
+    parseJSON = withText "protocol" $ \name -> case name of
+        "systemone" -> pure JudgeSystemOne
+        other -> fail ("Unknown value: " <> T.unpack other)
+
+instance ToJSON JudgeProtocol where
+    toJSON _ = String "systemone"
 
 data RouterConfig = RouterConfig
     { routerProvider :: Text
@@ -118,6 +209,21 @@ data RouterConfig = RouterConfig
     , routerModel :: Text
     }
     deriving (Show)
+
+instance FromJSON RouterConfig where
+    parseJSON = withObject "router" $ \fields ->
+        RouterConfig
+            <$> fields .: "provider"
+            <*> fields .: "protocol"
+            <*> fields .: "model"
+
+instance ToJSON RouterConfig where
+    toJSON router =
+        object
+            [ "provider" .= routerProvider router
+            , "protocol" .= routerProtocol router
+            , "model" .= routerModel router
+            ]
 
 data ChatModelConfig = ChatModelConfig
     { chatProvider :: Text
@@ -128,6 +234,28 @@ data ChatModelConfig = ChatModelConfig
     , chatPi :: PiModelConfig
     }
     deriving (Show)
+
+instance FromJSON ChatModelConfig where
+    parseJSON = withObject "model" $ \fields ->
+        ChatModelConfig
+            <$> fields .: "provider"
+            <*> fields .: "protocol"
+            <*> fields .: "model"
+            <*> fields .:? "thinking"
+            <*> (fields .:? "hosted-tools" .!= [])
+            <*> (fields .:? "pi" .!= emptyPiModel)
+
+instance ToJSON ChatModelConfig where
+    toJSON chat =
+        object $
+            [ "provider" .= chatProvider chat
+            , "protocol" .= chatProtocol chat
+            , "model" .= chatModel chat
+            ]
+                ++ ["thinking" .= thinking | Just thinking <- [chatThinking chat]]
+                ++ [ "hosted-tools" .= chatHostedTools chat
+                   , "pi" .= chatPi chat
+                   ]
 
 data PiModelConfig = PiModelConfig
     { piName :: Maybe Text
@@ -143,6 +271,50 @@ data PiModelConfig = PiModelConfig
     }
     deriving (Show)
 
+emptyPiModel :: PiModelConfig
+emptyPiModel =
+    PiModelConfig
+        { piName = Nothing
+        , piContextWindow = Nothing
+        , piMaxTokens = Nothing
+        , piInput = []
+        , piReasoning = Nothing
+        , piThinkingLevelMap = Map.empty
+        , piHeaders = Map.empty
+        , piDisabledThinkingLevels = []
+        , piCost = Nothing
+        , piCompat = emptyPiCompat
+        }
+
+instance FromJSON PiModelConfig where
+    parseJSON = withObject "pi" $ \fields ->
+        PiModelConfig
+            <$> fields .:? "name"
+            <*> fields .:? "contextWindow"
+            <*> fields .:? "maxTokens"
+            <*> (fields .:? "input" .!= [])
+            <*> fields .:? "reasoning"
+            <*> (fields .:? "thinkingLevelMap" .!= Map.empty)
+            <*> (fields .:? "headers" .!= Map.empty)
+            <*> (fields .:? "disabledThinkingLevels" .!= [])
+            <*> fields .:? "cost"
+            <*> (fields .:? "compat" .!= emptyPiCompat)
+
+instance ToJSON PiModelConfig where
+    toJSON model =
+        object $
+            [ "name" .= name | Just name <- [piName model]]
+                ++ ["contextWindow" .= window | Just window <- [piContextWindow model]]
+                ++ ["maxTokens" .= maxTokens | Just maxTokens <- [piMaxTokens model]]
+                ++ ["input" .= piInput model]
+                ++ ["reasoning" .= reasoning | Just reasoning <- [piReasoning model]]
+                ++ [ "thinkingLevelMap" .= piThinkingLevelMap model
+                   , "headers" .= piHeaders model
+                   , "disabledThinkingLevels" .= piDisabledThinkingLevels model
+                   ]
+                ++ ["cost" .= cost | Just cost <- [piCost model]]
+                ++ ["compat" .= piCompat model]
+
 data PiCostConfig = PiCostConfig
     { piCostInput :: Double
     , piCostOutput :: Double
@@ -150,6 +322,23 @@ data PiCostConfig = PiCostConfig
     , piCostCacheWrite :: Double
     }
     deriving (Show)
+
+instance FromJSON PiCostConfig where
+    parseJSON = withObject "cost" $ \fields ->
+        PiCostConfig
+            <$> fields .: "input"
+            <*> fields .: "output"
+            <*> fields .: "cacheRead"
+            <*> fields .: "cacheWrite"
+
+instance ToJSON PiCostConfig where
+    toJSON cost =
+        object
+            [ "input" .= piCostInput cost
+            , "output" .= piCostOutput cost
+            , "cacheRead" .= piCostCacheRead cost
+            , "cacheWrite" .= piCostCacheWrite cost
+            ]
 
 data PiCompatConfig = PiCompatConfig
     { piSupportsStore :: Maybe Bool
@@ -182,20 +371,35 @@ emptyPiCompat =
         , piThinkingFormat = Nothing
         }
 
-emptyPiModel :: PiModelConfig
-emptyPiModel =
-    PiModelConfig
-        { piName = Nothing
-        , piContextWindow = Nothing
-        , piMaxTokens = Nothing
-        , piInput = []
-        , piReasoning = Nothing
-        , piThinkingLevelMap = Map.empty
-        , piHeaders = Map.empty
-        , piDisabledThinkingLevels = []
-        , piCost = Nothing
-        , piCompat = emptyPiCompat
-        }
+instance FromJSON PiCompatConfig where
+    parseJSON = withObject "compat" $ \fields ->
+        PiCompatConfig
+            <$> fields .:? "supportsStore"
+            <*> fields .:? "supportsDeveloperRole"
+            <*> fields .:? "supportsReasoningEffort"
+            <*> fields .:? "supportsUsageInStreaming"
+            <*> fields .:? "supportsFinishReason"
+            <*> fields .:? "maxTokensField"
+            <*> fields .:? "requiresToolResultName"
+            <*> fields .:? "requiresAssistantAfterToolResult"
+            <*> fields .:? "requiresThinkingAsText"
+            <*> fields .:? "requiresReasoningContentOnAssistantMessages"
+            <*> fields .:? "thinkingFormat"
+
+instance ToJSON PiCompatConfig where
+    toJSON compat =
+        object $
+            [ "supportsStore" .= flag | Just flag <- [piSupportsStore compat]]
+                ++ ["supportsDeveloperRole" .= flag | Just flag <- [piSupportsDeveloperRole compat]]
+                ++ ["supportsReasoningEffort" .= flag | Just flag <- [piSupportsReasoningEffort compat]]
+                ++ ["supportsUsageInStreaming" .= flag | Just flag <- [piSupportsUsageInStreaming compat]]
+                ++ ["supportsFinishReason" .= flag | Just flag <- [piSupportsFinishReason compat]]
+                ++ ["maxTokensField" .= value | Just value <- [piMaxTokensField compat]]
+                ++ ["requiresToolResultName" .= flag | Just flag <- [piRequiresToolResultName compat]]
+                ++ ["requiresAssistantAfterToolResult" .= flag | Just flag <- [piRequiresAssistantAfterToolResult compat]]
+                ++ ["requiresThinkingAsText" .= flag | Just flag <- [piRequiresThinkingAsText compat]]
+                ++ ["requiresReasoningContentOnAssistantMessages" .= flag | Just flag <- [piRequiresReasoningContentOnAssistantMessages compat]]
+                ++ ["thinkingFormat" .= value | Just value <- [piThinkingFormat compat]]
 
 data EmbeddingConfig = EmbeddingConfig
     { embeddingProvider :: Text
@@ -224,6 +428,34 @@ emptyEmbeddingConfig =
         , embeddingMinSimilarity = 0.4
         }
 
+instance FromJSON EmbeddingConfig where
+    parseJSON = withObject "embedding" $ \fields ->
+        EmbeddingConfig
+            <$> fields .: "provider"
+            <*> fields .: "protocol"
+            <*> fields .: "model"
+            <*> fields .:? "dimensions"
+            <*> (fields .:? "query-template" .!= "{query}")
+            <*> (fields .:? "chat-query-template" .!= "{query}")
+            <*> (fields .:? "document-template" .!= "{document}")
+            <*> (fields .:? "batch-size" .!= 128)
+            <*> (fields .:? "min-similarity" .!= 0.4)
+
+instance ToJSON EmbeddingConfig where
+    toJSON embedding =
+        object $
+            [ "provider" .= embeddingProvider embedding
+            , "protocol" .= embeddingProtocol embedding
+            , "model" .= embeddingModel embedding
+            ]
+                ++ ["dimensions" .= dimensions | Just dimensions <- [embeddingDimensions embedding]]
+                ++ [ "query-template" .= embeddingQueryTemplate embedding
+                   , "chat-query-template" .= embeddingChatQueryTemplate embedding
+                   , "document-template" .= embeddingDocumentTemplate embedding
+                   , "batch-size" .= embeddingBatchSize embedding
+                   , "min-similarity" .= embeddingMinSimilarity embedding
+                   ]
+
 data JudgeConfig = JudgeConfig
     { judgeProvider :: Text
     , judgeProtocol :: JudgeProtocol
@@ -234,6 +466,27 @@ data JudgeConfig = JudgeConfig
     }
     deriving (Show)
 
+instance FromJSON JudgeConfig where
+    parseJSON = withObject "judge" $ \fields ->
+        JudgeConfig
+            <$> fields .: "provider"
+            <*> fields .: "protocol"
+            <*> fields .: "model"
+            <*> (fields .:? "instructions" .!= "Is step {id} one of the steps the person searching for \"{query}\" wants to find?")
+            <*> (fields .:? "chat-instructions" .!= "Is chat {id} one of the chats the person searching for \"{query}\" wants to find?")
+            <*> (fields .:? "min-relevance" .!= 0.5)
+
+instance ToJSON JudgeConfig where
+    toJSON judge =
+        object
+            [ "provider" .= judgeProvider judge
+            , "protocol" .= judgeProtocol judge
+            , "model" .= judgeModel judge
+            , "instructions" .= judgeInstructions judge
+            , "chat-instructions" .= judgeChatInstructions judge
+            , "min-relevance" .= judgeMinRelevance judge
+            ]
+
 data SearchConfig = SearchConfig
     { searchLimit :: Int
     , searchJudgeCandidates :: Int
@@ -241,6 +494,23 @@ data SearchConfig = SearchConfig
     , searchJudge :: Maybe JudgeConfig
     }
     deriving (Show)
+
+instance FromJSON SearchConfig where
+    parseJSON = withObject "search" $ \fields ->
+        SearchConfig
+            <$> (fields .:? "limit" .!= 10)
+            <*> (fields .:? "judge-candidates" .!= 24)
+            <*> (fields .:? "embedding" .!= emptyEmbeddingConfig)
+            <*> fields .:? "judge"
+
+instance ToJSON SearchConfig where
+    toJSON search =
+        object $
+            [ "limit" .= searchLimit search
+            , "judge-candidates" .= searchJudgeCandidates search
+            , "embedding" .= searchEmbedding search
+            ]
+                ++ ["judge" .= judge | Just judge <- [searchJudge search]]
 
 data Config where
     Config ::
@@ -256,305 +526,140 @@ data Config where
         Config
     deriving (Show)
 
+instance FromJSON Config where
+    parseJSON = withObject "config" $ \fields -> do
+        userRepo <- fields .: "user-repo"
+        slurm <- fields .:? "slurm" .!= defaultSlurmConfig
+        agent <- fields .:? "agent" .!= defaultAgentConfig
+        settings <- parseJSON (Object fields)
+        pure (withSettings settings (Config userRepo slurm agent Map.empty Nothing Nothing Nothing Nothing))
+
 agentChatModels :: Config -> [ChatModelConfig]
 agentChatModels = map snd . chatModelSections
 
 chatModelSections :: Config -> [(String, ChatModelConfig)]
-chatModelSections config = [(section, chat) | (section, Just chat) <- [("[models.coder]", configCoder config), ("[models.answerer]", configAnswerer config)]]
+chatModelSections config = [(section, chat) | (section, Just chat) <- [("models.coder", configCoder config), ("models.answerer", configAnswerer config)]]
 
 chatQualifier :: ChatModelConfig -> Text
 chatQualifier chat = case chatThinking chat of
     Nothing -> chatProvider chat <> "/" <> chatModel chat
     Just level -> chatProvider chat <> "/" <> chatModel chat <> ":" <> level
 
-userRepoCodec :: TomlCodec UserRepoConfig
-userRepoCodec =
-    UserRepoConfig
-        <$> Toml.text "url" .= userRepoUrl
-        <*> Toml.string "keyfile" .= userRepoKeyfile
-        <*> Toml.text "branch" .= userRepoBranch
-
-defaultSlurmConfig :: SlurmConfig
-defaultSlurmConfig = SlurmConfig "" Nothing Nothing [] "scheduler"
-
-slurmCodec :: TomlCodec SlurmConfig
-slurmCodec =
-    SlurmConfig
-        <$> Toml.dimap nonEmptyText (fromMaybe "") (Toml.dioptional (Toml.text "partition")) .= slurmPartition
-        <*> Toml.dioptional (Toml.text "account") .= slurmAccount
-        <*> Toml.dioptional (Toml.text "time-limit") .= slurmTimeLimit
-        <*> Toml.dimap nonEmptyExtra (fromMaybe []) (Toml.dioptional (Toml.arrayOf Toml._Text "extra")) .= slurmExtra
-        <*> Toml.dimap nonEmptyText (fromMaybe "scheduler") (Toml.dioptional (Toml.text "enforcement")) .= slurmEnforcement
-  where
-    nonEmptyText text
-        | text == "" = Nothing
-        | otherwise = Just text
-    nonEmptyExtra extra = case extra of
-        [] -> Nothing
-        xs -> Just xs
-
-agentCodec :: TomlCodec AgentConfig
-agentCodec =
-    mkAgentConfig
-        <$> Toml.dioptional (Toml.string "sbox-command") .= (Just . agentSboxCommand)
-        <*> Toml.dioptional (Toml.arrayOf Toml._Text "sbox-args") .= (Just . agentSboxArgs)
-        <*> Toml.dioptional (Toml.string "runner-command") .= (Just . agentRunnerCommand)
-        <*> Toml.dioptional (Toml.arrayOf Toml._Text "runner-args") .= (Just . agentRunnerArgs)
-        <*> Toml.dioptional (Toml.int "timeout-seconds") .= (Just . agentTimeoutSeconds)
-        <*> Toml.dioptional (Toml.int "output-limit-bytes") .= (Just . agentOutputLimitBytes)
-        <*> Toml.dioptional (Toml.int "session-retention-days") .= (Just . agentSessionRetentionDays)
-        <*> Toml.dioptional (Toml.text "title-prompt") .= (Just . agentTitlePrompt)
-  where
-    mkAgentConfig msbox msboxArgs mrunner mrunnerArgs mtimeout mlimit mretention mtitle =
-        AgentConfig
-            { agentSboxCommand = fromMaybe (agentSboxCommand defaultAgentConfig) msbox
-            , agentSboxArgs = fromMaybe (agentSboxArgs defaultAgentConfig) msboxArgs
-            , agentRunnerCommand = fromMaybe (agentRunnerCommand defaultAgentConfig) mrunner
-            , agentRunnerArgs = fromMaybe (agentRunnerArgs defaultAgentConfig) mrunnerArgs
-            , agentTimeoutSeconds = fromMaybe (agentTimeoutSeconds defaultAgentConfig) mtimeout
-            , agentOutputLimitBytes = fromMaybe (agentOutputLimitBytes defaultAgentConfig) mlimit
-            , agentSessionRetentionDays = fromMaybe (agentSessionRetentionDays defaultAgentConfig) mretention
-            , agentTitlePrompt = fromMaybe (agentTitlePrompt defaultAgentConfig) mtitle
-            }
-
-optionalAt :: (Toml.Key -> TomlCodec a) -> Toml.Key -> TomlCodec (Maybe a)
-optionalAt codecAt key =
-    Codec
-        { codecRead = \toml -> if hasKey toml then Just <$> codecRead (codecAt key) toml else pure Nothing
-        , codecWrite = traverse (codecWrite (codecAt key))
-        }
-  where
-    hasKey toml =
-        HashMap.member key (tomlPairs toml)
-            || isJust (lookupTable key (tomlTables toml))
-            || isJust (implicitTables key (tomlTables toml))
-            || HashMap.member key (tomlTableArrays toml)
-
-tableAt :: TomlCodec a -> Toml.Key -> TomlCodec a
-tableAt codec key =
-    Codec
-        { codecRead = \toml ->
-            let tables = tomlTables toml
-                found = lookupTable key tables <|> fmap (\children -> mempty{tomlTables = children}) (implicitTables key tables)
-                withPath problem = case problem of
-                    Toml.BiMapError name reason -> Toml.BiMapError (key <> name) reason
-                    other -> other
-             in first (map withPath) (codecRead (Toml.table codec key) (maybe toml (\table -> mempty{tomlTables = Prefix.single key table}) found))
-        , codecWrite = codecWrite (Toml.table codec key)
-        }
-
-lookupTable :: Toml.Key -> PrefixMap TOML -> Maybe TOML
-lookupTable key@(piece :|| _) tables = HashMap.lookup piece tables >>= descend
-  where
-    descend (Leaf full value) = case keysDiff key full of
-        Equal -> Just value
-        SndIsPref rest -> lookupTable rest (tomlTables value)
-        _ -> Nothing
-    descend (Branch prefix value children) = case keysDiff key prefix of
-        Equal -> Just (fromMaybe mempty value <> mempty{tomlTables = children})
-        SndIsPref rest -> lookupTable rest children <|> (value >>= lookupTable rest . tomlTables)
-        _ -> Nothing
-
-implicitTables :: Toml.Key -> PrefixMap TOML -> Maybe (PrefixMap TOML)
-implicitTables key@(piece :|| _) tables = HashMap.lookup piece tables >>= descend
-  where
-    descend (Leaf full value) = case keysDiff key full of
-        FstIsPref rest -> Just (Prefix.single rest value)
-        _ -> Nothing
-    descend (Branch prefix value children) = case keysDiff key prefix of
-        Equal -> Just children
-        FstIsPref rest@(next :|| _) -> Just (HashMap.singleton next (Branch rest value children))
-        SndIsPref rest -> implicitTables rest children
-        _ -> Nothing
-
-defaultedAt :: a -> (Toml.Key -> TomlCodec a) -> Toml.Key -> TomlCodec a
-defaultedAt fallback codecAt key = Toml.dimap Just (fromMaybe fallback) (optionalAt codecAt key)
-
-providersCodec :: TomlCodec (Map Text ProviderConfig)
-providersCodec =
-    Toml.dimap Map.elems (Map.fromList . map (\provider -> (providerName provider, provider))) (defaultedAt [] (Toml.list providerEntryCodec) "providers")
-  where
-    providerEntryCodec =
-        ProviderConfig
-            <$> Toml.text "name" .= providerName
-            <*> Toml.text "base-url" .= providerBaseUrl
-            <*> Toml.text "api-key-env" .= providerApiKeyEnv
-            <*> defaultedAt 10 Toml.int "timeout-seconds" .= providerTimeoutSeconds
-
-enumTextCodec :: (Text -> Maybe a) -> (a -> Text) -> Toml.Key -> TomlCodec a
-enumTextCodec parse render =
-    Toml.textBy render (\value -> maybe (Left ("Unknown value: " <> value)) Right (parse value))
-
-piModelCodec :: TomlCodec PiModelConfig
-piModelCodec =
-    PiModelConfig
-        <$> optionalAt Toml.text "name" .= piName
-        <*> optionalAt Toml.int "contextWindow" .= piContextWindow
-        <*> optionalAt Toml.int "maxTokens" .= piMaxTokens
-        <*> defaultedAt [] (Toml.arrayOf Toml._Text) "input" .= piInput
-        <*> optionalAt Toml.bool "reasoning" .= piReasoning
-        <*> defaultedAt Map.empty (Toml.tableMap Toml._KeyText Toml.text) "thinkingLevelMap" .= piThinkingLevelMap
-        <*> defaultedAt Map.empty (Toml.tableMap Toml._KeyText Toml.text) "headers" .= piHeaders
-        <*> defaultedAt [] (Toml.arrayOf Toml._Text) "disabledThinkingLevels" .= piDisabledThinkingLevels
-        <*> optionalAt (tableAt piCostCodec) "cost" .= piCost
-        <*> defaultedAt emptyPiCompat (tableAt piCompatCodec) "compat" .= piCompat
-
-piCostCodec :: TomlCodec PiCostConfig
-piCostCodec =
-    PiCostConfig
-        <$> numberAt "input" .= piCostInput
-        <*> numberAt "output" .= piCostOutput
-        <*> numberAt "cacheRead" .= piCostCacheRead
-        <*> numberAt "cacheWrite" .= piCostCacheWrite
-
-numberAt :: Toml.Key -> TomlCodec Double
-numberAt key = Toml.double key <|> Toml.dimap round fromInteger (Toml.integer key)
-
-piCompatCodec :: TomlCodec PiCompatConfig
-piCompatCodec =
-    PiCompatConfig
-        <$> optionalAt Toml.bool "supportsStore" .= piSupportsStore
-        <*> optionalAt Toml.bool "supportsDeveloperRole" .= piSupportsDeveloperRole
-        <*> optionalAt Toml.bool "supportsReasoningEffort" .= piSupportsReasoningEffort
-        <*> optionalAt Toml.bool "supportsUsageInStreaming" .= piSupportsUsageInStreaming
-        <*> optionalAt Toml.bool "supportsFinishReason" .= piSupportsFinishReason
-        <*> optionalAt Toml.text "maxTokensField" .= piMaxTokensField
-        <*> optionalAt Toml.bool "requiresToolResultName" .= piRequiresToolResultName
-        <*> optionalAt Toml.bool "requiresAssistantAfterToolResult" .= piRequiresAssistantAfterToolResult
-        <*> optionalAt Toml.bool "requiresThinkingAsText" .= piRequiresThinkingAsText
-        <*> optionalAt Toml.bool "requiresReasoningContentOnAssistantMessages" .= piRequiresReasoningContentOnAssistantMessages
-        <*> optionalAt Toml.text "thinkingFormat" .= piThinkingFormat
-
-chatModelCodec :: TomlCodec ChatModelConfig
-chatModelCodec =
-    ChatModelConfig
-        <$> Toml.text "provider" .= chatProvider
-        <*> enumTextCodec chatProtocolOf chatProtocolName "protocol" .= chatProtocol
-        <*> Toml.text "model" .= chatModel
-        <*> optionalAt Toml.text "thinking" .= chatThinking
-        <*> defaultedAt [] (Toml.arrayOf Toml._Text) "hosted-tools" .= chatHostedTools
-        <*> defaultedAt emptyPiModel (tableAt piModelCodec) "pi" .= chatPi
-  where
-    chatProtocolOf name = case name of
-        "openai-completions" -> Just ChatOpenAiCompletions
-        "openai-responses" -> Just ChatOpenAiResponses
-        "anthropic-messages" -> Just ChatAnthropicMessages
-        "google-generative-ai" -> Just ChatGoogleGenerativeAi
-        _ -> Nothing
-
-embeddingProtocolCodec :: TomlCodec EmbeddingProtocol
-embeddingProtocolCodec =
-    enumTextCodec (\name -> if name == "openai-embeddings" then Just EmbeddingsOpenAi else Nothing) (const "openai-embeddings") "protocol"
-
-routerCodec :: TomlCodec RouterConfig
-routerCodec =
-    RouterConfig
-        <$> Toml.text "provider" .= routerProvider
-        <*> judgeProtocolCodec .= routerProtocol
-        <*> Toml.text "model" .= routerModel
-
-judgeProtocolCodec :: TomlCodec JudgeProtocol
-judgeProtocolCodec =
-    enumTextCodec (\name -> if name == "systemone" then Just JudgeSystemOne else Nothing) (const "systemone") "protocol"
-
-embeddingCodec :: TomlCodec EmbeddingConfig
-embeddingCodec =
-    EmbeddingConfig
-        <$> Toml.text "provider" .= embeddingProvider
-        <*> embeddingProtocolCodec .= embeddingProtocol
-        <*> Toml.text "model" .= embeddingModel
-        <*> optionalAt Toml.int "dimensions" .= embeddingDimensions
-        <*> defaultedAt "{query}" Toml.text "query-template" .= embeddingQueryTemplate
-        <*> defaultedAt "{query}" Toml.text "chat-query-template" .= embeddingChatQueryTemplate
-        <*> defaultedAt "{document}" Toml.text "document-template" .= embeddingDocumentTemplate
-        <*> defaultedAt 128 Toml.int "batch-size" .= embeddingBatchSize
-        <*> defaultedAt 0.4 numberAt "min-similarity" .= embeddingMinSimilarity
-
-judgeCodec :: TomlCodec JudgeConfig
-judgeCodec =
-    JudgeConfig
-        <$> Toml.text "provider" .= judgeProvider
-        <*> judgeProtocolCodec .= judgeProtocol
-        <*> Toml.text "model" .= judgeModel
-        <*> defaultedAt "Is step {id} one of the steps the person searching for \"{query}\" wants to find?" Toml.text "instructions" .= judgeInstructions
-        <*> defaultedAt "Is chat {id} one of the chats the person searching for \"{query}\" wants to find?" Toml.text "chat-instructions" .= judgeChatInstructions
-        <*> defaultedAt 0.5 numberAt "min-relevance" .= judgeMinRelevance
-
-searchCodec :: TomlCodec SearchConfig
-searchCodec =
-    SearchConfig
-        <$> defaultedAt 10 Toml.int "limit" .= searchLimit
-        <*> defaultedAt 24 Toml.int "judge-candidates" .= searchJudgeCandidates
-        <*> defaultedAt emptyEmbeddingConfig (tableAt embeddingCodec) "embedding" .= searchEmbedding
-        <*> optionalAt (tableAt judgeCodec) "judge" .= searchJudge
-
 data Settings = Settings
-    { settingsProviders :: Map Text ProviderConfig
+    { settingsUserRepoUrl :: Text
+    , settingsUserRepoBranch :: Text
+    , settingsProviders :: Map Text ProviderConfig
     , settingsCoder :: Maybe ChatModelConfig
     , settingsAnswerer :: Maybe ChatModelConfig
     , settingsRouter :: Maybe RouterConfig
     , settingsSearch :: Maybe SearchConfig
     }
 
-settingsCodec :: TomlCodec Settings
-settingsCodec =
-    Settings
-        <$> providersCodec .= settingsProviders
-        <*> optionalAt (tableAt chatModelCodec) "models.coder" .= settingsCoder
-        <*> optionalAt (tableAt chatModelCodec) "models.answerer" .= settingsAnswerer
-        <*> optionalAt (tableAt routerCodec) "models.router" .= settingsRouter
-        <*> optionalAt (tableAt searchCodec) "search" .= settingsSearch
+providersFromList :: [ProviderConfig] -> Parser (Map Text ProviderConfig)
+providersFromList = go Map.empty
+  where
+    go found [] = pure found
+    go found (provider : rest)
+        | Map.member (providerName provider) found =
+            fail ("providers names \"" ++ T.unpack (providerName provider) ++ "\" twice")
+        | otherwise = go (Map.insert (providerName provider) provider found) rest
+
+instance FromJSON Settings where
+    parseJSON = withObject "Settings" $ \fields -> do
+        userRepo <- fields .: "user-repo"
+        url <- userRepo .: "url"
+        branch <- userRepo .:? "branch" .!= "main"
+        providers <- providersFromList =<< (fields .:? "providers" .!= [])
+        models <- fields .:? "models" .!= KeyMap.empty
+        coder <- models .:? "coder"
+        answerer <- models .:? "answerer"
+        router <- models .:? "router"
+        search <- fields .:? "search"
+        pure (Settings url branch providers coder answerer router search)
+
+instance ToJSON Settings where
+    toJSON settings =
+        object $
+            [ "user-repo"
+                .= object
+                    [ "url" .= settingsUserRepoUrl settings
+                    , "branch" .= settingsUserRepoBranch settings
+                    ]
+            , "providers" .= Map.elems (settingsProviders settings)
+            ]
+                ++ catMaybes
+                    [ ("models" .=) . object <$> nonEmptyModels
+                    , ("search" .=) <$> settingsSearch settings
+                    ]
+      where
+        nonEmptyModels =
+            let entries =
+                    catMaybes
+                        [ ("coder" .=) <$> settingsCoder settings
+                        , ("answerer" .=) <$> settingsAnswerer settings
+                        , ("router" .=) <$> settingsRouter settings
+                        ]
+             in if null entries then Nothing else Just entries
 
 configSettings :: Config -> Settings
-configSettings config = Settings (configProviders config) (configCoder config) (configAnswerer config) (configRouter config) (configSearch config)
+configSettings config =
+    Settings
+        { settingsUserRepoUrl = userRepoUrl (configUserRepo config)
+        , settingsUserRepoBranch = userRepoBranch (configUserRepo config)
+        , settingsProviders = configProviders config
+        , settingsCoder = configCoder config
+        , settingsAnswerer = configAnswerer config
+        , settingsRouter = configRouter config
+        , settingsSearch = configSearch config
+        }
 
 withSettings :: Settings -> Config -> Config
 withSettings settings config =
     config
-        { configProviders = settingsProviders settings
+        { configUserRepo =
+            (configUserRepo config)
+                { userRepoUrl = settingsUserRepoUrl settings
+                , userRepoBranch = settingsUserRepoBranch settings
+                }
+        , configProviders = settingsProviders settings
         , configCoder = settingsCoder settings
         , configAnswerer = settingsAnswerer settings
         , configRouter = settingsRouter settings
         , configSearch = settingsSearch settings
         }
 
-configCodec :: TomlCodec Config
-configCodec =
-    mkConfig
-        <$> Toml.table userRepoCodec "user-repo" .= configUserRepo
-        <*> Toml.dimap Just (fromMaybe defaultSlurmConfig) (Toml.dioptional (Toml.table slurmCodec "slurm")) .= configSlurm
-        <*> Toml.dioptional (Toml.table agentCodec "agent") .= (Just . configAgent)
-        <*> settingsCodec .= configSettings
-  where
-    mkConfig userRepo slurm mAgent settings =
-        withSettings settings (Config userRepo slurm (fromMaybe defaultAgentConfig mAgent) Map.empty Nothing Nothing Nothing Nothing)
+applySettingsOverlay :: Config -> Value -> Either String Config
+applySettingsOverlay base value = do
+    fields <- case value of
+        Object objectFields -> Right objectFields
+        _ -> Left "settings must be a JSON object"
+    settings <- parseEither parseJSON (Object (withUserRepoDefaults (configUserRepo base) fields))
+    pure (withSettings settings base)
 
-defaultAgentConfig :: AgentConfig
-defaultAgentConfig =
-    AgentConfig
-        { agentSboxCommand = "sbox"
-        , agentSboxArgs = ["--bind", "{home}", "{home}"]
-        , agentRunnerCommand = "pi"
-        , agentRunnerArgs = []
-        , agentTimeoutSeconds = 1800
-        , agentOutputLimitBytes = 1048576
-        , agentSessionRetentionDays = 7
-        , agentTitlePrompt = "Name the chat that opens with the request in this message. Reply with the title only: five words at most, no quotes, no punctuation, no explanation."
-        }
+withUserRepoDefaults :: UserRepoConfig -> Object -> Object
+withUserRepoDefaults userRepo fields =
+    KeyMap.insert "user-repo" merged fields
+  where
+    merged = case KeyMap.lookup "user-repo" fields of
+        Just (Object given) -> Object (fillDefault "url" (userRepoUrl userRepo) (fillDefault "branch" (userRepoBranch userRepo) given))
+        _ -> Object (KeyMap.fromList [("url", String (userRepoUrl userRepo)), ("branch", String (userRepoBranch userRepo))])
+    fillDefault key fallback given = case KeyMap.lookup key given of
+        Just value | value /= Null -> given
+        _ -> KeyMap.insert key (String fallback) given
 
 defaultConfigPath :: FilePath
-defaultConfigPath = "/home/backend/config.toml"
+defaultConfigPath = "/home/backend/config.json"
 
 resolveConfigPath :: IO FilePath
 resolveConfigPath = fromMaybe defaultConfigPath <$> lookupEnv "POINTY_CONFIG_PATH"
 
 resolveSettingsPath :: FilePath -> IO FilePath
-resolveSettingsPath configPath = fromMaybe (takeDirectory configPath </> "settings.toml") <$> lookupEnv "POINTY_SETTINGS_PATH"
+resolveSettingsPath configPath = fromMaybe (takeDirectory configPath </> "settings.json") <$> lookupEnv "POINTY_SETTINGS_PATH"
 
 readConfigFile :: FilePath -> IO Config
 readConfigFile path = do
-    result <- Toml.decodeFileEither configCodec path
-    either (\errs -> error ("Failed to parse config: " ++ show errs)) pure result
+    bytes <- BS.readFile path
+    either (\problem -> error ("Failed to parse config: " ++ problem)) pure (eitherDecodeStrict' bytes)
 
 loadConfig :: FilePath -> IO Config
 loadConfig path = do
@@ -564,22 +669,26 @@ loadConfig path = do
     config <-
         if hasSettings
             then do
-                result <- Toml.decodeFileEither settingsCodec settingsPath
-                either (\errs -> error ("Failed to parse " ++ settingsPath ++ ": " ++ show errs)) (pure . (`withSettings` base)) result
+                bytes <- BS.readFile settingsPath
+                case eitherDecodeStrict' bytes of
+                    Left problem -> error ("Failed to parse " ++ settingsPath ++ ": " ++ problem)
+                    Right value ->
+                        either (\problem -> error ("Failed to parse " ++ settingsPath ++ ": " ++ problem)) pure (applySettingsOverlay base value)
             else pure base
     forM_ (take 1 (configProblems config)) $ \problem -> error ("Failed to parse config: " ++ problem)
     pure config
 
 configProblems :: Config -> [String]
 configProblems config =
-    [ section ++ " names provider \"" ++ T.unpack name ++ "\", which is not in [providers]"
-    | (name, section) <- providerReferences config
-    , Map.notMember name (configProviders config)
-    ]
-        ++ ["[search] judge-candidates must be at most 64" | maybe False ((> 64) . searchJudgeCandidates) (configSearch config)]
-        ++ ["[models.answerer] needs [models.coder]" | isJust (configAnswerer config) && isNothing (configCoder config)]
-        ++ ["[models.answerer] and [models.router] must be set together" | isJust (configAnswerer config) /= isJust (configRouter config)]
-        ++ [ section ++ " hosted-tools needs protocol = \"openai-completions\""
+    ["user-repo.url must not be empty" | T.null (userRepoUrl (configUserRepo config))]
+        ++ [ section ++ " names provider \"" ++ T.unpack name ++ "\", which is not in providers"
+           | (name, section) <- providerReferences config
+           , Map.notMember name (configProviders config)
+           ]
+        ++ ["search.judge-candidates must be at most 64" | maybe False ((> 64) . searchJudgeCandidates) (configSearch config)]
+        ++ ["models.answerer needs models.coder" | isJust (configAnswerer config) && isNothing (configCoder config)]
+        ++ ["models.answerer and models.router must be set together" | isJust (configAnswerer config) /= isJust (configRouter config)]
+        ++ [ section ++ " hosted-tools needs protocol \"openai-completions\""
            | (section, chat) <- chatModelSections config
            , not (null (chatHostedTools chat))
            , chatProtocol chat /= ChatOpenAiCompletions
@@ -604,11 +713,11 @@ providerReferences :: Config -> [(Text, String)]
 providerReferences config =
     filter (not . T.null . fst) $
         [(chatProvider chat, section) | (section, chat) <- chatModelSections config]
-            ++ [(routerProvider router, "[models.router]") | Just router <- [configRouter config]]
-            ++ [ (embeddingProvider (searchEmbedding search), "[search.embedding]")
+            ++ [(routerProvider router, "models.router") | Just router <- [configRouter config]]
+            ++ [ (embeddingProvider (searchEmbedding search), "search.embedding")
                | search <- mapMaybe id [configSearch config]
                ]
-            ++ [ (judgeProvider judge, "[search.judge]")
+            ++ [ (judgeProvider judge, "search.judge")
                | search <- mapMaybe id [configSearch config]
                , judge <- mapMaybe id [searchJudge search]
                ]

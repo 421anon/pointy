@@ -603,9 +603,9 @@ type TokenSessionEndpoint =
 
 type SettingsEndpoint =
     "settings"
-        :> ( Description "Returns the editable settings as { form, values, version }: form lists the fields, values holds their current values. With POINTY_SETTINGS_COMMAND the command's `get` output is returned as is; otherwise the values are the [[providers]], [models.*] and [search] sections in effect."
+        :> ( Description "Returns the editable settings as { form, values, version, providerKeyStatus }: form lists the settings fields, values holds their current values, version identifies the saved settings, and providerKeyStatus reports whether each provider's API key environment variable is set. With POINTY_SETTINGS_COMMAND the command's `get` output decides the values, the version and which form fields are omitted; otherwise the values are the `user-repo`, `providers`, `models` and `search` settings in effect and the version is the SHA-256 of settings.json."
                 :> Get '[JSON] SettingsDocument
-                :<|> Description "Saves { version, values }. With POINTY_SETTINGS_COMMAND the body goes to the command's `put` on stdin. Otherwise the values are checked like config.toml and written to the settings file next to it, which then overrides those sections. The sections are re-read when used, so no restart follows; 400 carries the reason a save was refused."
+                :<|> Description "Saves { version, values } under a process-wide lock. A stale version answers 409 and invalid values answer 400, both with the reason. With POINTY_SETTINGS_COMMAND Pointy validates the values first and then runs the command's `put` on stdin with { version, values }; exit 2 means a stale version. Otherwise Pointy writes canonical settings.json beside config.json. Settings are re-read when used, so no restart follows."
                 :> ReqBody '[JSON] SettingsDocument
                 :> Put '[JSON] NoContent
            )

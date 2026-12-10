@@ -1129,6 +1129,7 @@ type alias SettingsPanel =
     { loaded : ApiData LoadedSettings
     , saving : Bool
     , error : Maybe String
+    , conflict : Bool
     }
 
 
@@ -1136,7 +1137,21 @@ type alias LoadedSettings =
     { version : String
     , original : ConfigForm.Form
     , form : ConfigForm.Form
+    , providerKeyStatus : List ProviderKeyStatus
     }
+
+
+type alias ProviderKeyStatus =
+    { name : String
+    , env : String
+    , set : Bool
+    }
+
+
+type SettingsSaveOutcome
+    = SettingsSaved
+    | SettingsConflict String
+    | SettingsSaveFailed String
 
 
 type alias SessionTimestamp =
@@ -2967,7 +2982,7 @@ initialModel key route flags =
         , rollupRequests = Dict.empty
         , rollupInFlight = Dict.empty
         , tokenSession = Nothing
-        , settingsPanel = { loaded = NotAsked, saving = False, error = Nothing }
+        , settingsPanel = { loaded = NotAsked, saving = False, error = Nothing, conflict = False }
         }
 
 

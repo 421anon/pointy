@@ -33,4 +33,4 @@ To override resources for a single step in `steps/<id>.nix`, set a top-level `re
 }
 ```
 
-Inspect the resolved requirements for any step with `nix eval --json .#pointy.steps.<id>.meta.pointy.requirements`. Whether CPU and memory requests are enforced as `--cpus-per-task` and `--mem` or only exported as `POINTY_REQ_*` job environment variables depends on `[slurm].enforcement`; see [Backend configuration](config.md#backend-configuration).
+Inspect the resolved requirements for any step with `nix eval --json .#pointy.steps.<id>.meta.pointy.requirements`. Whether CPU and memory requests are enforced as `--cpus-per-task` and `--mem` or only exported as `POINTY_REQ_*` job environment variables depends on `slurm.enforcement`; see [Backend configuration](config.md#backend-configuration).

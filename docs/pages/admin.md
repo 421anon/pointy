@@ -51,7 +51,7 @@ Add Pointy as an input to your NixOS flake and pass it to your host modules, for
 }
 ```
 
-Replace the hostname, email, and secret paths. The module creates the `backend` account and service, but does **not** provision the repository config or deploy key for you. Install `config.toml` at `/home/backend/config.toml`, give the account access to its configured key, and keep secrets out of Nix source files and the world-readable Nix store. Runtime secret files should be readable only by the accounts that need them. You can instead set `systemd.services.backend.environment.POINTY_CONFIG_PATH` to another runtime config path.
+Replace the hostname, email, and secret paths. The module creates the `backend` account and service, but does **not** provision the repository config or deploy key for you. Install `config.json` at `/home/backend/config.json`, give the account access to its configured key, and keep secrets out of Nix source files and the world-readable Nix store. Runtime secret files should be readable only by the accounts that need them. You can instead set `systemd.services.backend.environment.POINTY_CONFIG_PATH` to another runtime config path.
 
 The example enables nginx basic authentication. With `basicAuthFile = null`, the virtual host has no basic-auth gate. Use HTTPS and protect the backend port too: the backend itself does not enforce per-user authorization. A share link pins a revision; it is not an access token.
 

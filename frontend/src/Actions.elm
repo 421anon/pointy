@@ -3893,9 +3893,15 @@ settingsDialogId =
 
 openSettings : Flow Model ()
 openSettings =
-    Flow.setAll settingsError Nothing
-        |> Flow.seq (Flow.setAll settingsLoaded (Loading Nothing))
+    reloadSettings
         |> Flow.seq (openDialog settingsDialogId)
+
+
+reloadSettings : Flow Model ()
+reloadSettings =
+    Flow.setAll settingsError Nothing
+        |> Flow.seq (Flow.setAll settingsConflict False)
+        |> Flow.seq (Flow.setAll settingsLoaded (Loading Nothing))
         |> Flow.seq Api.fetchSettings
         |> Flow.andThen (Flow.setAll settingsLoaded << ApiData.fromResult)
 
@@ -3903,10 +3909,21 @@ openSettings =
 saveSettings : Model.LoadedSettings -> Flow Model ()
 saveSettings settings =
     Flow.setAll settingsError Nothing
+        |> Flow.seq (Flow.setAll settingsConflict False)
         |> Flow.seq (Api.saveSettings settings)
-        |> FlowError.foldResult
-            (\() -> Flow.lift Nav.reload)
-            (Flow.setAll settingsError << Just << Http.errorMessage)
+        |> Flow.andThen
+            (\outcome ->
+                case outcome of
+                    Model.SettingsSaved ->
+                        Flow.lift Nav.reload
+
+                    Model.SettingsConflict message ->
+                        Flow.setAll settingsError (Just message)
+                            |> Flow.seq (Flow.setAll settingsConflict True)
+
+                    Model.SettingsSaveFailed message ->
+                        Flow.setAll settingsError (Just message)
+            )
         |> Flow.locking settingsSaving
 
 

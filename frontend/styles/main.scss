@@ -4890,6 +4890,41 @@ body:has(dialog[open]) {
   }
 }
 
+.settings-row-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-sm);
+  min-width: 0;
+}
+
+.settings-provider-key {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--spacing-xs) var(--spacing-sm);
+  padding: var(--spacing-xs) var(--spacing-sm);
+  border: 1px solid var(--settings-line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-primary);
+
+  .settings-key-state {
+    margin-left: auto;
+    color: var(--text-muted);
+  }
+
+  &.is-set .settings-key-state {
+    color: var(--state-success);
+    font-weight: 500;
+  }
+}
+
+.settings-key-env {
+  color: var(--text-secondary);
+  font-family: monospace;
+  font-size: var(--font-size-sm);
+  overflow-wrap: anywhere;
+}
+
 .settings-remove {
   margin-top: 20px;
 
@@ -4948,6 +4983,13 @@ body:has(dialog[open]) {
   overflow-wrap: anywhere;
   color: var(--state-danger);
   font-size: var(--font-size-sm);
+}
+
+.settings-conflict {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-md);
 }
 
 .dialog.scratch-picker-dialog {

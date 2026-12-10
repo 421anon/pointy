@@ -121,8 +121,8 @@
               type = "app";
               program = toString (pkgs.writeScript "dev-vm" ''
                 #!${pkgs.bash}/bin/bash
-                if [ ! -f backend/dev-config.toml ]; then
-                  echo "error: backend/dev-config.toml is missing. Copy backend/example-config.toml to backend/dev-config.toml and fill in your settings." >&2
+                if [ ! -f backend/dev-config.json ]; then
+                  echo "error: backend/dev-config.json is missing. Copy backend/example-config.json to backend/dev-config.json and fill in your settings." >&2
                   exit 1
                 fi
                 export POINTY_DEV_CONFIG_DIR="$(realpath backend)"

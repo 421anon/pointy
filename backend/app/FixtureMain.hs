@@ -8,13 +8,12 @@ import App (runServer)
 import Config (loadConfig)
 import Control.Exception (SomeException, try)
 import Control.Monad (forM_, when)
-import Data.Aeson (encode)
+import Data.Aeson (encode, object, (.=))
 import qualified Data.ByteString.Lazy as LBS
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust, mapMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as T
-import qualified Data.Text.IO as TIO
 import Fixture.Document (FixtureAgent (..), FixtureDocument (..), loadDocument)
 import Fixture.Server (fixtureApp)
 import Interpreters.Fixture (newFixtureStateAtHead, resetFixture, runFixture, startFixtureWatcher)
@@ -60,7 +59,7 @@ run options = do
     let workDir = optionWorkDir options
         home = workDir </> "home"
         origin = workDir </> "origin.git"
-        configPath = workDir </> "config.toml"
+        configPath = workDir </> "config.json"
         keyfile = workDir </> "key"
         planPath = workDir </> "agent-plan.json"
         capacityCommand = workDir </> "storage-capacity"
@@ -119,64 +118,74 @@ run options = do
 
 writeConfig :: FilePath -> FilePath -> FilePath -> T.Text -> Maybe FixtureAgent -> FilePath -> FilePath -> FilePath -> IO ()
 writeConfig configPath origin keyfile branch mAgent sandboxCommand runnerCommand planPath =
-    TIO.writeFile configPath $
-        T.unlines $
-            baseConfig
-                ++ agentConfig
+    LBS.writeFile configPath (encode (object (baseConfig ++ agentConfig)))
   where
     baseConfig =
-        [ "[user-repo]"
-        , "url = \"file://" <> T.pack origin <> "\""
-        , "keyfile = \"" <> T.pack keyfile <> "\""
-        , "branch = \"" <> branch <> "\""
-        , "[[providers]]"
-        , "name = \"fixture\""
-        , "base-url = \"http://127.0.0.1:1/v1\""
-        , "api-key-env = \"POINTY_FIXTURE_API_KEY\""
-        , "[models.coder]"
-        , "provider = \"fixture\""
-        , "protocol = \"openai-completions\""
-        , "model = \"fixture-chat\""
-        , "[models.coder.pi]"
-        , "name = \"Fixture Chat\""
-        , "contextWindow = 128000"
-        , "maxTokens = 8192"
-        , "input = [\"text\"]"
-        , "[search]"
-        , "limit = 10"
-        , "judge-candidates = 24"
-        , "[search.embedding]"
-        , "provider = \"fixture\""
-        , "protocol = \"openai-embeddings\""
-        , "model = \"fixture-embedding\""
-        , "batch-size = 128"
-        , "min-similarity = 0.0"
-        , "[search.judge]"
-        , "provider = \"fixture\""
-        , "protocol = \"systemone\""
-        , "model = \"fixture-judge\""
-        , "min-relevance = 0.05"
+        [ "user-repo"
+            .= object
+                [ "url" .= ("file://" ++ origin)
+                , "keyfile" .= keyfile
+                , "branch" .= branch
+                ]
+        , "providers"
+            .= [ object
+                    [ "name" .= ("fixture" :: T.Text)
+                    , "base-url" .= ("http://127.0.0.1:1/v1" :: T.Text)
+                    , "api-key-env" .= ("POINTY_FIXTURE_API_KEY" :: T.Text)
+                    ]
+               ]
+        , "models"
+            .= object
+                [ "coder"
+                    .= object
+                        [ "provider" .= ("fixture" :: T.Text)
+                        , "protocol" .= ("openai-completions" :: T.Text)
+                        , "model" .= ("fixture-chat" :: T.Text)
+                        , "pi"
+                            .= object
+                                [ "name" .= ("Fixture Chat" :: T.Text)
+                                , "contextWindow" .= (128000 :: Int)
+                                , "maxTokens" .= (8192 :: Int)
+                                , "input" .= (["text"] :: [T.Text])
+                                ]
+                        ]
+                ]
+        , "search"
+            .= object
+                [ "limit" .= (10 :: Int)
+                , "judge-candidates" .= (24 :: Int)
+                , "embedding"
+                    .= object
+                        [ "provider" .= ("fixture" :: T.Text)
+                        , "protocol" .= ("openai-embeddings" :: T.Text)
+                        , "model" .= ("fixture-embedding" :: T.Text)
+                        , "batch-size" .= (128 :: Int)
+                        , "min-similarity" .= (0.0 :: Double)
+                        ]
+                , "judge"
+                    .= object
+                        [ "provider" .= ("fixture" :: T.Text)
+                        , "protocol" .= ("systemone" :: T.Text)
+                        , "model" .= ("fixture-judge" :: T.Text)
+                        , "min-relevance" .= (0.05 :: Double)
+                        ]
+                ]
         ]
     agentConfig = case mAgent of
         Nothing -> []
         Just agent ->
-            [ "[agent]"
-            , "sbox-command = " <> tomlString sandboxCommand
-            , "sbox-args = [\"--bind\", \"{home}\", \"{home}\"]"
-            , "runner-command = " <> tomlString runnerCommand
-            , "runner-args = [" <> tomlString "--plan" <> ", " <> tomlString planPath <> "]"
-            , "title-prompt = " <> tomlString (if isJust (agentTitle agent) then fixtureTitlePrompt else "")
+            [ "agent"
+                .= object
+                    [ "sbox-command" .= sandboxCommand
+                    , "sbox-args" .= (["--bind", "{home}", "{home}"] :: [String])
+                    , "runner-command" .= runnerCommand
+                    , "runner-args" .= (["--plan", planPath] :: [String])
+                    , "title-prompt" .= (if isJust (agentTitle agent) then fixtureTitlePrompt else "")
+                    ]
             ]
 
 fixtureTitlePrompt :: String
 fixtureTitlePrompt = "Name the chat that opens with the request in this message. Reply with the title only: five words at most, no quotes, no punctuation, no explanation."
-
-tomlString :: String -> T.Text
-tomlString value = "\"" <> T.concatMap escape (T.pack value) <> "\""
-  where
-    escape '"' = "\\\""
-    escape '\\' = "\\\\"
-    escape character = T.singleton character
 
 cloneRepo :: FilePath -> FilePath -> IO ()
 cloneRepo source target = do

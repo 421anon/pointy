@@ -77,11 +77,11 @@ in
   };
 
   systemd.services.backend.preStart = ''
-    if [ ! -f /shared/dev-config/dev-config.toml ]; then
-      echo "error: /shared/dev-config/dev-config.toml is missing — launch the VM via `nix run .#dev-vm` so backend/dev-config.toml is shared into the guest" >&2
+    if [ ! -f /shared/dev-config/dev-config.json ]; then
+      echo "error: /shared/dev-config/dev-config.json is missing — launch the VM via `nix run .#dev-vm` so backend/dev-config.json is shared into the guest" >&2
       exit 1
     fi
-    install -m 0600 -o backend -g backend /shared/dev-config/dev-config.toml /home/backend/config.toml
+    install -m 0600 -o backend -g backend /shared/dev-config/dev-config.json /home/backend/config.json
 
     # Optional provider secrets (e.g. NEURALWATT_API_KEY=...) sourced as systemd EnvironmentFile.
     if [ -f /shared/dev-config/agent-env ]; then

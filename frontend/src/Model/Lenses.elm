@@ -1387,6 +1387,11 @@ settingsError =
     settingsPanel << lens ".error" .error (\panel value -> { panel | error = value })
 
 
+settingsConflict : Lens ls Model Bool x y
+settingsConflict =
+    settingsPanel << lens ".conflict" .conflict (\panel value -> { panel | conflict = value })
+
+
 settingsValues : Traversal Model ConfigForm.Values x y
 settingsValues =
     settingsLoaded
