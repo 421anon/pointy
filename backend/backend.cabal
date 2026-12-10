@@ -48,6 +48,7 @@ library
     Handlers.ArtifactRdf
     Handlers.Autocomplete
     Handlers.Cold
+    Handlers.Settings
     Handlers.TokenAuth
     Handlers.CommitHash
     Handlers.Download
@@ -681,6 +682,20 @@ test-suite repl-lines
     , base
     , bytestring
     , process
+
+  hs-source-dirs:   test
+  default-language: Haskell2010
+
+test-suite settings-values
+  import:           warnings
+  type:             exitcode-stdio-1.0
+  main-is:          SettingsValues.hs
+  build-depends:
+    , aeson
+    , backend
+    , base
+    , text
+    , tomland
 
   hs-source-dirs:   test
   default-language: Haskell2010

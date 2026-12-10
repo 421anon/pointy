@@ -12,6 +12,7 @@ import Data.Text (Text)
 import Handlers.Agent (ApplyRequest, AutoApplyRequest, RenameSessionRequest, SessionRequest, TurnRequest)
 import Handlers.Autocomplete (AutocompleteRequest)
 import ColdProvider (ColdStatus)
+import Handlers.Settings (SettingsDocument)
 import Handlers.TokenAuth (SessionRedirect, TokenLoginForm, TokenSession)
 import ProjectTree (ProjectFields, TreeOp)
 import Handlers.Scratch (ScratchListing, ScratchRootResponse, ScratchWrapRequest)
@@ -600,6 +601,15 @@ type TokenSessionEndpoint =
         :> Header "Cookie" Text
         :> Get '[JSON] TokenSession
 
+type SettingsEndpoint =
+    "settings"
+        :> ( Description "Returns the editable settings as { form, values, version }: form lists the fields, values holds their current values. With POINTY_SETTINGS_COMMAND the command's `get` output is returned as is; otherwise the values are the [[providers]], [models.*] and [search] sections in effect."
+                :> Get '[JSON] SettingsDocument
+                :<|> Description "Saves { version, values }. With POINTY_SETTINGS_COMMAND the body goes to the command's `put` on stdin. Otherwise the values are checked like config.toml and written to the settings file next to it, which then overrides those sections. The sections are re-read when used, so no restart follows; 400 carries the reason a save was refused."
+                :> ReqBody '[JSON] SettingsDocument
+                :> Put '[JSON] NoContent
+           )
+
 type TokenLogin =
     "token-login"
         :> Description "Accepts a session token posted by an external login page and stores it in a cookie scoped to this instance's host."
@@ -677,6 +687,7 @@ type API =
         :<|> ChatSearch
         :<|> TokenAuth
         :<|> TokenSessionEndpoint
+        :<|> SettingsEndpoint
         :<|> TokenLogin
         :<|> TokenLogout
         :<|> StepSearch

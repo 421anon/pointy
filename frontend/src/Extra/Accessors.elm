@@ -18,6 +18,11 @@ remkT t =
     traversal (name t) (all t) (over t)
 
 
+into : An_Optic pr ls s a -> An_Optic pr2 ls2 a b -> Traversal s b x y
+into outer inner =
+    traversal (name outer ++ name inner) (all outer >> List.concatMap (all inner)) (over outer << over inner)
+
+
 orElseT : An_Optic pr ls s a -> An_Optic pr ls s a -> Traversal s a x y
 orElseT t1 t2 =
     traversal (name t1 ++ " or " ++ name t2)

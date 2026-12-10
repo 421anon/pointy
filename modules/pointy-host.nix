@@ -98,6 +98,7 @@ let
   // lib.optionalAttrs (cfg.uploadDirectory != null) { POINTY_UPLOAD_DIR = cfg.uploadDirectory; }
   // lib.optionalAttrs (cfg.coldStorage.command != null) { POINTY_COLD_STORAGE_COMMAND = cfg.coldStorage.command; }
   // lib.optionalAttrs (cfg.storeReleaseCommand != null) { POINTY_STORE_RELEASE_COMMAND = cfg.storeReleaseCommand; }
+  // lib.optionalAttrs (cfg.settingsCommand != null) { POINTY_SETTINGS_COMMAND = cfg.settingsCommand; }
   // lib.optionalAttrs (cfg.storageDiskPath != null) { POINTY_STORAGE_DISK_PATH = cfg.storageDiskPath; }
   // lib.optionalAttrs (cfg.storageCapacityCommand != null) { POINTY_STORAGE_CAPACITY_COMMAND = cfg.storageCapacityCommand; }
   // lib.optionalAttrs (cfg.agentMemoryMax != null) { POINTY_AGENT_MEMORY_MAX = cfg.agentMemoryMax; }
@@ -284,6 +285,20 @@ in
         the local delete.
       '';
       example = "/run/current-system/sw/bin/pointy-store-release";
+    };
+
+    settingsCommand = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Executable that owns the settings panel's settings, exported as
+        POINTY_SETTINGS_COMMAND. The backend runs `<command> get` to read
+        `{ form, values, version }` from stdout, and `<command> put` with
+        `{ version, values }` on stdin to save them. A non-zero exit refuses the
+        save with stdout, or stderr when stdout is empty, as the reason. Null
+        keeps the settings in `settings.toml` next to `config.toml`.
+      '';
+      example = "/run/current-system/sw/bin/pointy-settings";
     };
 
     scratchDirectory = lib.mkOption {

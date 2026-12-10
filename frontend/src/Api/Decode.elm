@@ -1,6 +1,7 @@
 module Api.Decode exposing (..)
 
 import Api.ApiData exposing (ApiData(..))
+import ConfigForm
 import Dict exposing (Dict)
 import Http
 import Iso8601
@@ -15,6 +16,13 @@ userRepoInfo =
     Decode.succeed Model.UserRepoInfo
         |> required "url" Decode.string
         |> required "branch" Decode.string
+
+
+loadedSettings : Decoder Model.LoadedSettings
+loadedSettings =
+    Decode.map2 (\version form -> Model.LoadedSettings version form form)
+        (Decode.field "version" Decode.string)
+        ConfigForm.decoder
 
 
 tokenSession : Decoder Model.TokenSession

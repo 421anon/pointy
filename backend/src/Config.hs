@@ -24,19 +24,30 @@ module Config (
     chatQualifier,
     chatProtocolName,
     loadConfig,
+    readConfigFile,
+    Settings (..),
+    settingsCodec,
+    configSettings,
+    withSettings,
+    configProblems,
     warnMissingProviderKeys,
     defaultConfigPath,
     resolveConfigPath,
+    resolveSettingsPath,
 ) where
 
+import Control.Applicative ((<|>))
 import Control.Monad (forM_, when)
+import Data.Bifunctor (first)
 import qualified Data.HashMap.Strict as HashMap
 import Data.Map (Map)
 import qualified Data.Map as Map
 import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
+import System.Directory (doesFileExist)
 import System.Environment (lookupEnv)
+import System.FilePath (takeDirectory, (</>))
 import Toml (TomlCodec, (.=))
 import qualified Toml
 import Toml.Codec.Types (Codec (..))
@@ -315,18 +326,34 @@ optionalAt codecAt key =
   where
     hasKey toml =
         HashMap.member key (tomlPairs toml)
-            || isJust (Prefix.lookup key (tomlTables toml))
+            || isJust (lookupTable key (tomlTables toml))
             || isJust (implicitTables key (tomlTables toml))
             || HashMap.member key (tomlTableArrays toml)
 
 tableAt :: TomlCodec a -> Toml.Key -> TomlCodec a
 tableAt codec key =
     Codec
-        { codecRead = \toml -> case implicitTables key (tomlTables toml) of
-            Just children | isNothing (Prefix.lookup key (tomlTables toml)) -> codecRead codec mempty{tomlTables = children}
-            _ -> codecRead (Toml.table codec key) toml
+        { codecRead = \toml ->
+            let tables = tomlTables toml
+                found = lookupTable key tables <|> fmap (\children -> mempty{tomlTables = children}) (implicitTables key tables)
+                withPath problem = case problem of
+                    Toml.BiMapError name reason -> Toml.BiMapError (key <> name) reason
+                    other -> other
+             in first (map withPath) (codecRead (Toml.table codec key) (maybe toml (\table -> mempty{tomlTables = Prefix.single key table}) found))
         , codecWrite = codecWrite (Toml.table codec key)
         }
+
+lookupTable :: Toml.Key -> PrefixMap TOML -> Maybe TOML
+lookupTable key@(piece :|| _) tables = HashMap.lookup piece tables >>= descend
+  where
+    descend (Leaf full value) = case keysDiff key full of
+        Equal -> Just value
+        SndIsPref rest -> lookupTable rest (tomlTables value)
+        _ -> Nothing
+    descend (Branch prefix value children) = case keysDiff key prefix of
+        Equal -> Just (fromMaybe mempty value <> mempty{tomlTables = children})
+        SndIsPref rest -> lookupTable rest children <|> (value >>= lookupTable rest . tomlTables)
+        _ -> Nothing
 
 implicitTables :: Toml.Key -> PrefixMap TOML -> Maybe (PrefixMap TOML)
 implicitTables key@(piece :|| _) tables = HashMap.lookup piece tables >>= descend
@@ -375,10 +402,13 @@ piModelCodec =
 piCostCodec :: TomlCodec PiCostConfig
 piCostCodec =
     PiCostConfig
-        <$> Toml.double "input" .= piCostInput
-        <*> Toml.double "output" .= piCostOutput
-        <*> Toml.double "cacheRead" .= piCostCacheRead
-        <*> Toml.double "cacheWrite" .= piCostCacheWrite
+        <$> numberAt "input" .= piCostInput
+        <*> numberAt "output" .= piCostOutput
+        <*> numberAt "cacheRead" .= piCostCacheRead
+        <*> numberAt "cacheWrite" .= piCostCacheWrite
+
+numberAt :: Toml.Key -> TomlCodec Double
+numberAt key = Toml.double key <|> Toml.dimap round fromInteger (Toml.integer key)
 
 piCompatCodec :: TomlCodec PiCompatConfig
 piCompatCodec =
@@ -438,7 +468,7 @@ embeddingCodec =
         <*> defaultedAt "{query}" Toml.text "chat-query-template" .= embeddingChatQueryTemplate
         <*> defaultedAt "{document}" Toml.text "document-template" .= embeddingDocumentTemplate
         <*> defaultedAt 128 Toml.int "batch-size" .= embeddingBatchSize
-        <*> defaultedAt 0.4 Toml.double "min-similarity" .= embeddingMinSimilarity
+        <*> defaultedAt 0.4 numberAt "min-similarity" .= embeddingMinSimilarity
 
 judgeCodec :: TomlCodec JudgeConfig
 judgeCodec =
@@ -448,7 +478,7 @@ judgeCodec =
         <*> Toml.text "model" .= judgeModel
         <*> defaultedAt "Is step {id} one of the steps the person searching for \"{query}\" wants to find?" Toml.text "instructions" .= judgeInstructions
         <*> defaultedAt "Is chat {id} one of the chats the person searching for \"{query}\" wants to find?" Toml.text "chat-instructions" .= judgeChatInstructions
-        <*> defaultedAt 0.5 Toml.double "min-relevance" .= judgeMinRelevance
+        <*> defaultedAt 0.5 numberAt "min-relevance" .= judgeMinRelevance
 
 searchCodec :: TomlCodec SearchConfig
 searchCodec =
@@ -458,20 +488,46 @@ searchCodec =
         <*> defaultedAt emptyEmbeddingConfig (tableAt embeddingCodec) "embedding" .= searchEmbedding
         <*> optionalAt (tableAt judgeCodec) "judge" .= searchJudge
 
+data Settings = Settings
+    { settingsProviders :: Map Text ProviderConfig
+    , settingsCoder :: Maybe ChatModelConfig
+    , settingsAnswerer :: Maybe ChatModelConfig
+    , settingsRouter :: Maybe RouterConfig
+    , settingsSearch :: Maybe SearchConfig
+    }
+
+settingsCodec :: TomlCodec Settings
+settingsCodec =
+    Settings
+        <$> providersCodec .= settingsProviders
+        <*> optionalAt (tableAt chatModelCodec) "models.coder" .= settingsCoder
+        <*> optionalAt (tableAt chatModelCodec) "models.answerer" .= settingsAnswerer
+        <*> optionalAt (tableAt routerCodec) "models.router" .= settingsRouter
+        <*> optionalAt (tableAt searchCodec) "search" .= settingsSearch
+
+configSettings :: Config -> Settings
+configSettings config = Settings (configProviders config) (configCoder config) (configAnswerer config) (configRouter config) (configSearch config)
+
+withSettings :: Settings -> Config -> Config
+withSettings settings config =
+    config
+        { configProviders = settingsProviders settings
+        , configCoder = settingsCoder settings
+        , configAnswerer = settingsAnswerer settings
+        , configRouter = settingsRouter settings
+        , configSearch = settingsSearch settings
+        }
+
 configCodec :: TomlCodec Config
 configCodec =
     mkConfig
         <$> Toml.table userRepoCodec "user-repo" .= configUserRepo
         <*> Toml.dimap Just (fromMaybe defaultSlurmConfig) (Toml.dioptional (Toml.table slurmCodec "slurm")) .= configSlurm
         <*> Toml.dioptional (Toml.table agentCodec "agent") .= (Just . configAgent)
-        <*> providersCodec .= configProviders
-        <*> optionalAt (tableAt chatModelCodec) "models.coder" .= configCoder
-        <*> optionalAt (tableAt chatModelCodec) "models.answerer" .= configAnswerer
-        <*> optionalAt (tableAt routerCodec) "models.router" .= configRouter
-        <*> optionalAt (tableAt searchCodec) "search" .= configSearch
+        <*> settingsCodec .= configSettings
   where
-    mkConfig userRepo slurm mAgent providers coder answerer router search =
-        Config userRepo slurm (fromMaybe defaultAgentConfig mAgent) providers coder answerer router search
+    mkConfig userRepo slurm mAgent settings =
+        withSettings settings (Config userRepo slurm (fromMaybe defaultAgentConfig mAgent) Map.empty Nothing Nothing Nothing Nothing)
 
 defaultAgentConfig :: AgentConfig
 defaultAgentConfig =
@@ -492,30 +548,42 @@ defaultConfigPath = "/home/backend/config.toml"
 resolveConfigPath :: IO FilePath
 resolveConfigPath = fromMaybe defaultConfigPath <$> lookupEnv "POINTY_CONFIG_PATH"
 
+resolveSettingsPath :: FilePath -> IO FilePath
+resolveSettingsPath configPath = fromMaybe (takeDirectory configPath </> "settings.toml") <$> lookupEnv "POINTY_SETTINGS_PATH"
+
+readConfigFile :: FilePath -> IO Config
+readConfigFile path = do
+    result <- Toml.decodeFileEither configCodec path
+    either (\errs -> error ("Failed to parse config: " ++ show errs)) pure result
+
 loadConfig :: FilePath -> IO Config
 loadConfig path = do
-    result <- Toml.decodeFileEither configCodec path
-    case result of
-        Left errs -> error $ "Failed to parse config: " ++ show errs
-        Right config -> do
-            validateConfig config
-            pure config
+    base <- readConfigFile path
+    settingsPath <- resolveSettingsPath path
+    hasSettings <- doesFileExist settingsPath
+    config <-
+        if hasSettings
+            then do
+                result <- Toml.decodeFileEither settingsCodec settingsPath
+                either (\errs -> error ("Failed to parse " ++ settingsPath ++ ": " ++ show errs)) (pure . (`withSettings` base)) result
+            else pure base
+    forM_ (take 1 (configProblems config)) $ \problem -> error ("Failed to parse config: " ++ problem)
+    pure config
 
-validateConfig :: Config -> IO ()
-validateConfig config = do
-    forM_ (providerReferences config) $ \(name, section) ->
-        when (Map.notMember name (configProviders config)) $
-            error $
-                "Failed to parse config: " ++ section ++ " names provider \"" ++ T.unpack name ++ "\", which is not in [providers]"
-    when (maybe False ((> 64) . searchJudgeCandidates) (configSearch config)) $
-        error "Failed to parse config: [search] judge-candidates must be at most 64"
-    when (isJust (configAnswerer config) && isNothing (configCoder config)) $
-        error "Failed to parse config: [models.answerer] needs [models.coder]"
-    when (isJust (configAnswerer config) /= isJust (configRouter config)) $
-        error "Failed to parse config: [models.answerer] and [models.router] must be set together"
-    forM_ (chatModelSections config) $ \(section, chat) ->
-        when (not (null (chatHostedTools chat)) && chatProtocol chat /= ChatOpenAiCompletions) $
-            error ("Failed to parse config: " ++ section ++ " hosted-tools needs protocol = \"openai-completions\"")
+configProblems :: Config -> [String]
+configProblems config =
+    [ section ++ " names provider \"" ++ T.unpack name ++ "\", which is not in [providers]"
+    | (name, section) <- providerReferences config
+    , Map.notMember name (configProviders config)
+    ]
+        ++ ["[search] judge-candidates must be at most 64" | maybe False ((> 64) . searchJudgeCandidates) (configSearch config)]
+        ++ ["[models.answerer] needs [models.coder]" | isJust (configAnswerer config) && isNothing (configCoder config)]
+        ++ ["[models.answerer] and [models.router] must be set together" | isJust (configAnswerer config) /= isJust (configRouter config)]
+        ++ [ section ++ " hosted-tools needs protocol = \"openai-completions\""
+           | (section, chat) <- chatModelSections config
+           , not (null (chatHostedTools chat))
+           , chatProtocol chat /= ChatOpenAiCompletions
+           ]
 
 warnMissingProviderKeys :: Config -> IO ()
 warnMissingProviderKeys config =

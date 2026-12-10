@@ -22,6 +22,10 @@ The supplied nginx vhost calls `GET /token-auth` through `auth_request` for ever
 
 These routes identify the caller; they do not make the API per-user, and a caller that reaches the backend directly bypasses the gate. Keep the backend on loopback behind the supplied vhost.
 
+### Settings
+
+`GET /settings` returns `{ "form": [...], "values": {...}, "version": "..." }`: the fields the settings panel shows and their current values. `PUT /settings` with `{ "version": "...", "values": {...} }` saves them and answers with an empty body; the backend re-reads these sections when it uses them, so no restart follows. A refused save is a **400** whose body is the reason. Without `POINTY_SETTINGS_COMMAND` the values are the `[[providers]]`, `[models.*]`, and `[search]` sections, written to the settings file; with it, both routes pass through to the command.
+
 ### Cross-origin clients
 
 CORS is route-specific, not a general permission to build a cross-origin client:

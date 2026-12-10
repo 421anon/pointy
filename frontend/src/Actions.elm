@@ -3886,6 +3886,30 @@ closeDialog id =
     callJs "closeDialog" Encode.string (Decode.succeed ()) id
 
 
+settingsDialogId : String
+settingsDialogId =
+    "settings-dialog"
+
+
+openSettings : Flow Model ()
+openSettings =
+    Flow.setAll settingsError Nothing
+        |> Flow.seq (Flow.setAll settingsLoaded (Loading Nothing))
+        |> Flow.seq (openDialog settingsDialogId)
+        |> Flow.seq Api.fetchSettings
+        |> Flow.andThen (Flow.setAll settingsLoaded << ApiData.fromResult)
+
+
+saveSettings : Model.LoadedSettings -> Flow Model ()
+saveSettings settings =
+    Flow.setAll settingsError Nothing
+        |> Flow.seq (Api.saveSettings settings)
+        |> FlowError.foldResult
+            (\() -> Flow.lift Nav.reload)
+            (Flow.setAll settingsError << Just << Http.errorMessage)
+        |> Flow.locking settingsSaving
+
+
 toggleTheme : Flow Model ()
 toggleTheme =
     callJs "toggleTheme" (\_ -> Encode.null) (Decode.succeed ()) ()

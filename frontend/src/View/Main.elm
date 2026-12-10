@@ -36,6 +36,7 @@ import View.Lib exposing (boolText)
 import View.Organize
 import View.Project exposing (viewCurrentProject)
 import View.Scratch exposing (viewScratchPicker)
+import View.Settings exposing (viewSettingsDialog)
 import View.Shadow
 import View.Sidebar
 import View.Table
@@ -78,6 +79,7 @@ view model =
                 , View.Organize.viewOrganizeDialog model
                 , View.Organize.viewContextMenu model
                 , Compare.viewCompareDialog model
+                , viewSettingsDialog model
                 , AgentPanel.viewLightbox model
                 , viewScratchPicker model
                 , StatusBar.viewStorageDeleteDialog model

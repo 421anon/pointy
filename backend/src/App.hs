@@ -17,6 +17,7 @@ import Handlers.Agent (applyChangesHandler, archiveSessionHandler, autoApplyHand
 import Handlers.ArtifactRdf (artifactRdfHandler)
 import Handlers.Autocomplete (autocompleteHandler)
 import Handlers.Cold (coldStatusHandler, onloadHandler)
+import Handlers.Settings (saveSettingsHandler, settingsHandler)
 import Handlers.TokenAuth (tokenAuthHandler, tokenLoginHandler, tokenLogoutHandler, tokenSessionHandler)
 import Handlers.CommitHash (getCommitHashHandler)
 import Handlers.Events (eventsHandler)
@@ -121,6 +122,7 @@ server =
         :<|> chatSearchHandler
         :<|> (\cookies -> liftHandler (tokenAuthHandler cookies))
         :<|> (\cookies -> liftHandler (tokenSessionHandler cookies))
+        :<|> (liftHandler settingsHandler :<|> liftHandler . saveSettingsHandler)
         :<|> (\form -> liftHandler (tokenLoginHandler form))
         :<|> liftHandler tokenLogoutHandler
         :<|> (stepSearchInfoHandler :<|> (\commit request -> stepSearchHandler commit request))

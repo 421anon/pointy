@@ -484,6 +484,16 @@ viewIndependentControls model =
             , Html.span [] [ Html.text "Docs" ]
             ]
         , Html.button
+            [ class "status-bar__control status-bar__settings"
+            , type_ "button"
+            , Events.onClick Actions.openSettings
+            , title "Settings"
+            , attribute "aria-label" "Settings"
+            ]
+            [ iconCustom False "settings" [ attribute "aria-hidden" "true" ]
+            , Html.span [] [ Html.text "Settings" ]
+            ]
+        , Html.button
             [ class "status-bar__control status-bar__theme"
             , type_ "button"
             , Events.onClick Actions.toggleTheme

@@ -4,6 +4,7 @@ import Accessors exposing (A_Prism, Lens, Prism, Traversal, all, each, get, has,
 import Api.ApiData as ApiData exposing (ApiData(..), success)
 import Browser.Navigation
 import Components.Select exposing (SelectState)
+import ConfigForm
 import Debounce exposing (Debounce)
 import Dict exposing (Dict)
 import Dict.Accessors
@@ -1364,6 +1365,34 @@ rollupInFlight =
 tokenSession : Lens ls Model (Maybe Model.TokenSession) x y
 tokenSession =
     lens ".tokenSession" Model.getTokenSession (\(Model m) value -> Model { m | tokenSession = value })
+
+
+settingsPanel : Lens ls Model Model.SettingsPanel x y
+settingsPanel =
+    lens ".settingsPanel" Model.getSettingsPanel (\(Model m) value -> Model { m | settingsPanel = value })
+
+
+settingsLoaded : Lens ls Model (ApiData Model.LoadedSettings) x y
+settingsLoaded =
+    settingsPanel << lens ".loaded" .loaded (\panel value -> { panel | loaded = value })
+
+
+settingsSaving : Lens ls Model Bool x y
+settingsSaving =
+    settingsPanel << lens ".saving" .saving (\panel value -> { panel | saving = value })
+
+
+settingsError : Lens ls Model (Maybe String) x y
+settingsError =
+    settingsPanel << lens ".error" .error (\panel value -> { panel | error = value })
+
+
+settingsValues : Traversal Model ConfigForm.Values x y
+settingsValues =
+    settingsLoaded
+        << success
+        << lens ".form" .form (\loaded value -> { loaded | form = value })
+        << lens ".values" .values (\form value -> { form | values = value })
 
 
 toasts : Lens ls Model (List (Toast (Flow Model ()))) x y
