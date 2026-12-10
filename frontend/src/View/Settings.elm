@@ -171,8 +171,10 @@ viewDetails depth heading doc extras body =
                )
         )
         [ Html.summary []
-            (Html.span [ class "settings-heading" ] [ Html.text heading ]
-                :: Html.viewMaybe (Html.span [ class "settings-hint" ] << List.singleton << Html.text) doc
+            (Html.span [ class "settings-title" ]
+                [ Html.span [ class "settings-heading" ] [ Html.text heading ]
+                , Html.viewMaybe (Html.span [ class "settings-hint" ] << List.singleton << Html.text) doc
+                ]
                 :: extras
             )
         , Html.div [ class "settings-body" ] body
@@ -221,12 +223,13 @@ viewSection providers depth entry =
                         Html.div [ class "settings-row" ]
                             [ viewGrid providers (entries entry.names (into entry.optic (ConfigForm.rows << List.Accessors.at index)) fields row)
                             , Html.button
-                                [ class "icon-btn"
+                                [ class "icon-btn settings-remove"
                                 , type_ "button"
                                 , title "Remove"
+                                , attribute "aria-label" "Remove"
                                 , Events.onClick (Flow.over (into entry.optic ConfigForm.rows) (List.removeAt index))
                                 ]
-                                [ icon True "close" ]
+                                [ icon False "delete" ]
                             ]
                     )
                     rowValues
@@ -235,7 +238,7 @@ viewSection providers depth entry =
                             , type_ "button"
                             , Events.onClick (Flow.over (into entry.optic ConfigForm.rows) (\current -> current ++ [ ConfigForm.blank fields ]))
                             ]
-                            [ Html.text "Add" ]
+                            [ icon False "add", Html.text "Add" ]
                        ]
                 )
 
