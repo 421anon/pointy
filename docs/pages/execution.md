@@ -43,7 +43,7 @@ The summary covers the whole instance, so a step you upload or start on this pag
 
 While the connection to the server is down, for example during a deploy, the status bar shows **Server unreachable · Reconnecting…** in place of the computing service state (just **Reconnecting…** on narrow screens), hides the step counts, and closes the activity panel, since none of them can be refreshed. Once the connection is back, they return, and the panel reopens if you had it open.
 
-The bar also identifies the version you are viewing: the branch, with the commit on hover. From an older version it shows **Past · View current**, which returns you to the current version. **Storage** (the drive icon; see [Storage panel](storage-panel.md)), **Agent**, **Docs**, the light/dark control, and the **Notifications** bell are here too, along with the account menu when you are signed in.
+The bar also identifies the version you are viewing: the branch, with the commit on hover. From an older version it shows **Past · View current**, which returns you to the current version. **Storage** (the drive icon; see [Storage panel](storage-panel.md)), **Agent**, **Docs**, the light/dark control, and the **Notifications** bell are here too. The Settings cog sits at the right end of the bar and moves into the account menu when you are signed in.
 
 ![The status bar counting one running and one queued step, with the activity panel open on its Running and Queued groups; the queued step waits for Resources.](screenshots/light/status-bar.png)
 

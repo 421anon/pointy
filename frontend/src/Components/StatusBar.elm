@@ -484,16 +484,6 @@ viewIndependentControls model =
             , Html.span [] [ Html.text "Docs" ]
             ]
         , Html.button
-            [ class "status-bar__control status-bar__settings"
-            , type_ "button"
-            , Events.onClick Actions.openSettings
-            , title "Settings"
-            , attribute "aria-label" "Settings"
-            ]
-            [ iconCustom False "settings" [ attribute "aria-hidden" "true" ]
-            , Html.span [] [ Html.text "Settings" ]
-            ]
-        , Html.button
             [ class "status-bar__control status-bar__theme"
             , type_ "button"
             , Events.onClick Actions.toggleTheme
@@ -512,7 +502,25 @@ viewIndependentControls model =
                 ]
             ]
         , viewUserMenu model
+        , viewStandaloneSettings model
         ]
+
+
+viewStandaloneSettings : Model -> Html (Flow Model ())
+viewStandaloneSettings model =
+    case Model.getTokenSession model of
+        Just _ ->
+            Html.nothing
+
+        Nothing ->
+            Html.button
+                [ class "status-bar__control status-bar__settings"
+                , type_ "button"
+                , Events.onClick Actions.openSettings
+                , title "Settings"
+                , attribute "aria-label" "Settings"
+                ]
+                [ iconCustom False "settings" [ attribute "aria-hidden" "true" ] ]
 
 
 viewToastHistory : Model -> Html (Flow Model ())
@@ -577,6 +585,14 @@ viewUserMenu model =
                     [ Html.div [ class "status-bar__user-identity" ]
                         [ Html.strong [] [ Html.text user ]
                         , Html.span [] [ Html.text session.account ]
+                        ]
+                    , Html.button
+                        [ class "listing-menu-item"
+                        , type_ "button"
+                        , Events.onClick (Actions.hidePopover "status-bar-user-menu" |> Flow.seq Actions.openSettings)
+                        ]
+                        [ iconCustom False "settings" [ attribute "aria-hidden" "true" ]
+                        , Html.text "Settings"
                         ]
                     , Html.form [ method "post", action "/token-logout" ]
                         [ Html.button [ class "listing-menu-item", type_ "submit" ]
