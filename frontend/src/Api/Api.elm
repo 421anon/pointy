@@ -603,7 +603,7 @@ fetchSettings =
             }
 
 
-saveSettings : Model.Core.LoadedSettings -> Flow s (Result Http.Error Bool)
+saveSettings : Model.Core.LoadedSettings -> Flow s (Result Http.Error ())
 saveSettings settings =
     Flow.lift <|
         Http.request
@@ -611,7 +611,7 @@ saveSettings settings =
             , headers = []
             , url = "/backend/settings"
             , body = Http.jsonBody (Json.Encode.object [ ( "version", Json.Encode.string settings.version ), ( "values", ConfigForm.encode settings.form ) ])
-            , expect = Http.expectStringResponse identity (jsonResponse (Json.Decode.field "restart" Json.Decode.bool))
+            , expect = Http.expectStringResponse identity (stringResponse (always ()))
             , timeout = Nothing
             , tracker = Nothing
             }

@@ -24,7 +24,7 @@ These routes identify the caller; they do not make the API per-user, and a calle
 
 ### Settings
 
-`GET /settings` returns `{ "form": [...], "values": {...}, "version": "..." }`: the fields the settings panel shows and their current values. `PUT /settings` with `{ "version": "...", "values": {...} }` saves them and answers `{ "restart": false }`, or `true` when the backend restarts to apply them; a refused save is a **400** whose body is the reason. Without `POINTY_SETTINGS_COMMAND` the values are the `[[providers]]`, `[models.*]`, and `[search]` sections, written to the settings file; with it, both routes pass through to the command.
+`GET /settings` returns `{ "form": [...], "values": {...}, "version": "..." }`: the fields the settings panel shows and their current values. `PUT /settings` with `{ "version": "...", "values": {...} }` saves them and answers with an empty body; the backend re-reads these sections when it uses them, so no restart follows. A refused save is a **400** whose body is the reason. Without `POINTY_SETTINGS_COMMAND` the values are the `[[providers]]`, `[models.*]`, and `[search]` sections, written to the settings file; with it, both routes pass through to the command.
 
 ### Cross-origin clients
 

@@ -122,7 +122,7 @@ server =
         :<|> chatSearchHandler
         :<|> (\cookies -> liftHandler (tokenAuthHandler cookies))
         :<|> (\cookies -> liftHandler (tokenSessionHandler cookies))
-        :<|> (\cookies -> liftHandler (settingsHandler cookies) :<|> liftHandler . saveSettingsHandler cookies)
+        :<|> (liftHandler settingsHandler :<|> liftHandler . saveSettingsHandler)
         :<|> (\form -> liftHandler (tokenLoginHandler form))
         :<|> liftHandler tokenLogoutHandler
         :<|> (stepSearchInfoHandler :<|> (\commit request -> stepSearchHandler commit request))

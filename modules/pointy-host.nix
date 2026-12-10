@@ -273,10 +273,9 @@ in
         Executable that owns the settings panel's settings, exported as
         POINTY_SETTINGS_COMMAND. The backend runs `<command> get` to read
         `{ form, values, version }` from stdout, and `<command> put` with
-        `{ version, values }` on stdin to save them; `put` prints `{ restart }`.
-        Both get the signed-in session token in POINTY_SESSION_TOKEN. A non-zero
-        exit refuses the save with stdout, or stderr when stdout is empty, as the
-        reason. Null keeps the settings in `settings.toml` next to `config.toml`.
+        `{ version, values }` on stdin to save them. A non-zero exit refuses the
+        save with stdout, or stderr when stdout is empty, as the reason. Null
+        keeps the settings in `settings.toml` next to `config.toml`.
       '';
       example = "/run/current-system/sw/bin/pointy-settings";
     };

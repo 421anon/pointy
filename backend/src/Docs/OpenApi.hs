@@ -237,7 +237,7 @@ instance ToSchema SettingsDocument where
         pure . NamedSchema (Just "SettingsDocument") $
             mempty
                 & type_ ?~ OpenApiObject
-                & description ?~ "Settings as { form, values, version } from GET, { version, values } for PUT, and { restart } from PUT."
+                & description ?~ "Settings as { form, values, version } from GET and { version, values } for PUT."
 
 instance ToSchema ApplyRequest where
     declareNamedSchema _ =

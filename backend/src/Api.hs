@@ -603,12 +603,11 @@ type TokenSessionEndpoint =
 
 type SettingsEndpoint =
     "settings"
-        :> Header "Cookie" Text
         :> ( Description "Returns the editable settings as { form, values, version }: form lists the fields, values holds their current values. With POINTY_SETTINGS_COMMAND the command's `get` output is returned as is; otherwise the values are the [[providers]], [models.*] and [search] sections in effect."
                 :> Get '[JSON] SettingsDocument
-                :<|> Description "Saves { version, values }. With POINTY_SETTINGS_COMMAND the body goes to the command's `put` on stdin, with the session token in POINTY_SESSION_TOKEN, and its output is returned as is. Otherwise the values are checked like config.toml and written to the settings file next to it, which then overrides those sections. Returns { restart } telling whether the backend restarts to apply them; 400 carries the reason a save was refused."
+                :<|> Description "Saves { version, values }. With POINTY_SETTINGS_COMMAND the body goes to the command's `put` on stdin. Otherwise the values are checked like config.toml and written to the settings file next to it, which then overrides those sections. The sections are re-read when used, so no restart follows; 400 carries the reason a save was refused."
                 :> ReqBody '[JSON] SettingsDocument
-                :> Put '[JSON] SettingsDocument
+                :> Put '[JSON] NoContent
            )
 
 type TokenLogin =

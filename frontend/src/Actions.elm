@@ -37,7 +37,6 @@ import Model.Selection as Selection
 import Model.Shadow exposing (Field, StepArgValue(..), Widget(..))
 import Model.TableSpec as TableSpec exposing (StepSpec, TableSpec)
 import Ports
-import Process
 import Route exposing (Route)
 import Scroll
 import Set exposing (Set)
@@ -3906,33 +3905,9 @@ saveSettings settings =
     Flow.setAll settingsError Nothing
         |> Flow.seq (Api.saveSettings settings)
         |> FlowError.foldResult
-            (\restart ->
-                if restart then
-                    reloadAfterRestart 0 False
-
-                else
-                    Flow.lift Nav.reload
-            )
+            (\() -> Flow.lift Nav.reload)
             (Flow.setAll settingsError << Just << Http.errorMessage)
         |> Flow.locking settingsSaving
-
-
-reloadAfterRestart : Int -> Bool -> Flow Model ()
-reloadAfterRestart attempt restarted =
-    Flow.performTask (Process.sleep 200)
-        |> Flow.seq Api.fetchCommitHash
-        |> Flow.andThen
-            (\answer ->
-                case ( answer, restarted || attempt >= 40 ) of
-                    ( Ok _, True ) ->
-                        Flow.lift Nav.reload
-
-                    ( Ok _, False ) ->
-                        reloadAfterRestart (attempt + 1) False
-
-                    ( Err _, _ ) ->
-                        reloadAfterRestart (attempt + 1) True
-            )
 
 
 toggleTheme : Flow Model ()

@@ -23,12 +23,12 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
 import qualified Data.Vector as Vector
-import Servant (Handler, ServerError (..), err400, err500, throwError)
+import Servant (Handler, NoContent (..), ServerError (..), err400, err500, throwError)
 import System.Directory (renameFile)
-import System.Environment (getEnvironment, lookupEnv)
+import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((<.>))
-import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode)
+import System.Process (proc, readCreateProcessWithExitCode)
 import qualified Toml
 import Toml.Type.AnyValue (AnyValue (..))
 import Toml.Type.Key (Key (..), Piece (..))
@@ -36,30 +36,27 @@ import Toml.Type.PrefixTree (PrefixTree (..))
 import Toml.Type.Printer (prettyKey)
 import Toml.Type.TOML (TOML (..), insertKeyAnyVal, insertTable, insertTableArrays)
 import qualified Toml.Type.Value as TomlValue
-import Web.Cookie (parseCookies)
 
 import Config (Settings, configProblems, configSettings, loadConfig, readConfigFile, resolveConfigPath, resolveSettingsPath, settingsCodec, withSettings)
 
 newtype SettingsDocument = SettingsDocument Value
     deriving newtype (FromJSON, ToJSON)
 
-settingsHandler :: Maybe Text -> Handler SettingsDocument
-settingsHandler cookies =
-    fmap SettingsDocument $
-        liftIO settingsCommand >>= \command -> case command of
-            Just program -> runSettingsCommand program "get" cookies ""
-            Nothing -> do
-                config <- liftIO (resolveConfigPath >>= loadConfig)
-                pure (object ["form" .= standaloneForm, "values" .= settingsValues (configSettings config), "version" .= ("" :: Text)])
+settingsHandler :: Handler SettingsDocument
+settingsHandler =
+    liftIO settingsCommand >>= \command -> case command of
+        Just program -> runSettingsCommand program "get" "" >>= either (\problem -> throwError err500{errBody = BL8.pack problem}) (pure . SettingsDocument) . eitherDecodeStrict' . TE.encodeUtf8 . T.pack
+        Nothing -> do
+            config <- liftIO (resolveConfigPath >>= loadConfig)
+            pure (SettingsDocument (object ["form" .= standaloneForm, "values" .= settingsValues (configSettings config), "version" .= ("" :: Text)]))
 
-saveSettingsHandler :: Maybe Text -> SettingsDocument -> Handler SettingsDocument
-saveSettingsHandler cookies (SettingsDocument request) =
-    fmap SettingsDocument $
-        liftIO settingsCommand >>= \command -> case command of
-            Just program -> runSettingsCommand program "put" cookies (BL8.unpack (encode request))
-            Nothing -> saveStandalone request
+saveSettingsHandler :: SettingsDocument -> Handler NoContent
+saveSettingsHandler (SettingsDocument request) =
+    NoContent <$ (liftIO settingsCommand >>= \command -> case command of
+        Just program -> () <$ runSettingsCommand program "put" (BL8.unpack (encode request))
+        Nothing -> saveStandalone request)
 
-saveStandalone :: Value -> Handler Value
+saveStandalone :: Value -> Handler ()
 saveStandalone request = do
     values <- case request of
         Object fields | Just (Object current) <- KeyMap.lookup "values" fields -> pure current
@@ -74,7 +71,6 @@ saveStandalone request = do
             liftIO $ do
                 TIO.writeFile (path <.> "new") (Toml.encode settingsCodec settings)
                 renameFile (path <.> "new") path
-            pure (object ["restart" .= False])
   where
     rejectWith message = throwError err400{errBody = BL8.pack message}
 
@@ -93,18 +89,12 @@ settingsFromValues = either (Left . intercalate "\n" . map describe) Right . Tom
 settingsCommand :: IO (Maybe FilePath)
 settingsCommand = (>>= \command -> if null command then Nothing else Just command) <$> lookupEnv "POINTY_SETTINGS_COMMAND"
 
-runSettingsCommand :: FilePath -> String -> Maybe Text -> String -> Handler Value
-runSettingsCommand program action cookies input = do
-    environment <- liftIO getEnvironment
-    let token = maybe "" (T.unpack . TE.decodeUtf8) (lookup "pointy-session" . parseCookies . TE.encodeUtf8 =<< cookies)
-    result <-
-        liftIO
-            ( try (readCreateProcessWithExitCode (proc program [action]){env = Just (("POINTY_SESSION_TOKEN", token) : environment)} input) ::
-                IO (Either IOException (ExitCode, String, String))
-            )
+runSettingsCommand :: FilePath -> String -> String -> Handler String
+runSettingsCommand program action input = do
+    result <- liftIO (try (readCreateProcessWithExitCode (proc program [action]) input) :: IO (Either IOException (ExitCode, String, String)))
     case result of
         Left problem -> throwError err500{errBody = BL8.pack (show problem)}
-        Right (ExitSuccess, out, _) -> either (\problem -> throwError err500{errBody = BL8.pack problem}) pure (eitherDecodeStrict' (TE.encodeUtf8 (T.pack out)))
+        Right (ExitSuccess, out, _) -> pure out
         Right (ExitFailure code, out, err) ->
             throwError err400{errBody = BL8.pack (fromMaybe ("settings command exited with code " ++ show code) (firstNonBlank [out, err]))}
   where
