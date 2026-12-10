@@ -3893,16 +3893,27 @@ settingsDialogId =
 
 openSettings : Flow Model ()
 openSettings =
-    reloadSettings
+    clearSettings
         |> Flow.seq (openDialog settingsDialogId)
+        |> Flow.seq loadSettings
 
 
 reloadSettings : Flow Model ()
 reloadSettings =
+    clearSettings
+        |> Flow.seq loadSettings
+
+
+clearSettings : Flow Model ()
+clearSettings =
     Flow.setAll settingsError Nothing
         |> Flow.seq (Flow.setAll settingsConflict False)
         |> Flow.seq (Flow.setAll settingsLoaded (Loading Nothing))
-        |> Flow.seq Api.fetchSettings
+
+
+loadSettings : Flow Model ()
+loadSettings =
+    Api.fetchSettings
         |> Flow.andThen (Flow.setAll settingsLoaded << ApiData.fromResult)
 
 
