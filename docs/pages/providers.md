@@ -21,9 +21,13 @@ The backend rewrites Pi's `models.json` and `settings.json` from these settings 
 
 ## Editing settings in Pointy
 
-**Settings** (the cog at the right end of the status bar, or in the account menu when signed in) opens a form for the user repository's `url` and `branch`, `providers`, `models.coder`, `models.answerer`, `models.router`, and `search`, grouped into collapsible sections; optional sections switch on and off in their heading. Each provider row shows the environment variable its API key comes from and whether that variable is set; the key itself is never shown or edited. Saving checks the values the way startup does and shows the reason when it refuses them. If someone saved first, the save is refused as stale with a **409**: your edits stay in the form, and **Reload settings** fetches the current values, discarding yours. After a successful save the page reloads; these settings are re-read when used, so no restart is needed, and a changed repository `url` applies on the next repository access without a restart. Without `POINTY_SETTINGS_COMMAND` the backend writes `settings.json` next to `config.json`, whose `providers`, `models`, `search`, and `user-repo.url` and `user-repo.branch` it replaces when present; `keyfile` always stays in `config.json`. With `services.pointy-backend.settingsCommand`, the form and its values come from that command instead; the form stays Pointy's own, the command may hide fields through `omitPaths`, and saving hands the values to it.
+Use [Settings](settings.md) to choose providers for the notebook's chats and searches. The **API key** line on a saved provider names the backend environment variable and says whether it was set when the form opened. It does not expose the key or test whether the provider accepts it.
 
-The standalone Settings panel changes the operator configuration of the instance. Put it behind authentication, such as the token-auth vhost or another authenticating proxy, and keep the backend on loopback; see [Login gate](login.md#login-gate).
+If you manage providers through the standalone panel, provision their keys under the default variable names described above. A panel save writes the provider rows without `api-key-env`, so a previously configured custom variable name no longer applies.
+
+By default, saving writes a [settings file](config.md#settings-file) rather than changing `config.json`. A host can delegate reads and saves to `services.pointy-backend.settingsCommand` and hide fields it manages itself. Pointy supplies the form and checks the submitted values in either case.
+
+On a standalone instance, anyone with access to Settings can change the notebook repository and the endpoints that receive chat messages and search requests. Restrict access to people trusted to make those choices. Put the backend behind an authenticating proxy and keep it on loopback; see [Login](login.md#login-gate).
 
 ## Routing messages to the answerer
 

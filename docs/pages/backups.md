@@ -14,6 +14,7 @@ Git preserves definitions, not all the data. A useful backup covers:
 - Whatever your cold storage provider keeps, if cold storage is configured. Pointy only asks it for status and onloads; it does not hold those bytes.
 - GC-root state under `/home/backend/.local/state/pointy/gc-roots/`, restored together with its store targets and Nix registrations; its `derivations/` subdirectory is transient.
 - Runtime configuration, deploy keys, and provider secrets: `/home/backend/config.json`, `/home/backend/agent-env` (a symlink when `agentEnvFile` is set), `/home/backend/.ssh/known_hosts`, and your NixOS configuration, stored with appropriate access protection.
+- Any [settings file](config.md#settings-file) in use: `settings.json` beside the backend config by default, or the file named by `POINTY_SETTINGS_PATH`. Without it, the instance falls back to the repository, provider, model, and search settings in `config.json`. If a command manages settings, back up the configuration it writes.
 
 The diff reports under `/home/backend/.local/state/pointy/diff-reports/`, the certificate store under `/home/backend/.local/state/pointy/certificates/`, the embedding caches under `/home/backend/.local/state/pointy/embeddings/` and `/home/backend/.local/state/pointy/chat-embeddings/`, the storage history cache at `/home/backend/.local/state/pointy/storage/evaluations.bin`, and `/home/backend/.pi` can be regenerated; they are not substitutes for the inputs above. Preserve Nix logs too if you need historical failure diagnostics.
 
