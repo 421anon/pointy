@@ -42,6 +42,7 @@ const PAGE_GROUPS = [
       "agent",
       "changesets",
       "chats",
+      "settings",
     ],
   },
   {

@@ -28,7 +28,7 @@ Use **Copy link to chat** to return to a conversation or send it to a colleague.
 
 ### Searching chats
 
-The **Search chats** box at the top of the chat history finds chats by title, ranked as you type with the matched letters highlighted, the same way the [step search box](search.md) does; archived chats are included but ranked lower. If your administrator configured semantic search, a **Related** section lists chats whose conversation (your messages and the agent's replies) is about what you typed, marked **Relevance N%** or **Similarity N%**. Press Enter to open the top result and Escape to clear the search.
+The **Search chats** box at the top of the chat history finds chats by title, ranked as you type with the matched letters highlighted, the same way the [step search box](search.md) does; archived chats are included but ranked lower. When [semantic search is enabled](settings.md#enabling-related-results), a **Related** section lists chats whose conversation (your messages and the agent's replies) is about what you typed, marked **Relevance N%** or **Similarity N%**. Press Enter to open the top result and Escape to clear the search.
 
 ### Archiving and deleting
 

@@ -59,6 +59,7 @@ The frontend and backend are self-hosted. A NixOS module is provided for easy se
 - [Outputs](outputs.md) and [Storage panel](storage-panel.md): browse, preview, and compare outputs and source files, and freeze, rewarm, or delete old revisions.
 - [Reviews](reviews.md) and [Sharing](sharing.md): lock and compare reviewed results, and create commit-pinned read-only links.
 - [Agent](agent.md), [Changesets](changesets.md), and [Chats](chats.md): ask the built-in agent to set up or investigate an analysis, review or auto-apply its edits, and manage chat history.
+- [Settings](settings.md): choose the notebook repository and branch, connect model providers, and configure agent chats and related search results.
 
 ### Hosting and configuring workflows
 
