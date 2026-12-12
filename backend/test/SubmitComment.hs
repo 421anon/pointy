@@ -24,7 +24,7 @@ main = withSystemTempDirectory "submit-comment" $ \dir -> do
     writeFile configPath "{\"user-repo\": {\"url\": \"git@example.invalid:repo\", \"keyfile\": \"/dev/null\", \"branch\": \"main\"}}"
     setEnv "POINTY_CONFIG_PATH" configPath
     requests <- newIORef []
-    void $ recording requests $ submitJob requirements key (encodeJobComment comment) ["true"]
+    void $ recording requests $ submitJob requirements key (encodeJobComment comment) False ["true"]
     submitted <- readIORef requests
     assertEqual "submissions" 1 (length submitted)
     forM_ submitted $ \request -> do

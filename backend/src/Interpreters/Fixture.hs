@@ -148,6 +148,7 @@ runStoreReleaseFixture = interpret $ \_ -> \case
     StoreReleaseHoldStream _ -> pure (Right ())
     StoreReleaseSettleJobs _ -> pure (Right ())
     StoreReleaseSettleUpload _ -> pure (Right ())
+    StoreReleasePublish _ -> pure (Right ())
 
 jsonBytes :: A.Value -> BS.ByteString
 jsonBytes = LBS.toStrict . A.encode

@@ -524,6 +524,27 @@ test-suite submit-comment
   hs-source-dirs:   test
   default-language: Haskell2010
 
+test-suite scheduler
+  import:           warnings
+  type:             exitcode-stdio-1.0
+  main-is:          SchedulerTest.hs
+  build-depends:
+    , aeson
+    , backend
+    , base
+    , bytestring
+    , containers
+    , directory
+    , effectful
+    , filepath
+    , mtl
+    , process
+    , temporary
+    , text
+
+  hs-source-dirs:   test
+  default-language: Haskell2010
+
 test-suite events
   import:           warnings
   type:             exitcode-stdio-1.0

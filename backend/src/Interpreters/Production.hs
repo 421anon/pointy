@@ -28,7 +28,7 @@ import Effectful.Dispatch.Dynamic (interpret)
 import Effects (AppEffects, ColdStorage (..), Eval (..), Inference (..), LogStamp (..), Nix (..), Slurm (..), SlurmQuery (..), StoreRelease (..), SubmitRequest (..), uniquePath)
 import Ingest (runIngest)
 import Network.HTTP.Types.URI (Query, parseQuery)
-import Processes (cli, cliBytes)
+import Processes (cli, cliBytes, cliWithEnvironment)
 import NixEvaluator (defaultNixEvaluator, evaluate, evaluateExpression, evaluateHistory, jsonAppliedExpression, jsonExpression, rawExpression)
 import ProviderHttp (embedRequest, judgeRequest)
 import System.Directory (doesFileExist, getFileSize, getModificationTime, renameFile)
@@ -184,7 +184,7 @@ queryParam key params = case lookup key params of
 runSlurmProduction :: (IOE :> es) => Eff (Slurm : es) a -> Eff es a
 runSlurmProduction = interpret $ \_ -> \case
     SubmitJob request -> do
-        (code, stdout, stderr) <- liftIO $ cli "sbatch" (submitArgs request)
+        (code, stdout, stderr) <- liftIO $ cliWithEnvironment [("POINTY_DERIVATION_PUBLISHED", "1") | submitDerivationPublished request] "sbatch" (submitArgs request)
         pure $ case code of
             ExitSuccess -> Right (takeWhile (/= ';') (takeWhile (/= '\n') stdout))
             ExitFailure _ -> Left ("sbatch failed (exit " ++ show code ++ "): " ++ stderr)
@@ -278,6 +278,11 @@ runStoreReleaseProduction = interpret $ \_ -> \case
         case command of
             Nothing -> pure (Left "store release is not configured")
             Just program -> runStoreRelease program (settleUploadArgs path)
+    StoreReleasePublish derivations -> liftIO $ do
+        command <- storeReleaseCommand
+        case command of
+            Nothing -> pure (Left "store release is not configured")
+            Just program -> runStoreRelease program ("publish" : map T.unpack derivations)
 
 storeReleaseCommand :: IO (Maybe FilePath)
 storeReleaseCommand = do

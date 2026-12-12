@@ -65,6 +65,7 @@ module Effects (
     releaseStorePaths,
     retryPendingReleases,
     retryPendingSettles,
+    publishDerivations,
     settleJobs,
     settleUpload,
     embedTexts,
@@ -157,6 +158,7 @@ data StoreRelease :: Effect where
     StoreReleaseHoldStream :: [Text] -> StoreRelease m (Either Text ())
     StoreReleaseSettleJobs :: [String] -> StoreRelease m (Either Text ())
     StoreReleaseSettleUpload :: Text -> StoreRelease m (Either Text ())
+    StoreReleasePublish :: [Text] -> StoreRelease m (Either Text ())
 
 type instance DispatchOf StoreRelease = Dynamic
 
@@ -171,6 +173,7 @@ data SubmitRequest = SubmitRequest
     , submitComment :: String
     , submitOptions :: [String]
     , submitCommand :: [String]
+    , submitDerivationPublished :: Bool
     }
 
 data SlurmQuery
@@ -428,6 +431,20 @@ storeReleaseConfigured = send StoreReleaseConfigured
 
 releaseStorePaths :: (StoreRelease :> es) => [Text] -> Eff es (Either Text ())
 releaseStorePaths = send . StoreReleasePaths
+
+publishDerivations :: (StoreRelease :> es, IOE :> es) => [FilePath] -> Eff es Bool
+publishDerivations [] = pure False
+publishDerivations derivations = do
+    configured <- storeReleaseConfigured
+    if not configured
+        then pure False
+        else do
+            result <- send (StoreReleasePublish (map T.pack derivations))
+            case result of
+                Right () -> pure True
+                Left message -> do
+                    liftIO $ putStrLn $ "Could not publish " ++ show (length derivations) ++ " build recipe(s); each job publishes its own: " ++ T.unpack message
+                    pure False
 
 settleJobs :: (StoreRelease :> es, IOE :> es) => [String] -> Eff es ()
 settleJobs ids = do

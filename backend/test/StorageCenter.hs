@@ -816,6 +816,7 @@ runReclaimRelease released configured = interpret $ \_ operation -> case operati
     StoreReleaseHoldStream _ -> pure (Right ())
     StoreReleaseSettleJobs _ -> pure (Right ())
     StoreReleaseSettleUpload _ -> pure (Right ())
+    StoreReleasePublish _ -> pure (Right ())
 
 checkLiveOutputs :: IO ()
 checkLiveOutputs = do
@@ -1097,6 +1098,7 @@ runStoreReleaseOutcome released configured outcome = interpret $ \_ operation ->
     StoreReleaseHoldStream _ -> pure outcome
     StoreReleaseSettleJobs _ -> pure outcome
     StoreReleaseSettleUpload _ -> pure outcome
+    StoreReleasePublish _ -> pure outcome
 
 runStoreReleaseTest :: (IOE :> es) => IORef [FilePath] -> Bool -> Either Text () -> Eff (StoreRelease : es) a -> Eff es a
 runStoreReleaseTest holds configured holdResult = interpret $ \_ operation -> case operation of
@@ -1110,6 +1112,7 @@ runStoreReleaseTest holds configured holdResult = interpret $ \_ operation -> ca
         pure holdResult
     StoreReleaseSettleJobs _ -> pure (Right ())
     StoreReleaseSettleUpload _ -> pure (Right ())
+    StoreReleasePublish _ -> pure (Right ())
 
 runNixRootTest :: (IOE :> es) => IORef [FilePath] -> Eff (Nix : es) a -> Eff es a
 runNixRootTest roots = interpret $ \_ operation -> case operation of

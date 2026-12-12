@@ -69,11 +69,12 @@ data SlurmConfig = SlurmConfig
     , slurmTimeLimit :: Maybe Text
     , slurmExtra :: [Text]
     , slurmEnforcement :: Text
+    , slurmMaxRunningBuilds :: Int
     }
     deriving (Show)
 
 defaultSlurmConfig :: SlurmConfig
-defaultSlurmConfig = SlurmConfig "" Nothing Nothing [] "scheduler"
+defaultSlurmConfig = SlurmConfig "" Nothing Nothing [] "scheduler" 64
 
 instance FromJSON SlurmConfig where
     parseJSON = withObject "slurm" $ \fields -> do
@@ -82,7 +83,8 @@ instance FromJSON SlurmConfig where
         timeLimit <- fields .:? "time-limit"
         extra <- fields .:? "extra" .!= []
         enforcement <- fields .:? "enforcement" .!= ""
-        pure (SlurmConfig partition account timeLimit extra (if T.null enforcement then "scheduler" else enforcement))
+        maxRunningBuilds <- fields .:? "max-running-builds" .!= 64
+        pure (SlurmConfig partition account timeLimit extra (if T.null enforcement then "scheduler" else enforcement) maxRunningBuilds)
 
 data AgentConfig = AgentConfig
     { agentSboxCommand :: FilePath

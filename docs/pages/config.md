@@ -22,7 +22,8 @@ The current configuration format is:
     "account": "",
     "time-limit": "",
     "extra": [],
-    "enforcement": "scheduler"
+    "enforcement": "scheduler",
+    "max-running-builds": 64
   },
   "agent": {
     "sbox-command": "sbox",
@@ -105,6 +106,7 @@ The optional `slurm` object controls how the backend submits build jobs:
 - `time-limit`: passed as `--time` when non-empty; empty uses Slurm's default time policy.
 - `extra`: appends raw `sbatch` flags after the computed flags; a later duplicate flag wins.
 - `enforcement`: sets the Slurm resource-enforcement mode. `"scheduler"` (the default) passes `--mem` and `--cpus-per-task` to `sbatch`. `"metadata-only"` omits those two flags but still exports the requirements as `POINTY_REQ_CPU`, `POINTY_REQ_RAM`, `POINTY_REQ_IOR`, and `POINTY_REQ_IOW` in the job environment, like `"scheduler"` does. I/O requirements are never enforced, and any other value behaves as `"scheduler"`.
+- `max-running-builds`: the most build jobs the backend keeps submitted at once, default 64; values below 1 count as 1. See [Dependencies and certificates](builds.md#dependencies-and-certificates).
 
 Evaluation memory is not configurable: each `nix repl` session is released when it has been idle above a fixed 2 GiB RSS threshold, and the next request starts a fresh session.
 
@@ -145,7 +147,7 @@ A failed `get`, invalid JSON or a non-object from `get`, or a command that canno
 | `POINTY_SCRATCH_DIR` | `services.pointy-backend.scratchDirectory` | Enables `/scratch*` and gives the agent tool sandbox a read-only bind. |
 | `POINTY_UPLOAD_DIR` | `services.pointy-backend.uploadDirectory` | Roots upload staging; when unset, the canonical system temporary directory. |
 | `POINTY_COLD_STORAGE_COMMAND` | `services.pointy-backend.coldStorage.command` | Cold storage provider executable; see [Storage](storage.md#provider-interface). |
-| `POINTY_STORE_RELEASE_COMMAND` | `services.pointy-backend.storeReleaseCommand` | Shared-store claim executable, run as `<command> hold <path>...` for the paths a run newly roots (an existing GC root is skipped unless its hold or release is pending or it was released) and once at startup for every current GC root target (in batches of at most 500 paths), `<command> release <path>...` for the durable released set, `<command> settle job <id>...` after a Slurm job finishes, and `<command> settle upload <store path>` after an ingest roots an upload. Set it for a shared lower store; when set, revision delete skips the cold provider, a failing release is logged instead of failing the delete, and ingest roots uploads. See [Delete with a shared store](storage.md#storage-panel-and-deletion-lifecycle). |
+| `POINTY_STORE_RELEASE_COMMAND` | `services.pointy-backend.storeReleaseCommand` | Shared-store claim executable, run as `<command> hold <path>...` for the paths a run newly roots (an existing GC root is skipped unless its hold or release is pending or it was released) and once at startup for every current GC root target (in batches of at most 500 paths), `<command> release <path>...` for the durable released set, `<command> settle job <id>...` after a Slurm job finishes, `<command> settle upload <store path>` after an ingest roots an upload, and `<command> publish <derivation>...` once per scheduler pass for the build recipes it is about to submit. Set it for a shared lower store; when set, revision delete skips the cold provider, a failing release is logged instead of failing the delete, and ingest roots uploads. See [Delete with a shared store](storage.md#storage-panel-and-deletion-lifecycle). |
 | `POINTY_SETTINGS_COMMAND` | `services.pointy-backend.settingsCommand` | Executable that supplies the settings values and version and handles saves. See [Settings command](#settings-command). |
 | `POINTY_STORAGE_DISK_PATH` | `services.pointy-backend.storageDiskPath` | Path whose filesystem the Storage panel measures when `POINTY_STORAGE_CAPACITY_COMMAND` is unset; when this path is unset, the store directory. |
 | `POINTY_STORAGE_CAPACITY_COMMAND` | `services.pointy-backend.storageCapacityCommand` | Executable that reports the warm tier's capacity as one JSON object with a required `kind` and `totalBytes`, cached for up to 30 seconds; a quota may report `usedBytes` and otherwise uses the warm kept bytes, while a filesystem reports exactly one of `usedBytes` or `availableBytes`; when unset the panel measures the filesystem at `POINTY_STORAGE_DISK_PATH`. |

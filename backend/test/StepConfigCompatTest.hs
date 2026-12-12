@@ -143,7 +143,7 @@ testDefaultStepRequirements = do
 testZeroRamDefaultsTo1G :: IO ()
 testZeroRamDefaultsTo1G = do
     let req = StepRequirements{ram = "0", cpu = 1, ior = "0", iow = "0"}
-        slurm = SlurmConfig{slurmPartition = "pointy", slurmAccount = Nothing, slurmTimeLimit = Nothing, slurmExtra = [], slurmEnforcement = "full"}
+        slurm = SlurmConfig{slurmPartition = "pointy", slurmAccount = Nothing, slurmTimeLimit = Nothing, slurmExtra = [], slurmEnforcement = "full", slurmMaxRunningBuilds = 64}
         args = requirementSlurmArgs slurm req
     assertBool "effectiveRam maps 0 to 1G" (effectiveRam req == "1G")
     assertBool "slurm args pass --mem=1G instead of --mem=0" ("--mem=1G" `elem` args && not ("--mem=0" `elem` args))

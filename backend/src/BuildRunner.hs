@@ -209,8 +209,8 @@ splitOn sep = go []
 cancel :: (Slurm :> es) => BuildKey -> Eff es ()
 cancel (BuildKey key) = cancelJob key
 
-submitJob :: (Slurm :> es, IOE :> es) => StepRequirements -> BuildKey -> String -> [String] -> Eff es (Either String JobId)
-submitJob requirements (BuildKey key) comment command = do
+submitJob :: (Slurm :> es, IOE :> es) => StepRequirements -> BuildKey -> String -> Bool -> [String] -> Eff es (Either String JobId)
+submitJob requirements (BuildKey key) comment derivationPublished command = do
     slurm <- liftIO $ configSlurm <$> (resolveConfigPath >>= loadConfig)
     result <-
         Effects.submitJob
@@ -219,6 +219,7 @@ submitJob requirements (BuildKey key) comment command = do
                 , submitComment = comment
                 , submitOptions = requirementSlurmArgs slurm requirements ++ slurmArgs slurm
                 , submitCommand = command
+                , submitDerivationPublished = derivationPublished
                 }
     case result of
         Right stdout ->
