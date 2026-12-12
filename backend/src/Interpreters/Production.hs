@@ -200,14 +200,8 @@ runSlurmProduction = interpret $ \_ -> \case
 submitArgs :: SubmitRequest -> [String]
 submitArgs request =
     ["--parsable", "--job-name=" ++ submitJobName request, "--comment=" ++ submitComment request, "--output=/dev/null", "--error=/dev/null"]
-        ++ ["--wait" | submitWait request]
-        ++ dependencyArgs (submitDependencies request)
         ++ submitOptions request
         ++ ["--wrap=" ++ shellCommand (submitCommand request)]
-
-dependencyArgs :: [String] -> [String]
-dependencyArgs [] = []
-dependencyArgs jobIds = ["--dependency=afterok:" ++ intercalate ":" jobIds, "--kill-on-invalid-dep=yes"]
 
 slurmQueryProgram :: SlurmQuery -> String
 slurmQueryProgram = \case

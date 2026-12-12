@@ -5,7 +5,7 @@
 
 module Main (main) where
 
-import BuildRunner (BuildKey, JobComment (..), StepRequirements (..), buildKeyForOutPath, decodeJobComment, encodeJobComment, submitAndWait, submitJob)
+import BuildRunner (BuildKey, JobComment (..), StepRequirements (..), buildKeyForOutPath, decodeJobComment, encodeJobComment, submitJob)
 import Control.Monad (forM_, unless, void)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.List (isPrefixOf, stripPrefix)
@@ -24,10 +24,9 @@ main = withSystemTempDirectory "submit-comment" $ \dir -> do
     writeFile configPath "{\"user-repo\": {\"url\": \"git@example.invalid:repo\", \"keyfile\": \"/dev/null\", \"branch\": \"main\"}}"
     setEnv "POINTY_CONFIG_PATH" configPath
     requests <- newIORef []
-    void $ recording requests $ submitJob requirements key [] (encodeJobComment comment) ["true"]
-    void $ recording requests $ submitAndWait requirements key (encodeJobComment comment) ["true"]
+    void $ recording requests $ submitJob requirements key (encodeJobComment comment) ["true"]
     submitted <- readIORef requests
-    assertEqual "submissions" 2 (length submitted)
+    assertEqual "submissions" 1 (length submitted)
     forM_ submitted $ \request -> do
         assertEqual "comment kept by sbatch" (Just comment) (decodeJobComment =<< keptComment (submitArgs request))
         assertEqual

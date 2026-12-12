@@ -16,6 +16,7 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import Fixture.Document (FixtureAgent (..), FixtureDocument (..), loadDocument)
 import Fixture.Server (fixtureApp)
+import Handlers.RunStep (startSchedulerLoop)
 import Interpreters.Fixture (newFixtureStateAtHead, resetFixture, runFixture, startFixtureWatcher)
 import Processes (cli)
 import System.Directory (createDirectoryIfMissing, getPermissions, removeDirectoryRecursive, removeFile, setCurrentDirectory, setOwnerExecutable, setPermissions)
@@ -114,7 +115,7 @@ run options = do
         (fixtureApp state (optionFrontend options) reset)
         "127.0.0.1"
         (optionPort options)
-        (putStrLn "Fixture server listening." >> startFixtureWatcher state)
+        (putStrLn "Fixture server listening." >> startFixtureWatcher state >> startSchedulerLoop)
 
 writeConfig :: FilePath -> FilePath -> FilePath -> T.Text -> Maybe FixtureAgent -> FilePath -> FilePath -> FilePath -> IO ()
 writeConfig configPath origin keyfile branch mAgent sandboxCommand runnerCommand planPath =

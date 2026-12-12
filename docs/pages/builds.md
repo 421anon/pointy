@@ -20,8 +20,8 @@ Snapshots are authoritative:
 
 - A tracked job missing from a snapshot is rechecked with one targeted `squeue` query before its completion waiters are woken, so a job ending around waiter registration cannot be missed and a stale snapshot cannot complete a just-submitted job.
 - Brokers may include bounded `terminalJobs` hints (`{"id","name","state","exitCode"}`) for jobs whose terminal event arrived while `squeue` still reports `COMPLETING`. A hint ends only a waiter registered against that exact accepted Slurm job id, never a newer retry with the same name; recent hints are cached so late waiters still observe them.
-- On startup, one query restores running `kind: step` jobs whose JSON comment, name, and commit match, plus running `kind: extras` jobs with a valid comment. Jobs without a usable comment or with another kind are skipped and their derivation roots swept.
-- There is no periodic reconciler. If the watcher exits or stops sending heartbeats, the cluster is marked unavailable and the watcher reconnects with bounded backoff; the fresh snapshot on every connection resynchronizes job progress and completions.
+- On startup, one query adopts listed `kind: step` jobs whose JSON comment, name, and commit match, plus `kind: extras` jobs with a valid comment, so their completion is settled as if this process had submitted them. Jobs without a usable comment or with another kind are skipped and their derivation roots swept. Runs still in progress at shutdown are listed in `~/.local/state/pointy/scheduled-runs.json` and start again, so their unsubmitted steps are still built.
+- Nothing polls Slurm on a timer. If the watcher exits or stops sending heartbeats, the cluster is marked unavailable and the watcher reconnects with bounded backoff; the fresh snapshot on every connection resynchronizes job progress and completions.
 
 ### Termination reasons
 
@@ -33,7 +33,7 @@ The activity bar shows **Starting**, **Queued**, **Running**, and **Saving resul
 
 ### Dependencies and certificates
 
-Running a step expands its complete transitive step-reference graph. Pointy submits one Slurm job for each unbuilt step in dependency order, or reuses the step's valid build target and in-flight jobs with the same name. Dependent jobs are connected with `--dependency=afterok:` over every enqueued dependency and `--kill-on-invalid-dep=yes`; a dependent is not submitted when one of its prerequisites cannot be evaluated or scheduled, and the stream reports `dependency step(s) [<ids>] could not be scheduled`.
+Running a step expands its complete transitive step-reference graph and hands it to one scheduler loop shared by every run. Each pass reads which certificates and outputs are valid and which build jobs this process has in flight, then submits a Slurm job for every unbuilt step whose dependencies are all certified. Jobs carry no Slurm dependencies; a dependent is submitted only after its dependencies' certificates exist, so no job can start while a build it reads is still running. A pass runs when a run is requested, when a tracked job ends, and when an extras build is requested. Two runs that share a step share its job. A step is not submitted when one of its dependencies failed to evaluate, submit, or build, and the stream reports `dependency step(s) [<ids>] did not build`.
 
 On a revision whose stdlib publishes `pointy.schemaVersion`, the build target is the step's certificate (`#pointy.steps.<id>.certificate`) rather than its output. A step whose output is already valid but whose certificate is not is reported as `built-not-certified` and still gets a certificate build; a certificate whose log shows a failure is reported as `certification-failed`.
 

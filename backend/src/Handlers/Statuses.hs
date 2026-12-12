@@ -18,21 +18,19 @@ module Handlers.Statuses (
     forkBroadcastStatusForStepProjectsAtHead,
     forkWarmStepCertificate,
     forkReporting,
-    restoreRunningStatuses,
     trackBuild,
     projectContainsStep,
 ) where
 
 import BuildLog (StepStore, resolveStatusesBatched)
-import BuildRunner (BuildKey (..), buildKeyForOutPath, waitForCompletion)
 import BuildStatus (StepPaths (..), checkStatus, markBuiltOutputs, partitionImmediateStatuses, resolveStatuses, resolveStepStatus)
 import Bus (broadcastSnapshot)
-import Certificates (ProjectDef (..), cachedProjectDefinitions, getProjectCertificates, getStepCertificate, isCertificateBuilding, rawStatusesFor, runningJobIdsByName)
+import Certificates (ProjectDef (..), cachedProjectDefinitions, getProjectCertificates, getStepCertificate, rawStatusesFor)
 import ClusterBus (beginBuild, endBuild)
 import Control.Concurrent (forkIO)
 import Control.Concurrent.Async (mapConcurrently)
 import Control.Exception (SomeException)
-import Control.Monad (filterM, forM_, void, when)
+import Control.Monad (forM_, void, when)
 import Control.Monad.Except (runExceptT)
 
 import Control.Monad.IO.Class (liftIO)
@@ -40,13 +38,11 @@ import Control.Monad.Trans.Class (lift)
 import Data.Either (fromRight)
 import Data.Map (Map)
 import qualified Data.Map as Map
-import Data.Set (Set)
 import Data.Text (Text, pack, unpack)
-import qualified Data.Set as Set
 import EffectRunner (runAppEffects)
 import Effectful (Eff, IOE, Limit (Unlimited), Persistence (Persistent), UnliftStrategy (ConcUnlift), (:>), withEffToIO)
 import Effectful.Exception (bracket_, catch, try)
-import Effects (App, AppEffects, Nix, pathPresent)
+import Effects (App, AppEffects, Nix)
 import RunLedger (recordedStepStatus)
 import UserRepo (ReadRepoContext (..), userRepoPath, withReadRepoTransaction)
 
@@ -240,49 +236,6 @@ warmStepCertificate sid targetCommit = do
 forkWarmStepCertificate :: Int -> Text -> IO ()
 forkWarmStepCertificate sid targetCommit =
     forkReporting ("Step warm for step " ++ show sid) (warmStepCertificate sid targetCommit)
-
-restoreRunningStatuses :: App es => Eff es ()
-restoreRunningStatuses = do
-    eHead <- withReadRepoTransaction $ \(ReadRepoContext _ hash) -> return (pack hash)
-    case eHead of
-        Left err -> liftIO $ putStrLn $ "restoreRunningStatuses: cannot read HEAD: " ++ err
-        Right targetCommit -> do
-            eProjects <-
-                withReadRepoTransaction $ \(ReadRepoContext repoPath _) -> do
-                    let ctx = ReadRepoContext repoPath (unpack targetCommit)
-                    Map.elems <$> cachedProjectDefinitions ctx
-            case eProjects of
-                Left err -> liftIO $ putStrLn $ "restoreRunningStatuses: transaction error: " ++ err
-                Right projects -> trackRunningBuilds targetCommit projects
-
-trackRunningBuilds :: App es => Text -> [ProjectDef] -> Eff es ()
-trackRunningBuilds targetCommit projects = do
-    runningJobs <- runningJobIdsByName
-    let runningKeys = Map.keysSet runningJobs
-    if Set.null runningKeys
-        then return ()
-        else do
-            candidates <- Map.unions <$> mapM (buildingCertificates targetCommit runningKeys) projects
-            uncertified <- filterM (fmap not . pathPresent . unpack . snd) (Map.toList candidates)
-            liftIO $
-                forM_ uncertified $ \(sid, certificate) ->
-                    forkReporting ("Restored build watch for step " ++ show sid) $ do
-                        let buildKey = buildKeyForOutPath (unpack certificate)
-                        trackBuild sid targetCommit $
-                            waitForCompletion buildKey (Map.findWithDefault [] (unBuildKey buildKey) runningJobs)
-
-buildingCertificates :: App es => Text -> Set String -> ProjectDef -> Eff es (Map Int Text)
-buildingCertificates targetCommit runningKeys project = do
-    result <-
-        getProjectCertificates pid targetCommit
-            `catch` \(err :: SomeException) -> return (Left (show err))
-    case result of
-        Left err -> do
-            liftIO $ putStrLn $ "restoreRunningStatuses: certificates unavailable for project " ++ show pid ++ ": " ++ err
-            return Map.empty
-        Right certificates -> return $ Map.filter (isCertificateBuilding runningKeys) (Map.map (pack . stepCertificate) certificates)
-  where
-    pid = projectDefId project
 
 projectContainsStep :: Int -> ProjectDef -> Bool
 projectContainsStep sid p = sid `elem` projectDefStepIds p

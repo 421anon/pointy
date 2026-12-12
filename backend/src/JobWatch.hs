@@ -3,6 +3,8 @@ module JobWatch (
     watchJob,
     unwatchJob,
     awaitJobEnded,
+    jobHasEnded,
+    endWatch,
     markJobsEnded,
     markJobNameEnded,
     markTerminalJobs,
@@ -54,7 +56,13 @@ unwatchJob :: String -> JobEnded -> IO ()
 unwatchJob _ ended = atomically $ modifyTVar' watches (Map.delete (endedWatchId ended))
 
 awaitJobEnded :: JobEnded -> IO ()
-awaitJobEnded ended = atomically $ readTVar (endedFlag ended) >>= check
+awaitJobEnded ended = atomically $ jobHasEnded ended >>= check
+
+jobHasEnded :: JobEnded -> STM Bool
+jobHasEnded = readTVar . endedFlag
+
+endWatch :: JobEnded -> IO ()
+endWatch = atomically . signal
 
 markJobsEnded :: [Int] -> IO ()
 markJobsEnded ids = atomically $ do

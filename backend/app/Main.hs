@@ -9,9 +9,8 @@ import Config (loadConfig, resolveConfigPath, warnMissingProviderKeys)
 import Control.Concurrent (forkIO)
 import Control.Monad.Except (runExceptT)
 import Effects (holdExistingGcRoots)
-import Handlers.RunStep (restoreJobsFromSlurm)
+import Handlers.RunStep (startScheduler)
 import Handlers.Storage (withPathMutationLock)
-import Handlers.Statuses (restoreRunningStatuses)
 import Interpreters.Production (runProduction)
 import RunLedger (initRunLedger)
 import SlurmWatch (startSlurmWatch)
@@ -57,15 +56,12 @@ main = do
         startSlurmWatch
         startStoreReleaseRetry
         _ <- forkIO $ do
-            putStrLn "Restoring slurm jobs..."
-            runProduction restoreJobsFromSlurm
-            putStrLn "Slurm jobs restored."
+            putStrLn "Starting the build scheduler..."
+            runProduction startScheduler
+            putStrLn "Build scheduler started."
             putStrLn "Retrying pending shared-store operations..."
             retryStoreReleasePending
             putStrLn "Pending shared-store operations retried."
-            putStrLn "Restoring running statuses..."
-            runProduction restoreRunningStatuses
-            putStrLn "Running statuses restored."
         _ <- forkIO holdGcRoots
         _ <- forkIO runReclaimer
         pure ()

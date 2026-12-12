@@ -13,19 +13,13 @@ module BuildRunner (
     SlurmJob (..),
     JobComment (..),
     buildKeyForOutPath,
-    SubmissionSlot,
-    withBuildSubmission,
-    submissionJobIds,
-    rememberSubmissionJobIds,
-    submitAndWait,
     submitJob,
-    queryJobIds,
     queryState,
     querySlurmJobs,
     parseSlurmJobLine,
     encodeJobComment,
     decodeJobComment,
-    waitForCompletion,
+    watchCompletion,
     cancel,
     isRunningState,
     runningJobNames,
@@ -36,30 +30,24 @@ module BuildRunner (
 
 import Compat (LegacyStepRequirements (..), clampZeroSlurmRamToMinimum, defaultStepRequirementsForLegacyKind)
 import Config (Config (..), SlurmConfig (..), loadConfig, resolveConfigPath)
-import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, putMVar, takeMVar)
-import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
-import Control.Monad (when)
+import Control.Monad (unless)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (FromJSON (..), ToJSON (..), decode, encode, object, withObject, (.:), (.=))
 import Data.Bits (xor)
 import qualified Data.ByteString.Lazy.Char8 as LBS
 import Data.Char (isAlphaNum, isDigit)
-import Data.List (isSuffixOf, nub, stripPrefix)
-import qualified Data.Map.Strict as Map
+import Data.List (isSuffixOf, stripPrefix)
 import Data.Maybe (fromMaybe, mapMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import Data.Word (Word64)
 import Effectful (Eff, IOE, (:>))
-import Effectful.Exception (bracket, finally)
 import Effects (Slurm, SlurmQuery (..), SubmitRequest (..), cancelJob, querySlurm)
 import JobOutcome (recordSubmittedJob)
-import JobWatch (awaitJobEnded, unwatchJob, watchJob)
+import JobWatch (JobEnded, endWatch, watchJob)
 import qualified Effects as Effects
 import Numeric (showHex)
 import System.Environment (lookupEnv)
-import System.Exit (ExitCode (..))
-import System.IO.Unsafe (unsafePerformIO)
 
 data StepRequirements = StepRequirements
     { ram :: T.Text
@@ -93,55 +81,6 @@ data BuildState = BRunning | BSucceeded | BFailed | BAbsent deriving (Eq, Show)
 newtype BuildKey = BuildKey {unBuildKey :: String} deriving (Eq, Ord, Show)
 
 newtype JobId = JobId {unJobId :: String} deriving (Eq, Show)
-
-data SubmissionSlot = SubmissionSlot
-    { submissionLock :: MVar ()
-    , submissionIds :: TVar [JobId]
-    , submissionWaiters :: TVar Int
-    }
-
-{-# NOINLINE submissionSlotsVar #-}
-submissionSlotsVar :: MVar (Map.Map BuildKey SubmissionSlot)
-submissionSlotsVar = unsafePerformIO (newMVar Map.empty)
-
-withBuildSubmission :: (IOE :> es) => BuildKey -> (SubmissionSlot -> Eff es a) -> Eff es a
-withBuildSubmission key action = do
-    slot <- liftIO (enterSubmission key)
-    action slot `finally` liftIO (leaveSubmission key slot)
-
-submissionJobIds :: SubmissionSlot -> IO [JobId]
-submissionJobIds slot = readTVarIO (submissionIds slot)
-
-rememberSubmissionJobIds :: SubmissionSlot -> [JobId] -> IO ()
-rememberSubmissionJobIds slot jobIds =
-    atomically $ modifyTVar' (submissionIds slot) (nub . (jobIds ++))
-
-enterSubmission :: BuildKey -> IO SubmissionSlot
-enterSubmission key = do
-    slot <-
-        modifyMVar submissionSlotsVar $ \slots -> case Map.lookup key slots of
-            Just slot -> do
-                atomically $ modifyTVar' (submissionWaiters slot) (+ 1)
-                pure (slots, slot)
-            Nothing -> do
-                slot <- SubmissionSlot <$> newMVar () <*> newTVarIO [] <*> newTVarIO 1
-                pure (Map.insert key slot slots, slot)
-    takeMVar (submissionLock slot)
-    pure slot
-
-leaveSubmission :: BuildKey -> SubmissionSlot -> IO ()
-leaveSubmission key slot = do
-    putMVar (submissionLock slot) ()
-    lastWaiter <- atomically $ do
-        remaining <- subtract 1 <$> readTVar (submissionWaiters slot)
-        writeTVar (submissionWaiters slot) remaining
-        pure (remaining == 0)
-    when lastWaiter $
-        modifyMVar_ submissionSlotsVar $ \slots -> case Map.lookup key slots of
-            Just current -> do
-                remaining <- readTVarIO (submissionWaiters current)
-                pure $ if remaining == 0 then Map.delete key slots else slots
-            Nothing -> pure slots
 
 data SlurmJob = SlurmJob
     { slurmJobId :: JobId
@@ -215,25 +154,6 @@ sanitizeJobNameChar c
     | c == '.' = c
     | otherwise = '-'
 
-submitAndWait :: (Slurm :> es, IOE :> es) => StepRequirements -> BuildKey -> String -> [String] -> Eff es (ExitCode, [JobId])
-submitAndWait requirements key comment command =
-    withBuildSubmission key $ \slot -> do
-        shared <- liftIO (submissionJobIds slot)
-        state <- queryState key
-        case state of
-            BSucceeded | null shared -> pure (ExitSuccess, [])
-            BFailed | null shared -> pure (ExitFailure 1, [])
-            _ -> do
-                queried <- queryJobIds key
-                let jobIds = nub (shared ++ queried)
-                if null jobIds
-                    then case state of
-                        BAbsent -> submitNewJob slot requirements key comment command
-                        _ -> pure (ExitSuccess, [])
-                    else do
-                        waitForCompletion key jobIds
-                        pure (ExitSuccess, jobIds)
-
 queryState :: (Slurm :> es) => BuildKey -> Eff es BuildState
 queryState (BuildKey key) = do
     result <- querySlurm (JobStatesByName key)
@@ -243,13 +163,6 @@ queryState (BuildKey key) = do
             | null (lines stdout) -> BAbsent
             | otherwise -> BRunning
         Left _ -> BAbsent
-
-queryJobIds :: (Slurm :> es) => BuildKey -> Eff es [JobId]
-queryJobIds (BuildKey key) = do
-    result <- querySlurm (JobIdsByName key)
-    pure $ case result of
-        Right stdout -> map JobId (filter (not . null) (lines stdout))
-        Left _ -> []
 
 querySlurmJobs :: (Slurm :> es) => Eff es [SlurmJob]
 querySlurmJobs = do
@@ -296,8 +209,8 @@ splitOn sep = go []
 cancel :: (Slurm :> es) => BuildKey -> Eff es ()
 cancel (BuildKey key) = cancelJob key
 
-submitNewJob :: (Slurm :> es, IOE :> es) => SubmissionSlot -> StepRequirements -> BuildKey -> String -> [String] -> Eff es (ExitCode, [JobId])
-submitNewJob slot requirements (BuildKey key) comment command = do
+submitJob :: (Slurm :> es, IOE :> es) => StepRequirements -> BuildKey -> String -> [String] -> Eff es (Either String JobId)
+submitJob requirements (BuildKey key) comment command = do
     slurm <- liftIO $ configSlurm <$> (resolveConfigPath >>= loadConfig)
     result <-
         Effects.submitJob
@@ -305,31 +218,7 @@ submitNewJob slot requirements (BuildKey key) comment command = do
                 { submitJobName = key
                 , submitComment = comment
                 , submitOptions = requirementSlurmArgs slurm requirements ++ slurmArgs slurm
-                , submitDependencies = []
                 , submitCommand = command
-                , submitWait = True
-                }
-    case result of
-        Right stdout -> do
-            let jobIds = maybe [] pure (parseJobId stdout)
-            liftIO $ do
-                mapM_ (recordSubmittedJob key . unJobId) jobIds
-                rememberSubmissionJobIds slot jobIds
-            pure (ExitSuccess, jobIds)
-        Left _ -> pure (ExitFailure 1, [])
-
-submitJob :: (Slurm :> es, IOE :> es) => StepRequirements -> BuildKey -> [JobId] -> String -> [String] -> Eff es (Either String JobId)
-submitJob requirements (BuildKey key) depJobIds comment command = do
-    slurm <- liftIO $ configSlurm <$> (resolveConfigPath >>= loadConfig)
-    result <-
-        Effects.submitJob
-            SubmitRequest
-                { submitJobName = key
-                , submitComment = comment
-                , submitOptions = requirementSlurmArgs slurm requirements ++ slurmArgs slurm
-                , submitDependencies = map unJobId depJobIds
-                , submitCommand = command
-                , submitWait = False
                 }
     case result of
         Right stdout ->
@@ -348,11 +237,12 @@ parseJobId out =
              in if null jobId then Nothing else Just (JobId jobId)
         [] -> Nothing
 
-waitForCompletion :: (Slurm :> es, IOE :> es) => BuildKey -> [JobId] -> Eff es ()
-waitForCompletion (BuildKey name) jobIds =
-    bracket (liftIO $ watchJob name (map unJobId jobIds)) (liftIO . unwatchJob name) $ \ended -> do
-        active <- jobActive name
-        when active $ liftIO $ awaitJobEnded ended
+watchCompletion :: (Slurm :> es, IOE :> es) => BuildKey -> [JobId] -> Eff es JobEnded
+watchCompletion (BuildKey name) jobIds = do
+    ended <- liftIO $ watchJob name (map unJobId jobIds)
+    active <- jobActive name
+    unless active $ liftIO $ endWatch ended
+    pure ended
 
 jobActive :: (Slurm :> es) => String -> Eff es Bool
 jobActive name = either (const True) (any isRunningState . lines) <$> querySlurm (JobStatesByName name)

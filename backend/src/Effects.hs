@@ -170,9 +170,7 @@ data SubmitRequest = SubmitRequest
     { submitJobName :: String
     , submitComment :: String
     , submitOptions :: [String]
-    , submitDependencies :: [String]
     , submitCommand :: [String]
-    , submitWait :: Bool
     }
 
 data SlurmQuery

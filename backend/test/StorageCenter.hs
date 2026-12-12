@@ -9,16 +9,14 @@ import BuildLog (buildStepStore, rawStatusesBatched, validPaths)
 import BuildStatus (StepPaths (..), checkStatus)
 import ColdProvider (ColdFile (..), ColdFileState (..), ColdStatus (..), OffloadProgress (..))
 import ColdWatch (watchOnce)
-import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently)
-import Control.Monad (when)
 import Data.Aeson (Value (..), eitherDecode, encode, object, toJSON, (.=))
 import qualified Data.Aeson.Key as Key
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Lazy.Char8 as LBS
 import Data.Either (isLeft)
 import Data.List (nub)
-import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.Maybe (isJust)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -29,7 +27,7 @@ import Data.Time.Clock (UTCTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Effectful (Eff, IOE, liftIO, runEff, (:>))
 import Effectful.Dispatch.Dynamic (interpret)
-import Effects (ColdStorage (..), Nix (..), Slurm (..), SlurmQuery (..), StoreRelease (..), holdExistingGcRoots, pathPresent, retryPendingReleases, retryPendingSettles, rootStorePath, settleJobs)
+import Effects (ColdStorage (..), Nix (..), StoreRelease (..), holdExistingGcRoots, pathPresent, retryPendingReleases, retryPendingSettles, rootStorePath, settleJobs)
 import Fixture.Document (FixtureDocument (..))
 import Interpreters.Fixture (newFixtureState, runFixture)
 import Handlers.Storage (HeadStep (..), RunningJob (..), runningRefusal, runningStepStates, stepInputClosures)
@@ -45,7 +43,7 @@ import System.Environment (setEnv)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Exit (ExitCode (..))
 import System.Timeout (timeout)
-import BuildRunner (BuildKey (..), JobComment (..), JobId (..), StepRequirements (..), buildKeyForOutPath, encodeJobComment, parseSlurmJobLine, submitAndWait, unBuildKey, unJobId)
+import BuildRunner (BuildKey (..), JobComment (..), buildKeyForOutPath, encodeJobComment, parseSlurmJobLine, unBuildKey)
 import StepEvaluations (CachedStep (..), EvaluationRecord, RevisionKind (..), StepEvaluations, decodeEvaluationLog, emptyStepEvaluations, encodeEvaluationRecords, evaluateKeyedSteps, recordEvaluation, stepAtCommit, stepRevisionRoots)
 import StorageBus (ColdRecheck (..), OffloadState (..), StorageBlocker (..), StorageCapacity (..), StorageRevision (..), coldStatusPathsToCheck, deletionRefusals, knownColdCapacity, knownColdDatasets, knownColdStatuses, parseStorageCapacity, recordColdStatus, revisionMovable, trackPaths)
 import StorageGraph (PathInfo (..), RevisionAccount (..), StoreAccounting (..), accountStore)
@@ -74,8 +72,6 @@ main = withSystemTempDirectory "storage-center-test" $ \home -> do
     checkColdWatch home
     checkColdStatusPaths
     checkColdCapacity
-    checkSubmitSingleFlight
-    checkSettleEveryJobId
     checkReclaim home
     checkLiveOutputs
     checkRevisionRoots
@@ -666,64 +662,6 @@ checkColdCapacity = do
         "cold used bytes stay unknown when available exceeds capacity"
         (Just (StorageCapacity "filesystem" "cold storage" 100 Nothing 250))
         =<< knownColdCapacity
-
-checkSubmitSingleFlight :: IO ()
-checkSubmitSingleFlight = do
-    submissions <- newIORef (0 :: Int)
-    queries <- newIORef (0 :: Int)
-    let key = BuildKey "pointy-nix-build-single-flight"
-        requirements = StepRequirements "1G" 1 "0" "0"
-        run action =
-            runEff $
-                interpret
-                    ( \_ operation -> case operation of
-                        QuerySlurm (JobStatesByName _) -> do
-                            count <- liftIO (atomicModifyIORef' queries (\n -> (n + 1, n)))
-                            when (count == 0) $ liftIO (threadDelay 200000)
-                            pure (Right "")
-                        QuerySlurm (JobIdsByName _) -> pure (Right "")
-                        SubmitJob _ -> liftIO (modifyIORef' submissions (+ 1)) >> pure (Right "41")
-                        CancelJob _ -> pure ()
-                        _ -> error "unexpected Slurm operation"
-                    )
-                    action
-    (first, second) <-
-        concurrently
-            (run (submitAndWait requirements key "" ["true"]))
-            (run (submitAndWait requirements key "" ["true"]))
-    submitted <- readIORef submissions
-    assertEqual "concurrent callers for one build key submit once" 1 submitted
-    assertEqual
-        "concurrent callers share the submitted job id"
-        (["41"], ["41"])
-        (map unJobId (snd first), map unJobId (snd second))
-
-checkSettleEveryJobId :: IO ()
-checkSettleEveryJobId = do
-    submissions <- newIORef (0 :: Int)
-    queries <- newIORef (0 :: Int)
-    let key = BuildKey "pointy-nix-build-settle-all"
-        requirements = StepRequirements "1G" 1 "0" "0"
-        run action =
-            runEff $
-                interpret
-                    ( \_ operation -> case operation of
-                        QuerySlurm (JobStatesByName _) -> do
-                            count <- liftIO (atomicModifyIORef' queries (\n -> (n + 1, n)))
-                            pure (Right (if count == 0 then "RUNNING\n" else ""))
-                        QuerySlurm (JobIdsByName _) -> pure (Right "41\n42\n")
-                        SubmitJob _ -> liftIO (modifyIORef' submissions (+ 1)) >> pure (Right "99")
-                        CancelJob _ -> pure ()
-                        _ -> error "unexpected Slurm operation"
-                    )
-                    action
-    (exitCode, jobIds) <- run (submitAndWait requirements key "" ["true"])
-    submitted <- readIORef submissions
-    assertEqual "a running job is not submitted again" 0 submitted
-    assertEqual
-        "every job id the call waited on is returned for settling"
-        (ExitSuccess, ["41", "42"])
-        (exitCode, map unJobId jobIds)
 
 checkOffloadFailure :: IO ()
 checkOffloadFailure = do
