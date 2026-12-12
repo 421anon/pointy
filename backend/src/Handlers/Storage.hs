@@ -1084,8 +1084,14 @@ revisionColdSummary coldConfigured statuses datasets offloads infos account =
             { offloadDone = max (offloadDone progress) (offloadDone other)
             , offloadTotal = max (offloadTotal progress) (offloadTotal other)
             }
-    applyOffload summary (Just (OffloadRunning (OffloadProgress done total))) =
-        summary{coldSummaryState = "offloading", coldSummaryDone = done, coldSummaryTotal = total}
+    -- The command and watch describe the same copy. Either stream can lead,
+    -- especially while the command still has the initial 0/0 placeholder.
+    applyOffload summary (Just (OffloadRunning progress)) =
+        let watched = OffloadProgress (coldSummaryDone summary) (coldSummaryTotal summary)
+            OffloadProgress done total
+                | coldSummaryState summary == "offloading" = mergeProgress progress watched
+                | otherwise = progress
+         in summary{coldSummaryState = "offloading", coldSummaryDone = done, coldSummaryTotal = total}
     applyOffload summary (Just (OffloadFailed message)) =
         summary{coldSummaryError = Just ("Freezing failed: " <> message)}
     applyOffload summary Nothing = summary

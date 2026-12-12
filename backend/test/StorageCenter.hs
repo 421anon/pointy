@@ -546,6 +546,7 @@ checkUploadCold = do
         status files = ColdStatus files Nothing Nothing
         coldStatus = status [ColdFile "data.bin" 500 Offloaded]
         colds = Map.fromList [(alias, Just coldStatus), (payload, Just coldStatus)]
+        freezing done = Map.fromList [(path, Just (status [ColdFile "data.bin" 500 (Offloading done 500)])) | path <- [alias, payload]]
         onloadingStatus = status [ColdFile "data.bin" 500 (Onloading 400 500)]
         onloadingColds = Map.fromList [(alias, Just onloadingStatus), (payload, Just onloadingStatus)]
         idleStatus = status []
@@ -580,6 +581,14 @@ checkUploadCold = do
         "one dataset's offload progress is not summed twice"
         (ColdSummary "offloading" 500 0 250 500 Nothing)
         (Storage.revisionColdSummary True idleColds sameDataset offloads infos account)
+    assertEqual
+        "watch progress reaches the revision before the offload command catches up"
+        (ColdSummary "offloading" 500 0 375 500 Nothing)
+        (Storage.revisionColdSummary True (freezing 375) sameDataset offloads infos account)
+    assertEqual
+        "an older watch snapshot does not rewind the offload command"
+        (ColdSummary "offloading" 500 0 250 500 Nothing)
+        (Storage.revisionColdSummary True (freezing 125) sameDataset offloads infos account)
     assertEqual
         "distinct datasets under one upload still count separately"
         (ColdSummary "cold" 0 504 0 0 Nothing)

@@ -305,9 +305,8 @@ type StorageSort
 
 type StorageFilter
     = FilterStorageAll
-    | FilterStorageLocal
-    | FilterStorageCold
-    | FilterStorageUploads
+    | FilterStorageFreezing
+    | FilterStorageRewarming
     | FilterStorageInUse
     | FilterStorageIssues
 

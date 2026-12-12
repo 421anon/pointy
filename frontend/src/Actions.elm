@@ -6303,14 +6303,11 @@ expandMatchingStorageSteps =
                                     Model.FilterStorageAll ->
                                         True
 
-                                    Model.FilterStorageLocal ->
-                                        revision.state == Model.StorageLocal || revision.state == Model.StorageOffloading
+                                    Model.FilterStorageFreezing ->
+                                        revision.state == Model.StorageOffloading
 
-                                    Model.FilterStorageCold ->
-                                        revision.state == Model.StorageCold || revision.state == Model.StorageOnloading
-
-                                    Model.FilterStorageUploads ->
-                                        revision.kind == Model.StorageUpload
+                                    Model.FilterStorageRewarming ->
+                                        revision.state == Model.StorageOnloading
 
                                     Model.FilterStorageInUse ->
                                         Model.storageRevisionInUse revision

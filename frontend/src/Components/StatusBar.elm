@@ -1442,7 +1442,7 @@ viewStorageContent model snapshot =
                     ( "toolbar"
                     , viewStorageToolbar
                         model
-                        snapshot.coldConfigured
+                        snapshot
                         (List.sum (List.map .inUseCount allGroups))
                         (List.sum (List.map .issueCount allGroups))
                         groups
@@ -1482,9 +1482,12 @@ viewStorageHelp coldConfigured =
         )
 
 
-viewStorageToolbar : Model -> Bool -> Int -> Int -> List StorageGroup -> Html (Flow Model ())
-viewStorageToolbar model coldConfigured inUseCount issueCount visibleGroups =
+viewStorageToolbar : Model -> StorageView -> Int -> Int -> List StorageGroup -> Html (Flow Model ())
+viewStorageToolbar model snapshot inUseCount issueCount visibleGroups =
     let
+        coldConfigured =
+            snapshot.coldConfigured
+
         query =
             Model.getStorageQuery model
 
@@ -1504,10 +1507,23 @@ viewStorageToolbar model coldConfigured inUseCount issueCount visibleGroups =
             not (List.isEmpty visibleStepIds)
                 && List.all (\stepId -> Set.member stepId expandedSteps) visibleStepIds
 
+        positiveCount count =
+            if count > 0 then
+                Just count
+
+            else
+                Nothing
+
         filterButton target label mTooltip countBadge =
             let
                 countClass =
                     case target of
+                        FilterStorageFreezing ->
+                            "storage-panel__filter-count storage-panel__filter-count--cold"
+
+                        FilterStorageRewarming ->
+                            "storage-panel__filter-count storage-panel__filter-count--rewarm"
+
                         FilterStorageIssues ->
                             "storage-panel__filter-count storage-panel__filter-count--danger"
 
@@ -1581,43 +1597,47 @@ viewStorageToolbar model coldConfigured inUseCount issueCount visibleGroups =
         , Html.div
             [ class "storage-panel__filters"
             , attribute "role" "group"
-            , attribute "aria-label" "Filter by storage state or kind"
+            , attribute "aria-label" "Filter by storage activity or issues"
             ]
-            ([ filterButton FilterStorageAll "All" Nothing Nothing
-             , filterButton FilterStorageLocal "Local" Nothing Nothing
-             ]
-                ++ (if coldConfigured then
-                        [ filterButton FilterStorageCold "Cold" Nothing Nothing ]
+            (List.filterMap identity
+                [ Just (filterButton FilterStorageAll "All" Nothing Nothing)
+                , if coldConfigured then
+                    Just
+                        (filterButton FilterStorageFreezing
+                            "Freezing"
+                            (Just "Show revisions freezing to cold storage")
+                            (positiveCount (countStorageState StorageOffloading snapshot))
+                        )
 
-                    else
-                        []
-                   )
-                ++ [ filterButton FilterStorageUploads "Uploads" Nothing Nothing ]
-                ++ (if inUseCount > 0 || activeFilter == FilterStorageInUse then
-                        [ filterButton FilterStorageInUse
+                  else
+                    Nothing
+                , if coldConfigured then
+                    Just
+                        (filterButton FilterStorageRewarming
+                            "Rewarming"
+                            (Just "Show revisions rewarming from cold storage")
+                            (positiveCount (countStorageState StorageOnloading snapshot))
+                        )
+
+                  else
+                    Nothing
+                , if inUseCount > 0 || activeFilter == FilterStorageInUse then
+                    Just
+                        (filterButton FilterStorageInUse
                             "In use"
                             (Just "Show steps held by running or queued builds")
-                            (if inUseCount > 0 then
-                                Just inUseCount
+                            (positiveCount inUseCount)
+                        )
 
-                             else
-                                Nothing
-                            )
-                        ]
-
-                    else
-                        []
-                   )
-                ++ [ filterButton FilterStorageIssues
+                  else
+                    Nothing
+                , Just
+                    (filterButton FilterStorageIssues
                         "Issues"
                         (Just "Show steps with failed storage actions or errors")
-                        (if issueCount > 0 then
-                            Just issueCount
-
-                         else
-                            Nothing
-                        )
-                   ]
+                        (positiveCount issueCount)
+                    )
+                ]
             )
         , Html.div [ class "storage-panel__toolbar-end" ]
             [ Html.select
@@ -1676,14 +1696,120 @@ viewStorageUsage : StorageView -> Html msg
 viewStorageUsage snapshot =
     Html.Keyed.node "div"
         [ class "storage-panel__tiers" ]
-        (( "warm", viewStorageWarmTier snapshot )
-            :: (if snapshot.coldConfigured then
-                    [ ( "cold", viewStorageColdTier snapshot ) ]
+        (List.filterMap identity
+            [ Just ( "warm", viewStorageWarmTier snapshot )
+            , if snapshot.coldConfigured then
+                Just ( "cold", viewStorageColdTier snapshot )
 
-                else
-                    []
-               )
+              else
+                Nothing
+            , if snapshot.coldConfigured then
+                Maybe.map
+                    (\transfers -> ( "transfers", transfers ))
+                    (viewStorageTransfers snapshot)
+
+              else
+                Nothing
+            ]
         )
+
+
+type alias TransferProgress =
+    { revisions : Int
+    , done : Int
+    , total : Int
+    }
+
+
+storageRevisionsInState : StorageState -> StorageView -> List StorageRevision
+storageRevisionsInState state snapshot =
+    List.filter (\revision -> revision.state == state) snapshot.revisions
+
+
+countStorageState : StorageState -> StorageView -> Int
+countStorageState state snapshot =
+    List.length (storageRevisionsInState state snapshot)
+
+
+storageTransferProgress : StorageState -> StorageView -> Maybe TransferProgress
+storageTransferProgress state snapshot =
+    case storageRevisionsInState state snapshot of
+        [] ->
+            Nothing
+
+        active ->
+            Just
+                { revisions = List.length active
+                , done = List.sum (List.map .done active)
+                , total = List.sum (List.map .total active)
+                }
+
+
+viewStorageTransfers : StorageView -> Maybe (Html msg)
+viewStorageTransfers snapshot =
+    let
+        summaries =
+            List.filterMap identity
+                [ Maybe.map
+                    (viewStorageTransferSummary "Freezing" "ac_unit" "freezing")
+                    (storageTransferProgress StorageOffloading snapshot)
+                , Maybe.map
+                    (viewStorageTransferSummary "Rewarming" "mode_heat" "rewarming")
+                    (storageTransferProgress StorageOnloading snapshot)
+                ]
+    in
+    if List.isEmpty summaries then
+        Nothing
+
+    else
+        Just (Html.div [ class "storage-panel__transfers" ] summaries)
+
+
+transferSize : Int -> Int -> String
+transferSize done total =
+    Model.formatStorageSize done ++ " / " ++ Model.formatStorageSize total
+
+
+viewStorageTransferSummary : String -> String -> String -> TransferProgress -> Html msg
+viewStorageTransferSummary label iconName modifierClass progress =
+    let
+        sentence =
+            label
+                ++ (if progress.total <= 0 then
+                        ": starting"
+
+                    else
+                        ": " ++ transferSize progress.done progress.total
+                   )
+                ++ " across "
+                ++ storageCount progress.revisions "revision" "revisions"
+    in
+    Html.div
+        [ class ("storage-panel__tier storage-panel__transfer--" ++ modifierClass)
+        , title sentence
+        , attribute "role" "group"
+        , attribute "aria-label" sentence
+        ]
+        [ iconCustom False iconName [ attribute "aria-hidden" "true" ]
+        , Html.span [ class "storage-panel__tier-label" ] [ Html.text label ]
+        , Html.strong [] [ Html.text (Model.formatStorageSize progress.done) ]
+        , Html.span [ class "storage-panel__bar", attribute "aria-hidden" "true" ]
+            [ Html.span
+                [ class "storage-panel__bar-used"
+                , style "width" (ratioWidth progress.done progress.total)
+                ]
+                []
+            ]
+        , Html.span [ class "storage-panel__remainder" ]
+            [ Html.text
+                (if progress.total > 0 then
+                    Model.formatStorageSize progress.total ++ " total"
+
+                 else
+                    "Starting…"
+                )
+            ]
+        ]
 
 
 viewStorageWarmTier : StorageView -> Html msg
@@ -1875,16 +2001,16 @@ storageLiveStatus snapshot moving =
                     List.sum (List.map .total revisions)
             in
             if total > 0 then
-                ": " ++ String.fromInt (ratioPercent done total) ++ "%."
+                ": " ++ transferSize done total ++ "."
 
             else
                 "."
 
         freezing =
-            List.filter (\revision -> revision.state == StorageOffloading) snapshot.revisions
+            storageRevisionsInState StorageOffloading snapshot
 
         rewarming =
-            List.filter (\revision -> revision.state == StorageOnloading) snapshot.revisions
+            storageRevisionsInState StorageOnloading snapshot
 
         freezeStatus =
             if List.isEmpty freezing then
@@ -2021,14 +2147,11 @@ filterStorageGroup tokens filterMode group =
                         FilterStorageAll ->
                             True
 
-                        FilterStorageLocal ->
-                            revision.state == StorageLocal || revision.state == StorageOffloading
+                        FilterStorageFreezing ->
+                            revision.state == StorageOffloading
 
-                        FilterStorageCold ->
-                            revision.state == StorageCold || revision.state == StorageOnloading
-
-                        FilterStorageUploads ->
-                            revision.kind == StorageUpload
+                        FilterStorageRewarming ->
+                            revision.state == StorageOnloading
 
                         FilterStorageInUse ->
                             Model.storageRevisionInUse revision
@@ -2269,8 +2392,8 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group =
         rewarmingRevisions =
             List.filter (\revision -> revision.state == StorageOnloading) group.revisions
 
-        progressFor label revisions =
-            storageProgress label (List.sum (List.map .done revisions)) (List.sum (List.map .total revisions))
+        progressFor direction revisions =
+            storageProgress direction (List.sum (List.map .done revisions)) (List.sum (List.map .total revisions))
 
         oldLocalRevisions =
             List.filter
@@ -2301,13 +2424,13 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group =
                 []
 
              else
-                [ ( "progress-freeze", progressFor "Freezing" freezingRevisions ) ]
+                [ ( "progress-freeze", progressFor Freezing freezingRevisions ) ]
             )
                 ++ (if List.isEmpty rewarmingRevisions then
                         []
 
                     else
-                        [ ( "progress-rewarm", progressFor "Rewarming" rewarmingRevisions ) ]
+                        [ ( "progress-rewarm", progressFor Rewarming rewarmingRevisions ) ]
                    )
                 ++ (if coldConfigured && rewarmCount > 0 then
                         [ ( "rewarm"
@@ -2765,10 +2888,10 @@ viewStorageRevisionAction model coldConfigured revision blockedId =
         entries =
             case revision.state of
                 StorageOffloading ->
-                    [ ( "progress-freeze", storageProgress "Freezing" revision.done revision.total ) ]
+                    [ ( "progress-freeze", storageProgress Freezing revision.done revision.total ) ]
 
                 StorageOnloading ->
-                    [ ( "progress-rewarm", storageProgress "Rewarming" revision.done revision.total ) ]
+                    [ ( "progress-rewarm", storageProgress Rewarming revision.done revision.total ) ]
 
                 StorageUnknown ->
                     [ ( "unavailable", Html.span [ class "storage-panel__unavailable", title "Storage actions are disabled until storage status is available." ] [ Html.text "Status unavailable" ] ) ]
@@ -2953,25 +3076,52 @@ storageRevisionMoveButton model revision blockedId =
         [ iconCustom False "ac_unit" [ attribute "aria-hidden" "true" ] ]
 
 
-storageProgress : String -> Int -> Int -> Html msg
-storageProgress label done total =
+type TransferDirection
+    = Freezing
+    | Rewarming
+
+
+storageProgress : TransferDirection -> Int -> Int -> Html msg
+storageProgress direction done total =
     let
-        percent =
-            ratioPercent done total
+        label =
+            case direction of
+                Freezing ->
+                    "Freezing"
+
+                Rewarming ->
+                    "Rewarming"
     in
-    Html.span [ class "storage-panel__progress" ]
+    Html.span
+        [ class "storage-panel__progress"
+        , classList [ ( "storage-panel__progress--rewarming", direction == Rewarming ) ]
+        ]
         [ Html.span [ class "storage-panel__progress-label" ]
             [ Html.text
                 (if total <= 0 then
                     label ++ "…"
 
                  else
-                    label ++ " " ++ String.fromInt percent ++ "%"
+                    label ++ " " ++ String.fromInt (ratioPercent done total) ++ "%"
                 )
             ]
         , Html.span [ class "storage-panel__progress-bar", attribute "aria-hidden" "true" ]
-            [ Html.span [ style "width" (String.fromInt percent ++ "%") ] [] ]
+            [ Html.span [ style "width" (ratioWidth done total) ] [] ]
         ]
+
+
+ratioWidth : Int -> Int -> String
+ratioWidth part total =
+    if total <= 0 then
+        "0%"
+
+    else
+        String.fromFloat
+            (toFloat
+                (round (clamp 0 100 (100 * toFloat part / toFloat total) * 100))
+                / 100
+            )
+            ++ "%"
 
 
 ratioPercent : Int -> Int -> Int
@@ -3011,7 +3161,7 @@ viewStorageDeleteDialogContent model upload =
                     if revision.state == StorageOnloading then
                         [ Html.div [ class "storage-delete-dialog-cold" ]
                             [ Html.span [] [ Html.text "Rewarming frozen files from cold storage…" ]
-                            , storageProgress "Rewarming" revision.done revision.total
+                            , storageProgress Rewarming revision.done revision.total
                             ]
                         ]
 

@@ -5580,7 +5580,7 @@ body:has(dialog[open]) {
   font-variant-numeric: tabular-nums;
 }
 
-.storage-panel__tier--cold > .material-symbols-outlined {
+.storage-panel__tier > .material-symbols-outlined {
   font-size: var(--font-size-md);
   color: var(--state-cold);
 }
@@ -5604,7 +5604,7 @@ body:has(dialog[open]) {
 .storage-panel__bar-used {
   height: 100%;
   background: var(--state-info);
-  transition: width 0.3s ease;
+  transition: width 0.4s linear;
 }
 
 .storage-panel__bar--low .storage-panel__bar-used {
@@ -5613,6 +5613,39 @@ body:has(dialog[open]) {
 
 .storage-panel__bar--cold .storage-panel__bar-used {
   background: var(--state-cold);
+}
+
+.storage-panel__transfers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--spacing-xs) var(--spacing-lg);
+}
+
+.storage-panel__transfer--freezing .storage-panel__bar-used {
+  background: var(--state-cold);
+}
+
+.storage-panel__transfer--rewarming > .material-symbols-outlined {
+  color: var(--state-rewarm);
+}
+
+.storage-panel__transfer--rewarming .storage-panel__bar-used {
+  background: var(--state-rewarm);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .storage-panel__transfers .storage-panel__bar {
+    position: relative;
+
+    &::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(110deg, transparent 62%, #fff9 75%, transparent 88%) 0 0 / 200% 100%;
+      animation: shimmer 2.2s linear infinite;
+    }
+  }
 }
 
 .storage-panel__help {
@@ -5794,6 +5827,16 @@ body:has(dialog[open]) {
 .storage-panel__filter-count--info {
   color: var(--state-info);
   background: var(--state-info-outline);
+}
+
+.storage-panel__filter-count--cold {
+  color: var(--state-cold);
+  background: var(--state-cold-outline);
+}
+
+.storage-panel__filter-count--rewarm {
+  color: var(--state-rewarm);
+  background: color-mix(in srgb, var(--state-rewarm) 16%, transparent);
 }
 
 .storage-panel__filter-count--danger {
@@ -6227,11 +6270,15 @@ a.storage-panel__step-id:focus-visible {
   gap: var(--spacing-2xs);
   align-items: flex-end;
   min-width: 5.5rem;
+  color: var(--state-cold);
+}
+
+.storage-panel__progress--rewarming {
+  color: var(--state-rewarm);
 }
 
 .storage-panel__progress-label {
   font-size: var(--font-size-sm);
-  color: var(--state-cold);
   white-space: nowrap;
 }
 
@@ -6246,8 +6293,8 @@ a.storage-panel__step-id:focus-visible {
 .storage-panel__progress-bar > span {
   display: block;
   height: 100%;
-  background: var(--state-cold);
-  transition: width 0.3s ease;
+  background: currentColor;
+  transition: width 0.4s linear;
 }
 
 .storage-panel__foot {
