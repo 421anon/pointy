@@ -39,6 +39,11 @@ module StorageBus (
     currentView,
     viewAndSubscribe,
     encodeView,
+    StoragePatch (..),
+    changedStorageRevisions,
+    buildStoragePatch,
+    encodeStoragePatch,
+    encodeStorageUpdate,
     revisionMovable,
 ) where
 
@@ -46,7 +51,7 @@ import ColdProvider (ColdFile (..), ColdFileState (..), ColdStatus (..), Offload
 import Control.Concurrent.STM (STM, TChan, TVar, atomically, check, dupTChan, modifyTVar', newBroadcastTChanIO, newTVarIO, readTVar, readTVarIO, stateTVar, writeTChan, writeTVar)
 import Control.Monad (join, unless, when)
 import Data.Aeson (FromJSON (..), ToJSON (..), eitherDecode, encode, object, withObject, (.:), (.:?), (.!=), (.=))
-import Data.Aeson.Types (Parser)
+import Data.Aeson.Types (Pair, Parser)
 import qualified Data.ByteString.Lazy as LBS
 import Data.Map.Strict (Map)
 import Data.Maybe (fromMaybe)
@@ -224,21 +229,23 @@ data StorageView = StorageView
     deriving (Eq, Show)
 
 instance ToJSON StorageView where
-    toJSON view =
-        object
-            [ "coldConfigured" .= storageColdConfigured view
-            , "local" .= storageLocal view
-            , "cold" .= storageCold view
-            , "capacity" .= storageCapacity view
-            , "coldCapacity" .= storageColdCapacity view
-            , "scanning" .= storageScanning view
-            , "scanned" .= storageScanned view
-            , "history" .= storageHistory view
-            , "revisionCount" .= storageRevisionCount view
-            , "revisions" .= storageRevisions view
-            , "error" .= storageError view
-            , "updatedAt" .= storageUpdatedAt view
-            ]
+    toJSON = object . storageViewPairs
+
+storageViewPairs :: StorageView -> [Pair]
+storageViewPairs view =
+    [ "coldConfigured" .= storageColdConfigured view
+    , "local" .= storageLocal view
+    , "cold" .= storageCold view
+    , "capacity" .= storageCapacity view
+    , "coldCapacity" .= storageColdCapacity view
+    , "scanning" .= storageScanning view
+    , "scanned" .= storageScanned view
+    , "history" .= storageHistory view
+    , "revisionCount" .= storageRevisionCount view
+    , "revisions" .= storageRevisions view
+    , "error" .= storageError view
+    , "updatedAt" .= storageUpdatedAt view
+    ]
 
 data ColdRecheck = RecheckNone | RecheckPaths (Set Text)
     deriving (Eq, Show)
@@ -509,3 +516,45 @@ viewAndSubscribe = atomically $ (,) <$> readTVar viewVar <*> dupTChan viewChan
 
 encodeView :: StorageView -> LBS.ByteString
 encodeView = encode
+
+data StoragePatch = StoragePatch
+    { patchView :: StorageView
+    , patchChanged :: [(Int, StorageRevision)]
+    }
+    deriving (Eq, Show)
+
+changedStorageRevisions :: [StorageRevision] -> [StorageRevision] -> [(Int, StorageRevision)]
+changedStorageRevisions previous revisions =
+    [ (index, revision)
+    | (index, previousRevision, revision) <- zip3 [0 ..] (map Just previous ++ repeat Nothing) revisions
+    , previousRevision /= Just revision
+    ]
+
+buildStoragePatch :: StorageView -> StorageView -> StoragePatch
+buildStoragePatch previous view =
+    StoragePatch view (changedStorageRevisions (storageRevisions previous) (storageRevisions view))
+
+encodeStoragePatch :: StoragePatch -> LBS.ByteString
+encodeStoragePatch patch =
+    encode $
+        object $
+            filter ((/= "revisions") . fst) (storageViewPairs view)
+                ++ [ "length" .= length (storageRevisions view)
+                   , "changed" .= changed
+                   ]
+  where
+    view = patchView patch
+    changed = map (\(index, revision) -> [toJSON index, toJSON revision]) (patchChanged patch)
+
+encodeStorageUpdate :: Maybe StorageView -> StorageView -> (Text, LBS.ByteString)
+encodeStorageUpdate previous view =
+    case previous of
+        Nothing -> fullEvent
+        Just lastSent
+            | 2 * length changed > length revisions -> fullEvent
+            | otherwise -> ("storage-patch", encodeStoragePatch (StoragePatch view changed))
+          where
+            revisions = storageRevisions view
+            changed = changedStorageRevisions (storageRevisions lastSent) revisions
+  where
+    fullEvent = ("storage", encodeView view)

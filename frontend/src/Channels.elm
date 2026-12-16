@@ -1,4 +1,4 @@
-module Channels exposing (agentTurns, backendConnection, clusterStatus, ingestJobs, stepStatus, storage)
+module Channels exposing (agentTurns, backendConnection, clusterStatus, ingestJobs, stepStatus, storage, storagePatch)
 
 import Flow exposing (ChannelSpec)
 import Json.Decode
@@ -23,6 +23,11 @@ ingestJobs =
 storage : ChannelSpec String
 storage =
     backendEvent "storage"
+
+
+storagePatch : ChannelSpec String
+storagePatch =
+    backendEvent "storage-patch"
 
 
 backendConnection : ChannelSpec Bool

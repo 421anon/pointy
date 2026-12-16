@@ -5918,17 +5918,30 @@ body:has(dialog[open]) {
 }
 
 .storage-panel__rows {
+  position: relative;
   flex: 0 0 auto;
 }
 
-.storage-panel__group + .storage-panel__group {
-  border-block-start: 1px solid var(--border-color);
+.storage-panel__group {
+  position: absolute;
+  inset-inline: 0;
+  top: 0;
+  height: 0;
+}
+
+.storage-panel__window-row {
+  position: absolute;
+  inset-inline: 0;
 }
 
 .storage-panel__step-row {
   min-height: var(--spacing-5xl);
   background: color-mix(in srgb, var(--storage-panel-surface) 70%, transparent);
   border-block-end: 1px solid var(--line-color);
+}
+
+.storage-panel__step-row--bordered {
+  border-block-start: 1px solid var(--border-color);
 }
 
 .storage-panel__row {
@@ -5945,7 +5958,12 @@ body:has(dialog[open]) {
   color: var(--text-muted);
 }
 
-.storage-panel__children:not(:empty) {
+.storage-panel__children {
+  position: absolute;
+  inset-inline: 0;
+}
+
+.storage-panel__children--filled {
   margin-inline-start: var(--spacing-lg);
   border-inline-start: 1px solid var(--line-color);
 }
@@ -6359,7 +6377,7 @@ a.storage-panel__step-id:focus-visible {
     grid-template-columns: minmax(0, 1fr) 4.5rem 4.5rem;
   }
 
-  .storage-panel__children:not(:empty) {
+  .storage-panel__children--filled {
     margin-inline-start: var(--spacing-sm);
   }
 }

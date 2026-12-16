@@ -372,7 +372,8 @@ type BatchProjectOps =
 
 type Events =
     "events"
-        :> Description "Streams the application's live state as server-sent events: a cluster-status and an ingest-jobs event on connect and on every change, step-status events with partial folder snapshots (the 256 most recent replayed on connect), and a heartbeat after 30 idle seconds."
+        :> Description "Streams the application's live state as server-sent events: a cluster-status and an ingest-jobs event on connect and on every change, step-status events with partial folder snapshots (the 256 most recent replayed on connect), full storage events on connect and on every change (pass storagePatch=1 to receive positional storage-patch events instead of full storage views after connect), and a heartbeat after 30 idle seconds."
+        :> QueryParam "storagePatch" Int
         :> SseStream
 
 type ProjectStatus =

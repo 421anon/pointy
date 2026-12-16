@@ -558,6 +558,8 @@ test-suite events
     , containers
     , servant
     , stm
+    , text
+    , time
 
   hs-source-dirs:   test
   default-language: Haskell2010

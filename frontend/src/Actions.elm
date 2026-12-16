@@ -6,6 +6,7 @@ import Api.Api as Api
 import Api.ApiData as ApiData exposing (ApiData(..), success)
 import Api.Decode as ApiDecode
 import Api.Encode as ApiEncode
+import Array
 import Basics.Extra exposing (flip)
 import Browser
 import Browser.Dom as Dom
@@ -507,6 +508,7 @@ applyLoadedProjects target result =
                             (set projects (ApiData.Success mergedProjects)
                                 >> set steps mergedSteps
                             )
+                            |> Flow.seq syncStorageList
                             |> Flow.seq
                                 (Flow.when
                                     (target == Nothing && try (route << Route.page << Route.viewedCommitT) model == Nothing)
@@ -533,6 +535,7 @@ applyLoadedProjects target result =
 loadProjectsFailed : Http.Error -> Flow Model ()
 loadProjectsFailed err =
     Flow.setAll projects (ApiData.Error err)
+        |> Flow.seq syncStorageList
         |> Flow.seq (addToast False (Http.errorMessage err))
 
 
@@ -6181,19 +6184,77 @@ onClusterStatusIn json =
 
 listenAndProcessStorage : Flow Model Never
 listenAndProcessStorage =
-    Flow.subscribe onStorageIn Channels.storage
+    Flow.async (Flow.subscribe onStoragePatchIn Channels.storagePatch)
+        |> Flow.seq (Flow.subscribe onStorageIn Channels.storage)
 
 
 onStorageIn : String -> Flow Model ()
 onStorageIn json =
     case Decode.decodeString ApiDecode.storageView json of
         Ok view ->
-            Flow.setAll storageView (ApiData.Success view)
-                |> Flow.seq syncStorageOrder
-                |> Flow.seq refreshColdInputs
+            applyStreamedStorageView view
+
+        Err _ ->
+            Flow.setAll streamedStorageView Nothing
+
+
+onStoragePatchIn : String -> Flow Model ()
+onStoragePatchIn json =
+    case Decode.decodeString ApiDecode.storagePatch json of
+        Ok patch ->
+            Flow.get
+                |> Flow.andThen
+                    (\model ->
+                        case Model.getStreamedStorageView model of
+                            Just previous ->
+                                applyStoragePatch patch previous
+                                    |> applyStreamedStorageView
+
+                            Nothing ->
+                                Flow.pure ()
+                    )
 
         Err _ ->
             Flow.pure ()
+
+
+applyStreamedStorageView : Model.StorageView -> Flow Model ()
+applyStreamedStorageView view =
+    Flow.setAll streamedStorageView (Just view)
+        |> Flow.seq (Flow.setAll storageView (ApiData.Success view))
+        |> Flow.seq syncStorageOrder
+        |> Flow.seq syncStorageList
+        |> Flow.seq refreshColdInputs
+
+
+applyStoragePatch : Model.StoragePatch -> Model.StorageView -> Model.StorageView
+applyStoragePatch patch previous =
+    let
+        patchedRevisions =
+            List.foldl
+                (\( index, revision ) revisions ->
+                    if index < Array.length revisions then
+                        Array.set index revision revisions
+
+                    else
+                        Array.push revision revisions
+                )
+                (Array.fromList previous.revisions)
+                patch.changed
+    in
+    { coldConfigured = patch.coldConfigured
+    , local = patch.local
+    , cold = patch.cold
+    , capacity = patch.capacity
+    , coldCapacity = patch.coldCapacity
+    , scanning = patch.scanning
+    , scanned = patch.scanned
+    , history = patch.history
+    , revisionCount = patch.revisionCount
+    , revisions = Array.slice 0 patch.length patchedRevisions |> Array.toList
+    , error = patch.error
+    , updatedAt = patch.updatedAt
+    }
 
 
 syncStorageOrder : Flow Model ()
@@ -6209,7 +6270,7 @@ syncStorageOrder =
                         Nothing ->
                             Flow.pure ()
 
-                        Just view ->
+                        Just _ ->
                             let
                                 query =
                                     Model.getStorageQuery model
@@ -6222,7 +6283,7 @@ syncStorageOrder =
 
                                 sortedGroups =
                                     Model.sortStorageGroups sortMode
-                                        (Model.filterStorageGroups query filterMode (Model.summarizeStorageGroups view))
+                                        (Model.filterStorageGroups query filterMode (Model.getStorageGroups model))
 
                                 visibleSteps =
                                     Set.fromList (List.map .stepId sortedGroups)
@@ -6255,6 +6316,7 @@ toggleStatusBar =
     Flow.over statusBarOpen not
         |> Flow.seq (Flow.setAll statusBarScrollTop 0)
         |> Flow.seq (Flow.setAll storageOpen False)
+        |> Flow.seq (Flow.over storageView identity)
         |> Flow.seq (Flow.setAll storageFullscreen False)
         |> Flow.seq (Flow.setAll storageDeleteArmed Set.empty)
         |> Flow.seq (Flow.setAll storageHelpOpen False)
@@ -6286,6 +6348,7 @@ toggleStoragePanel =
                 else
                     Flow.setAll statusBarOpen False
                         |> Flow.seq (Flow.setAll storageOpen True)
+                        |> Flow.seq (Flow.over storageView identity)
                         |> Flow.seq (Flow.setAll storageOrder Model.defaultStorageOrder)
                         |> Flow.seq syncStorageOrder
                         |> Flow.seq (Flow.async loadStorage)
@@ -6300,6 +6363,7 @@ closeStoragePanel =
             (\model ->
                 if Model.getStorageOpen model then
                     Flow.setAll storageOpen False
+                        |> Flow.seq (Flow.over storageView identity)
                         |> Flow.seq (Flow.setAll storageFullscreen False)
                         |> Flow.seq (Flow.setAll storageDeleteArmed Set.empty)
                         |> Flow.seq (Flow.setAll storageHelpOpen False)
@@ -6317,12 +6381,15 @@ escapeStoragePanel =
             (\model ->
                 if not (Set.isEmpty (Model.getStorageDeleteArmed model)) then
                     Flow.setAll storageDeleteArmed Set.empty
+                        |> Flow.seq syncStorageList
 
                 else if Model.getStorageHelpOpen model then
                     Flow.setAll storageHelpOpen False
+                        |> Flow.seq syncStorageList
 
                 else if Model.getStorageFullscreen model then
                     Flow.setAll storageFullscreen False
+                        |> Flow.seq syncStorageList
 
                 else
                     closeStoragePanel
@@ -6472,6 +6539,7 @@ loadStorage =
                                 ApiData.Error error
                     )
                     |> Flow.seq syncStorageOrder
+                    |> Flow.seq syncStorageList
             )
 
 
@@ -6634,6 +6702,7 @@ armStorageDelete revision =
                                                 Flow.over storageView
                                                     (storageViewWithoutRevision revision.step revision.revision)
                                                     |> Flow.seq syncStorageOrder
+                                                    |> Flow.seq syncStorageList
 
                                             Err error ->
                                                 addToast False (storageDeleteErrorMessage error)
@@ -6848,6 +6917,7 @@ confirmStorageDeleteUpload =
                                                         Flow.over storageView
                                                             (storageViewWithoutRevision target.stepId target.revision)
                                                             |> Flow.seq syncStorageOrder
+                                                            |> Flow.seq syncStorageList
 
                                                     Err error ->
                                                         addToast False (storageDeleteErrorMessage error)
@@ -7035,6 +7105,7 @@ deleteStorageRevisions stepId =
             \applied ->
                 Flow.over storageView (\view -> List.foldl (storageViewWithoutRevision stepId) view applied)
                     |> Flow.seq syncStorageOrder
+                    |> Flow.seq syncStorageList
         , errorMessage = storageDeleteErrorMessage
         }
 
@@ -7243,3 +7314,344 @@ openStepAt stepId mCommit_ =
                     Nothing ->
                         Flow.pure ()
             )
+
+
+storageListElementId : String
+storageListElementId =
+    "storage-panel-list"
+
+
+storageColumnsHeaderId : String
+storageColumnsHeaderId =
+    "storage-panel-columns"
+
+
+storageRowElementId : String -> String
+storageRowElementId key =
+    "storage-row-" ++ key
+
+
+adjustStorageListScroll : Float -> Flow Model (Maybe Float)
+adjustStorageListScroll delta =
+    callJs "adjustStorageScrollTop"
+        (\_ ->
+            Encode.object
+                [ ( "id", Encode.string storageListElementId )
+                , ( "delta", Encode.float delta )
+                ]
+        )
+        (Decode.nullable Decode.float)
+        ()
+
+
+toggleStoragePanelAndList : Flow Model ()
+toggleStoragePanelAndList =
+    toggleStoragePanel
+        |> Flow.seq
+            (Flow.get
+                |> Flow.andThen
+                    (\model ->
+                        if Model.getStorageOpen model then
+                            Flow.over storageList (\state -> { state | scrollTop = 0, focusedRow = Nothing })
+                                |> Flow.seq syncStorageList
+
+                        else
+                            Flow.over storageList (\state -> { state | focusedRow = Nothing })
+                    )
+            )
+
+
+setStorageScroll : Float -> Float -> Float -> Flow Model ()
+setStorageScroll scrollTop viewportHeight width =
+    Flow.get
+        |> Flow.andThen
+            (\model ->
+                let
+                    state =
+                        Model.getStorageList model
+
+                    nextScrollTop =
+                        max 0 scrollTop
+
+                    nextViewportHeight =
+                        if viewportHeight > 0 then
+                            max 1 (viewportHeight - state.headerHeight)
+
+                        else
+                            state.viewportHeight
+
+                    scrollChanged =
+                        abs (nextScrollTop - state.scrollTop) > Model.storageRowOverscan / 2
+
+                    viewportChanged =
+                        abs (nextViewportHeight - state.viewportHeight) > 0.5
+
+                    widthChanged =
+                        width > 0 && state.width > 0 && abs (width - state.width) > 0.5
+                in
+                if not scrollChanged && not viewportChanged && not widthChanged then
+                    Flow.pure ()
+
+                else
+                    Flow.over storageList
+                        (\current ->
+                            { current
+                                | scrollTop = nextScrollTop
+                                , viewportHeight = nextViewportHeight
+                                , width =
+                                    if width > 0 then
+                                        width
+
+                                    else
+                                        current.width
+                                , generation =
+                                    if widthChanged then
+                                        current.generation + 1
+
+                                    else
+                                        current.generation
+                            }
+                        )
+                        |> Flow.seq measureStorageWindow
+            )
+
+
+syncStorageList : Flow Model ()
+syncStorageList =
+    Flow.get
+        |> Flow.andThen
+            (\model ->
+                if not (Model.getStorageOpen model) then
+                    Flow.pure ()
+
+                else
+                    let
+                        headerHeight =
+                            (Model.getStorageList model).headerHeight
+                    in
+                    if headerHeight <= 0 then
+                        Flow.attemptTaskWith
+                            (\result ->
+                                case result of
+                                    Ok ( viewport, columns ) ->
+                                        applyStorageListViewport viewport columns.element.height
+
+                                    Err _ ->
+                                        Flow.over storageList (\state -> { state | scrollTop = 0 })
+                                            |> Flow.seq measureStorageWindow
+                            )
+                            (Task.map2 Tuple.pair (Dom.getViewportOf storageListElementId) (Dom.getElement storageColumnsHeaderId))
+
+                    else
+                        Flow.attemptTaskWith
+                            (\result ->
+                                case result of
+                                    Ok viewport ->
+                                        applyStorageListViewport viewport headerHeight
+
+                                    Err _ ->
+                                        Flow.over storageList (\state -> { state | scrollTop = 0 })
+                                            |> Flow.seq measureStorageWindow
+                            )
+                            (Dom.getViewportOf storageListElementId)
+            )
+
+
+applyStorageListViewport : Dom.Viewport -> Float -> Flow Model ()
+applyStorageListViewport viewport headerHeight =
+    Flow.over storageList
+        (\state ->
+            { state
+                | scrollTop = max 0 viewport.viewport.y
+                , headerHeight = headerHeight
+                , viewportHeight =
+                    if viewport.viewport.height > 0 then
+                        max 1 (viewport.viewport.height - headerHeight)
+
+                    else
+                        state.viewportHeight
+                , width = viewport.viewport.width
+                , generation = state.generation + 1
+            }
+        )
+        |> Flow.seq measureStorageWindow
+
+
+measureStorageWindow : Flow Model ()
+measureStorageWindow =
+    Flow.get
+        |> Flow.andThen
+            (\model ->
+                if not (Model.getStorageOpen model) then
+                    Flow.pure ()
+
+                else
+                    let
+                        state =
+                            Model.getStorageList model
+
+                        rows =
+                            Model.storageRows model
+
+                        rendered =
+                            (Model.storageRowWindow state rows).rendered
+
+                        validKeys =
+                            Set.fromList (List.map Model.storageRowKey rows)
+
+                        prunedHeights =
+                            Dict.filter (\key _ -> Set.member key validKeys) state.heights
+
+                        staleKeys =
+                            rendered
+                                |> List.filter
+                                    (\view ->
+                                        case Dict.get (Model.storageRowKey view.row) prunedHeights of
+                                            Just metrics ->
+                                                metrics.generation /= state.generation
+
+                                            Nothing ->
+                                                True
+                                    )
+                                |> List.map (\view -> Model.storageRowKey view.row)
+                    in
+                    if List.isEmpty staleKeys then
+                        if prunedHeights /= state.heights then
+                            Flow.over storageList (\current -> { current | heights = prunedHeights })
+
+                        else
+                            Flow.pure ()
+
+                    else
+                        let
+                            measuredGeneration =
+                                state.generation
+
+                            measurementCodec =
+                                Flow.Codec
+                                    (\entry ->
+                                        case entry of
+                                            Just ( key, height ) ->
+                                                Encode.object
+                                                    [ ( "key", Encode.string key )
+                                                    , ( "height", Encode.float height )
+                                                    ]
+
+                                            Nothing ->
+                                                Encode.null
+                                    )
+                                    (Decode.nullable
+                                        (Decode.map2 Tuple.pair
+                                            (Decode.field "key" Decode.string)
+                                            (Decode.field "height" Decode.float)
+                                        )
+                                    )
+                        in
+                        Flow.batch staleKeys
+                            |> Flow.andThen
+                                (\key ->
+                                    Flow.attemptTaskWith
+                                        (\result ->
+                                            case result of
+                                                Ok element ->
+                                                    Flow.pure (Just ( key, element.element.height ))
+
+                                                Err _ ->
+                                                    Flow.pure Nothing
+                                        )
+                                        (Dom.getElement (storageRowElementId key))
+                                )
+                            |> Flow.gather measurementCodec
+                            |> Flow.andThen
+                                (\entries ->
+                                    Flow.get
+                                        |> Flow.andThen
+                                            (\currentModel ->
+                                                let
+                                                    currentState =
+                                                        Model.getStorageList currentModel
+                                                in
+                                                if currentState.generation /= measuredGeneration then
+                                                    Flow.pure ()
+
+                                                else
+                                                    let
+                                                        updatedHeights =
+                                                            List.foldl
+                                                                (\entry heights ->
+                                                                    case entry of
+                                                                        Just ( key, height ) ->
+                                                                            Dict.insert key { height = height, generation = measuredGeneration } heights
+
+                                                                        Nothing ->
+                                                                            heights
+                                                                )
+                                                                (Dict.filter (\key _ -> Set.member key validKeys) currentState.heights)
+                                                                entries
+                                                    in
+                                                    Flow.over storageList
+                                                        (\current ->
+                                                            { current | heights = updatedHeights }
+                                                        )
+                                                        |> Flow.seq
+                                                            (Flow.attemptTaskWith
+                                                                (\viewportResult ->
+                                                                    case viewportResult of
+                                                                        Ok viewport ->
+                                                                            let
+                                                                                scrollDelta =
+                                                                                    Model.storageScrollDeltaAfterHeights
+                                                                                        { currentState | scrollTop = viewport.viewport.y }
+                                                                                        rows
+                                                                                        updatedHeights
+                                                                            in
+                                                                            if abs scrollDelta > 0.5 then
+                                                                                adjustStorageListScroll scrollDelta
+                                                                                    |> Flow.andThen
+                                                                                        (\maybeScrollTop ->
+                                                                                            case maybeScrollTop of
+                                                                                                Just scrollTop ->
+                                                                                                    Flow.over storageList
+                                                                                                        (\current ->
+                                                                                                            { current | scrollTop = scrollTop }
+                                                                                                        )
+
+                                                                                                Nothing ->
+                                                                                                    Flow.pure ()
+                                                                                        )
+
+                                                                            else
+                                                                                Flow.pure ()
+
+                                                                        Err _ ->
+                                                                            Flow.pure ()
+                                                                )
+                                                                (Dom.getViewportOf storageListElementId)
+                                                            )
+                                            )
+                                )
+            )
+
+
+setStorageRowFocused : String -> Flow Model ()
+setStorageRowFocused key =
+    Flow.over storageList
+        (\state ->
+            if state.focusedRow == Just key then
+                state
+
+            else
+                { state | focusedRow = Just key }
+        )
+
+
+clearStorageRowFocused : String -> Flow Model ()
+clearStorageRowFocused key =
+    Flow.over storageList
+        (\state ->
+            if state.focusedRow == Just key then
+                { state | focusedRow = Nothing }
+
+            else
+                state
+        )

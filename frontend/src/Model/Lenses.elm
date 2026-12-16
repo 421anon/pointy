@@ -1239,7 +1239,12 @@ storageOpen =
 
 storageView : Lens ls Model (ApiData Model.StorageView) x y
 storageView =
-    lens ".storageView" Model.getStorageView (\(Model m) view -> Model { m | storageView = view })
+    lens ".storageView" Model.getStorageView (\model view -> Model.withStorageView view model)
+
+
+streamedStorageView : Lens ls Model (Maybe Model.StorageView) x y
+streamedStorageView =
+    lens ".streamedStorageView" Model.getStreamedStorageView (\(Model m) view -> Model { m | streamedStorageView = view })
 
 
 storageOrder : Lens ls Model Model.StorageOrder x y
@@ -1418,3 +1423,8 @@ toastHistory =
 needsIntro : Lens ls { a | needsIntro : b } b x y
 needsIntro =
     lens ".needsIntro" .needsIntro (\t needsIntro_ -> { t | needsIntro = needsIntro_ })
+
+
+storageList : Lens ls Model Model.StorageListState x y
+storageList =
+    lens ".storageList" Model.getStorageList (\(Model m) list -> Model { m | storageList = list })

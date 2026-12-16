@@ -257,6 +257,11 @@ subscriptions model =
         , areaCaptureSubscription model
         , Time.every (60 * 1000) (\time -> Flow.setAll now time |> Flow.seq Actions.refreshVisibleAgentSession)
         , statusBarClockSubscription model
+        , if Model.Core.getStorageOpen model then
+            Browser.Events.onResize (\_ _ -> Actions.syncStorageList)
+
+          else
+            Sub.none
         , Browser.Events.onKeyDown Organize.shortcutDecoder
         , Ports.organizeDragIn Organize.onOrganizeDragEvent
         , Ports.agentAutoApplyIn Actions.syncAgentAutoApply

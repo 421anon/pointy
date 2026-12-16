@@ -5,7 +5,7 @@ import Actions
 import Api.ApiData as ApiData exposing (ApiData)
 import Dict exposing (Dict)
 import Flow exposing (Flow)
-import Html exposing (Html)
+import Html exposing (Attribute, Html)
 import Html.Attributes exposing (action, attribute, autofocus, class, classList, disabled, href, id, method, placeholder, rel, selected, style, target, title, type_, value)
 import Html.Events as Events
 import Html.Extra as Html
@@ -14,10 +14,10 @@ import Html.Lazy
 import Iso8601
 import Json.Decode as Decode
 import List.Extra as List
-import Model.Core as Model exposing (BackendConnection(..), ClusterStatus(..), Model, StorageBlocker(..), StorageCapacity, StorageFilter(..), StorageGroup, StorageKind(..), StorageRevision, StorageSort(..), StorageState(..), StorageView, TrayState(..), TrayStep)
+import Model.Core as Model exposing (BackendConnection(..), ClusterStatus(..), Model, StorageBlocker(..), StorageCapacity, StorageFilter(..), StorageGroup, StorageKind(..), StorageRevision, StorageRow(..), StorageSort(..), StorageState(..), StorageView, TrayState(..), TrayStep)
 import Model.Lenses exposing (loadedProjects, route, toastHistory)
 import Model.Lib exposing (canonicalNamePath, canonicalPathNames, rootProjectName)
-import Route
+import Route exposing (Route)
 import Set exposing (Set)
 import Time
 import Time.Distance
@@ -1155,7 +1155,7 @@ viewStorageControl model =
         , class "status-bar__control status-bar__storage-control"
         , classList [ ( "status-bar__control--active", Model.getStorageOpen model ) ]
         , type_ "button"
-        , Events.onClick Actions.toggleStoragePanel
+        , Events.onClick Actions.toggleStoragePanelAndList
         , title "Storage"
         , attribute "aria-label" label
         , attribute "aria-controls" Actions.storagePanelId
@@ -1248,7 +1248,7 @@ viewStoragePanel model =
                     [ class "icon-btn storage-panel__header-btn"
                     , classList [ ( "storage-panel__header-btn--active", helpOpen ) ]
                     , type_ "button"
-                    , Events.onClick Actions.toggleStorageHelp
+                    , Events.onClick (Actions.toggleStorageHelp |> Flow.seq Actions.syncStorageList)
                     , title "How storage space is measured"
                     , attribute "aria-label" "How storage space is measured"
                     , attribute "aria-expanded" (boolText helpOpen)
@@ -1259,7 +1259,7 @@ viewStoragePanel model =
                     [ class "icon-btn storage-panel__header-btn"
                     , classList [ ( "storage-panel__header-btn--active", fullscreen ) ]
                     , type_ "button"
-                    , Events.onClick Actions.toggleStorageFullscreen
+                    , Events.onClick (Actions.toggleStorageFullscreen |> Flow.seq Actions.syncStorageList)
                     , title
                         (if fullscreen then
                             "Exit fullscreen (Esc)"
@@ -1330,23 +1330,11 @@ storagePanelEscapeDecoder =
 viewStorageContent : Model -> StorageView -> Html (Flow Model ())
 viewStorageContent model snapshot =
     let
-        stepRoutes =
-            storageStepRoutes model
-
         allGroups =
-            Model.summarizeAllStorageGroups stepRoutes snapshot
-
-        visibleGroups =
-            Model.filterStorageGroups
-                (Model.getStorageQuery model)
-                (Model.getStorageFilter model)
-                allGroups
+            Model.getStorageGroups model
 
         groups =
-            Model.orderStorageGroups
-                (Model.getStorageSort model)
-                (Model.getStorageOrder model).stepIds
-                visibleGroups
+            Model.storageVisibleGroups model
 
         hasFilters =
             not (String.isEmpty (String.trim (Model.getStorageQuery model)))
@@ -1373,7 +1361,7 @@ viewStorageContent model snapshot =
                     , Html.button
                         [ class "btn storage-panel__clear-btn"
                         , type_ "button"
-                        , Events.onClick Actions.clearStorageFilters
+                        , Events.onClick (Actions.clearStorageFilters |> Flow.seq Actions.syncStorageList)
                         ]
                         [ Html.text "Clear filters" ]
                     ]
@@ -1381,37 +1369,7 @@ viewStorageContent model snapshot =
 
             else
                 ( "list"
-                , Html.div
-                    [ classList
-                        [ ( "storage-panel__list", True )
-                        , ( "storage-panel__list--cold", snapshot.coldConfigured )
-                        ]
-                    ]
-                    [ Html.div [ class "storage-panel__columns" ]
-                        ([ Html.span [] [ Html.text "Step / revision" ]
-                         , Html.span [ class "storage-panel__size" ] [ Html.text "Local" ]
-                         ]
-                            ++ (if snapshot.coldConfigured then
-                                    [ Html.span [ class "storage-panel__size" ] [ Html.text "Cold" ] ]
-
-                                else
-                                    []
-                               )
-                            ++ [ Html.span [ class "storage-panel__actions-col" ] [ Html.text "Actions" ] ]
-                        )
-                    , Html.Keyed.node "div"
-                        [ class "storage-panel__rows"
-                        , attribute "role" "list"
-                        ]
-                        (List.map
-                            (\group ->
-                                ( String.fromInt group.stepId
-                                , viewStorageGroup model snapshot.coldConfigured stepRoutes (Model.getStorageExpandedSteps model) group
-                                )
-                            )
-                            groups
-                        )
-                    ]
+                , viewStorageList model snapshot.coldConfigured groups
                 )
 
         sections =
@@ -1462,6 +1420,74 @@ viewStorageContent model snapshot =
     Html.Keyed.node "div"
         [ class "storage-panel__content" ]
         (List.filterMap identity sections)
+
+
+viewStorageList : Model -> Bool -> List StorageGroup -> Html (Flow Model ())
+viewStorageList model coldConfigured groups =
+    let
+        stepRoutes =
+            storageStepRoutes model
+
+        rows =
+            Model.storageRowsForGroups (Model.getStorageExpandedSteps model) groups
+
+        listState =
+            Model.getStorageList model
+
+        window =
+            Model.storageRowWindow listState rows
+
+        renderedGroups =
+            renderedStorageGroups window.rendered
+    in
+    Html.div
+        [ id Actions.storageListElementId
+        , classList
+            [ ( "storage-panel__list", True )
+            , ( "storage-panel__list--cold", coldConfigured )
+            ]
+        , Events.on "scroll"
+            (Decode.map3 Actions.setStorageScroll
+                (Decode.at [ "target", "scrollTop" ] Decode.float)
+                (Decode.at [ "target", "clientHeight" ] Decode.float)
+                (Decode.at [ "target", "clientWidth" ] Decode.float)
+            )
+        ]
+        [ Html.div [ id Actions.storageColumnsHeaderId, class "storage-panel__columns" ]
+            ([ Html.span [] [ Html.text "Step / revision" ]
+             , Html.span [ class "storage-panel__size" ] [ Html.text "Local" ]
+             ]
+                ++ (if coldConfigured then
+                        [ Html.span [ class "storage-panel__size" ] [ Html.text "Cold" ] ]
+
+                    else
+                        []
+                   )
+                ++ [ Html.span [ class "storage-panel__actions-col" ] [ Html.text "Actions" ] ]
+            )
+        , Html.Keyed.node "div"
+            [ class "storage-panel__rows"
+            , attribute "role" "list"
+            , style "height" (storagePx window.totalHeight)
+            ]
+            (List.indexedMap
+                (\groupIndex group ->
+                    let
+                        key =
+                            String.fromInt group.stepId
+                    in
+                    case Dict.get groupIndex renderedGroups of
+                        Just renderedGroup ->
+                            ( key
+                            , viewStorageWindowGroup model coldConfigured stepRoutes (List.length groups) renderedGroup
+                            )
+
+                        Nothing ->
+                            ( key, Html.div [] [] )
+                )
+                groups
+            )
+        ]
 
 
 viewStorageHelp : Bool -> Html msg
@@ -1543,7 +1569,7 @@ viewStorageToolbar model snapshot inUseCount issueCount visibleGroups =
                  , classList [ ( "storage-panel__filter-btn--active", activeFilter == target ) ]
                  , type_ "button"
                  , attribute "aria-pressed" (boolText (activeFilter == target))
-                 , Events.onClick (Actions.setStorageFilter target)
+                 , Events.onClick (Actions.setStorageFilter target |> Flow.seq Actions.syncStorageList)
                  ]
                     ++ (Maybe.map (title >> List.singleton) mTooltip |> Maybe.withDefault [])
                 )
@@ -1586,14 +1612,14 @@ viewStorageToolbar model snapshot inUseCount issueCount visibleGroups =
                 , value query
                 , placeholder "Filter steps, #id, or commit…"
                 , attribute "aria-label" "Filter steps, IDs, or commit hashes"
-                , Events.onInput Actions.setStorageQuery
+                , Events.onInput (\nextQuery -> Actions.setStorageQuery nextQuery |> Flow.seq Actions.syncStorageList)
                 ]
                 []
             , Html.viewIf (not (String.isEmpty query)) <|
                 Html.button
                     [ class "icon-btn storage-panel__search-clear"
                     , type_ "button"
-                    , Events.onClick (Actions.setStorageQuery "")
+                    , Events.onClick (Actions.setStorageQuery "" |> Flow.seq Actions.syncStorageList)
                     , title "Clear filter"
                     , attribute "aria-label" "Clear filter"
                     ]
@@ -1648,7 +1674,7 @@ viewStorageToolbar model snapshot inUseCount issueCount visibleGroups =
             [ Html.select
                 [ class "storage-panel__sort"
                 , attribute "aria-label" "Sort steps"
-                , Events.onInput (decodeSort >> Actions.setStorageSort)
+                , Events.onInput (\value -> decodeSort value |> Actions.setStorageSort |> Flow.seq Actions.syncStorageList)
                 ]
                 ([ Html.option [ value "size", selected (activeSort == SortStorageSize) ] [ Html.text "Largest" ]
                  , Html.option [ value "local", selected (activeSort == SortStorageLocal) ] [ Html.text "Local size" ]
@@ -1668,7 +1694,7 @@ viewStorageToolbar model snapshot inUseCount issueCount visibleGroups =
                 [ class "icon-btn storage-panel__expand-all"
                 , type_ "button"
                 , disabled (List.isEmpty visibleStepIds)
-                , Events.onClick (Actions.toggleAllStorageSteps visibleStepIds)
+                , Events.onClick (Actions.toggleAllStorageSteps visibleStepIds |> Flow.seq Actions.syncStorageList)
                 , title
                     (if allExpanded then
                         "Collapse all steps"
@@ -2089,39 +2115,232 @@ storageRevisionRewarmable revision =
     revision.cold > 0 && (revision.state == StorageCold || revision.state == StorageFailed)
 
 
-viewStorageGroup : Model -> Bool -> Dict Int Route.Route -> Set Int -> StorageGroup -> Html (Flow Model ())
-viewStorageGroup model coldConfigured stepRoutes expandedSteps group =
+type alias RenderedStorageRevision =
+    { rowView : Model.StorageRowView
+    , revision : StorageRevision
+    , revisionIndex : Int
+    }
+
+
+type alias RenderedStorageGroup =
+    { groupIndex : Int
+    , group : StorageGroup
+    , stepRow : Maybe Model.StorageRowView
+    , revisions : List RenderedStorageRevision
+    }
+
+
+renderedStorageGroups : List Model.StorageRowView -> Dict Int RenderedStorageGroup
+renderedStorageGroups views =
+    views
+        |> List.foldl
+            (\rowView accumulated ->
+                case rowView.row of
+                    StorageGroupRow groupIndex group ->
+                        Dict.update groupIndex
+                            (\current ->
+                                Just
+                                    { groupIndex = groupIndex
+                                    , group = group
+                                    , stepRow = Just rowView
+                                    , revisions =
+                                        Maybe.map .revisions current
+                                            |> Maybe.withDefault []
+                                    }
+                            )
+                            accumulated
+
+                    StorageRevisionRow groupIndex revisionIndex group revision ->
+                        Dict.update groupIndex
+                            (\current ->
+                                let
+                                    entry =
+                                        Maybe.withDefault
+                                            { groupIndex = groupIndex
+                                            , group = group
+                                            , stepRow = Nothing
+                                            , revisions = []
+                                            }
+                                            current
+                                in
+                                Just
+                                    { entry
+                                        | revisions =
+                                            { rowView = rowView
+                                            , revision = revision
+                                            , revisionIndex = revisionIndex
+                                            }
+                                                :: entry.revisions
+                                    }
+                            )
+                            accumulated
+            )
+            Dict.empty
+        |> Dict.map
+            (\_ entry ->
+                { entry | revisions = List.reverse entry.revisions }
+            )
+
+
+viewStorageWindowGroup :
+    Model
+    -> Bool
+    -> Dict Int Route
+    -> Int
+    -> RenderedStorageGroup
+    -> Html (Flow Model ())
+viewStorageWindowGroup model coldConfigured stepRoutes totalGroups renderedGroup =
     let
-        expanded =
-            Set.member group.stepId expandedSteps
+        baseGroup =
+            renderedGroup.group
+
+        group =
+            { baseGroup
+                | removed =
+                    not (Dict.member baseGroup.stepId stepRoutes)
+                        && List.all (.currentName >> (==) Nothing) baseGroup.revisions
+            }
 
         childrenId =
             "storage-step-children-" ++ String.fromInt group.stepId
-    in
-    Html.div [ class "storage-panel__group", attribute "role" "listitem" ]
-        [ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group
-        , Html.Keyed.node "div"
-            [ id childrenId
-            , class "storage-panel__children"
-            , attribute "role" "list"
-            ]
-            (if expanded then
-                List.map
-                    (\revision ->
+
+        firstRevisionTop =
+            renderedGroup.revisions
+                |> List.head
+                |> Maybe.map (\entry -> entry.rowView.top)
+                |> Maybe.withDefault 0
+
+        childrenHeight =
+            case List.reverse renderedGroup.revisions |> List.head of
+                Just entry ->
+                    let
+                        listState =
+                            Model.getStorageList model
+                    in
+                    max 0 (entry.rowView.top + Model.storageRowHeight listState entry.rowView.row - firstRevisionTop)
+
+                Nothing ->
+                    0
+
+        stepEntry =
+            case renderedGroup.stepRow of
+                Just stepRowView ->
+                    let
+                        expanded =
+                            Set.member group.stepId (Model.getStorageExpandedSteps model)
+                    in
+                    viewStorageStepRow
+                        model
+                        coldConfigured
+                        stepRoutes
+                        childrenId
+                        expanded
+                        group
+                        (renderedGroup.groupIndex > 0)
+                        (storageRowAttributes stepRowView.top stepRowView)
+
+                Nothing ->
+                    Html.div [] []
+
+        renderedRevisions =
+            renderedGroup.revisions
+                |> List.map (\entry -> ( entry.revisionIndex, entry ))
+                |> Dict.fromList
+
+        revisionCount =
+            List.length group.revisions
+
+        bucketCount =
+            (revisionCount + Model.storageRevisionBucketSize - 1) // Model.storageRevisionBucketSize
+
+        bucketEntry bucketIndex =
+            let
+                startIndex =
+                    bucketIndex * Model.storageRevisionBucketSize
+
+                bucketRows =
+                    group.revisions
+                        |> List.drop startIndex
+                        |> List.take Model.storageRevisionBucketSize
+                        |> List.indexedMap
+                            (\offset revision ->
+                                let
+                                    revisionIndex =
+                                        startIndex + offset
+                                in
+                                Dict.get revisionIndex renderedRevisions
+                                    |> Maybe.map (\entry -> ( revisionIndex, revision, entry.rowView ))
+                            )
+                        |> List.filterMap identity
+            in
+            ( String.fromInt bucketIndex
+            , Html.Keyed.node "div"
+                [ attribute "role" "presentation" ]
+                (List.map
+                    (\( revisionIndex, revision, rowView ) ->
                         ( Model.storageRevisionKey revision
-                        , viewStorageRow model coldConfigured stepRoutes group.name revision
+                        , viewStorageRow
+                            model
+                            coldConfigured
+                            stepRoutes
+                            group.name
+                            revision
+                            (storageRowAttributes (rowView.top - firstRevisionTop) rowView
+                                ++ [ attribute "aria-posinset" (String.fromInt (revisionIndex + 1))
+                                   , attribute "aria-setsize" (String.fromInt revisionCount)
+                                   ]
+                            )
                         )
                     )
-                    group.revisions
-
-             else
-                []
+                    bucketRows
+                )
             )
+    in
+    Html.Keyed.node "div"
+        [ class "storage-panel__group"
+        , attribute "role" "listitem"
+        , attribute "aria-posinset" (String.fromInt (renderedGroup.groupIndex + 1))
+        , attribute "aria-setsize" (String.fromInt totalGroups)
+        ]
+        [ ( "step", stepEntry )
+        , ( "children"
+          , Html.Keyed.node "div"
+                [ id childrenId
+                , classList
+                    [ ( "storage-panel__children", True )
+                    , ( "storage-panel__children--filled", not (List.isEmpty renderedGroup.revisions) )
+                    ]
+                , attribute "role" "list"
+                , style "top" (storagePx firstRevisionTop)
+                , style "height" (storagePx childrenHeight)
+                ]
+                (List.range 0 (bucketCount - 1)
+                    |> List.map bucketEntry
+                )
+          )
         ]
 
 
-viewStorageStepRow : Model -> Bool -> Dict Int Route.Route -> String -> Bool -> StorageGroup -> Html (Flow Model ())
-viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group =
+storageRowAttributes : Float -> Model.StorageRowView -> List (Attribute (Flow Model ()))
+storageRowAttributes top rowView =
+    let
+        key =
+            Model.storageRowKey rowView.row
+    in
+    [ id (Actions.storageRowElementId key)
+    , style "top" (storagePx top)
+    , Events.on "focusin" (Decode.succeed (Actions.setStorageRowFocused key))
+    , Events.on "focusout" (Decode.succeed (Actions.clearStorageRowFocused key))
+    ]
+
+
+storagePx : Float -> String
+storagePx value =
+    String.fromFloat value ++ "px"
+
+
+viewStorageStepRow : Model -> Bool -> Dict Int Route -> String -> Bool -> StorageGroup -> Bool -> List (Attribute (Flow Model ())) -> Html (Flow Model ())
+viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group bordered rowAttributes =
     let
         pending =
             Model.getStorageMoving model
@@ -2201,7 +2420,7 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group =
                                 , classList [ ( "storage-panel__rev-action--starting", rewarming ) ]
                                 , type_ "button"
                                 , disabled (rewarming || busy || group.blocked /= Nothing)
-                                , Events.onClick (Actions.storageRewarmStepRevisions group.stepId)
+                                , Events.onClick (Actions.storageRewarmStepRevisions group.stepId |> Flow.seq Actions.syncStorageList)
                                 , title
                                     ((if rewarming then
                                         "Rewarming "
@@ -2236,7 +2455,7 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group =
                                 [ class "icon-btn storage-panel__rev-action storage-panel__rev-action--freeze"
                                 , type_ "button"
                                 , disabled (starting || busy || group.blocked /= Nothing)
-                                , Events.onClick (Actions.confirmStorageStepFreezeOld group.stepId group.name oldLocalRevisions)
+                                , Events.onClick (Actions.confirmStorageStepFreezeOld group.stepId group.name oldLocalRevisions |> Flow.seq Actions.syncStorageList)
                                 , title
                                     ("Freeze "
                                         ++ storageCount (List.length oldLocalRevisions) "old revision" "old revisions"
@@ -2266,7 +2485,7 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group =
                                 , classList [ ( "storage-panel__rev-action--starting", starting ) ]
                                 , type_ "button"
                                 , disabled (starting || busy || group.blocked /= Nothing)
-                                , Events.onClick (Actions.confirmStorageStepOffload group.stepId group.name group.movableLocal group.localRevisionCount)
+                                , Events.onClick (Actions.confirmStorageStepOffload group.stepId group.name group.movableLocal group.localRevisionCount |> Flow.seq Actions.syncStorageList)
                                 , title
                                     ((if starting then
                                         "Starting to freeze "
@@ -2301,7 +2520,7 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group =
                                 [ class "icon-btn storage-panel__rev-action storage-panel__rev-action--delete"
                                 , type_ "button"
                                 , disabled (busy || group.blocked /= Nothing)
-                                , Events.onClick (Actions.confirmStorageStepDeleteOld group.stepId group.name oldDeletableRevisions)
+                                , Events.onClick (Actions.confirmStorageStepDeleteOld group.stepId group.name oldDeletableRevisions |> Flow.seq Actions.syncStorageList)
                                 , title
                                     ("Delete "
                                         ++ storageCount (List.length oldDeletableRevisions) "old revision" "old revisions"
@@ -2368,16 +2587,23 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group =
             else
                 []
     in
-    Html.div [ class "storage-panel__step-row" ]
+    Html.div
+        (classList
+            [ ( "storage-panel__step-row", True )
+            , ( "storage-panel__window-row", True )
+            , ( "storage-panel__step-row--bordered", bordered )
+            ]
+            :: rowAttributes
+        )
         ([ Html.div
             [ class "storage-panel__step-main"
-            , Events.onClick (Actions.toggleStorageStepExpanded group.stepId)
+            , Events.onClick (Actions.toggleStorageStepExpanded group.stepId |> Flow.seq Actions.syncStorageList)
             ]
             [ Html.div [ class "storage-panel__step-heading" ]
                 [ Html.button
                     [ class "storage-panel__step-toggle"
                     , type_ "button"
-                    , Events.stopPropagationOn "click" (Decode.succeed ( Actions.toggleStorageStepExpanded group.stepId, True ))
+                    , Events.stopPropagationOn "click" (Decode.succeed ( Actions.toggleStorageStepExpanded group.stepId |> Flow.seq Actions.syncStorageList, True ))
                     , attribute "aria-expanded" (boolText expanded)
                     , attribute "aria-controls" childrenId
                     ]
@@ -2424,7 +2650,7 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group =
         )
 
 
-viewStorageStepId : Dict Int Route.Route -> Int -> Html (Flow Model ())
+viewStorageStepId : Dict Int Route -> Int -> Html (Flow Model ())
 viewStorageStepId stepRoutes stepId =
     case Dict.get stepId stepRoutes of
         Just route_ ->
@@ -2440,7 +2666,7 @@ viewStorageStepId stepRoutes stepId =
             Html.span [ class "storage-panel__step-id" ] [ Html.text ("#" ++ String.fromInt stepId) ]
 
 
-storageStepRoutes : Model -> Dict Int Route.Route
+storageStepRoutes : Model -> Dict Int Route
 storageStepRoutes model =
     let
         currentPath =
@@ -2491,8 +2717,8 @@ storageKindTooltip kind =
             "Files uploaded from your computer or a scratch directory"
 
 
-viewStorageRow : Model -> Bool -> Dict Int Route.Route -> String -> StorageRevision -> Html (Flow Model ())
-viewStorageRow model coldConfigured stepRoutes parentName revision =
+viewStorageRow : Model -> Bool -> Dict Int Route -> String -> StorageRevision -> List (Attribute (Flow Model ())) -> Html (Flow Model ())
+viewStorageRow model coldConfigured stepRoutes parentName revision rowAttributes =
     let
         blockedId =
             "storage-blocked-" ++ String.fromInt revision.step ++ "-" ++ revision.revision
@@ -2532,12 +2758,15 @@ viewStorageRow model coldConfigured stepRoutes parentName revision =
                     Nothing
     in
     Html.div
-        [ classList
+        ([ classList
             [ ( "storage-panel__row", True )
             , ( "storage-panel__row--cold", revision.state == StorageCold )
+            , ( "storage-panel__window-row", True )
             ]
-        , attribute "role" "listitem"
-        ]
+         , attribute "role" "listitem"
+         ]
+            ++ rowAttributes
+        )
         ([ Html.div [ class "storage-panel__revision-main" ]
             [ Html.div [ class "storage-panel__name-row" ]
                 ([ Html.a
@@ -2610,7 +2839,7 @@ viewStorageRow model coldConfigured stepRoutes parentName revision =
         )
 
 
-storageBlockedReason : Int -> Dict Int Route.Route -> String -> Maybe StorageBlocker -> Html (Flow Model ())
+storageBlockedReason : Int -> Dict Int Route -> String -> Maybe StorageBlocker -> Html (Flow Model ())
 storageBlockedReason ownStepId stepRoutes blockedId blocked =
     let
         modifierClass =
@@ -2703,7 +2932,7 @@ storageRevisionRewarmButton model revision blockedId =
         , classList [ ( "storage-panel__rev-action--starting", rewarming ) ]
         , type_ "button"
         , disabled (busy || revision.blocked /= Nothing)
-        , Events.onClick (Actions.storageRewarmRevision revision)
+        , Events.onClick (Actions.storageRewarmRevision revision |> Flow.seq Actions.syncStorageList)
         , title
             ((if rewarming then
                 "Rewarming this revision ("
@@ -2745,7 +2974,7 @@ storageRevisionDeleteEntries model revision blockedId =
                 [ class "icon-btn storage-panel__rev-action storage-panel__rev-action--armed"
                 , type_ "button"
                 , disabled (Actions.storageRevisionActionPending model revision || revision.blocked /= Nothing)
-                , Events.onClick (Actions.storageDeleteRevision revision)
+                , Events.onClick (Actions.storageDeleteRevision revision |> Flow.seq Actions.syncStorageList)
                 , title ("Confirm deleting this revision. Frees up to " ++ Model.formatStorageSize revision.frees ++ ".")
                 , attribute "aria-label" ("Confirm delete revision " ++ String.left 7 revision.revision ++ ". Frees up to " ++ Model.formatStorageSize revision.frees ++ ".")
                 , attribute "aria-describedby" blockedId
@@ -2756,7 +2985,7 @@ storageRevisionDeleteEntries model revision blockedId =
           , Html.button
                 [ class "icon-btn storage-panel__rev-action storage-panel__rev-action--cancel"
                 , type_ "button"
-                , Events.onClick (Actions.disarmStorageDelete revision)
+                , Events.onClick (Actions.disarmStorageDelete revision |> Flow.seq Actions.syncStorageList)
                 , title "Cancel delete"
                 , attribute "aria-label" ("Cancel deleting revision " ++ String.left 7 revision.revision)
                 ]
@@ -2770,7 +2999,7 @@ storageRevisionDeleteEntries model revision blockedId =
                 [ class "icon-btn storage-panel__rev-action storage-panel__rev-action--delete"
                 , type_ "button"
                 , disabled (Actions.storageRevisionActionPending model revision || revision.blocked /= Nothing)
-                , Events.onClick (Actions.storageDeleteRevision revision)
+                , Events.onClick (Actions.storageDeleteRevision revision |> Flow.seq Actions.syncStorageList)
                 , title (storageDeleteTooltip revision)
                 , attribute "aria-label" ("Delete revision " ++ String.left 7 revision.revision ++ ". " ++ storageDeleteTooltip revision)
                 , attribute "aria-describedby" blockedId
@@ -2821,7 +3050,7 @@ storageRevisionMoveButton model revision blockedId =
             ]
         , type_ "button"
         , disabled (busy || revision.blocked /= Nothing)
-        , Events.onClick (Actions.confirmOffload revision)
+        , Events.onClick (Actions.confirmOffload revision |> Flow.seq Actions.syncStorageList)
         , title
             ((if starting then
                 "Starting to freeze this revision ("

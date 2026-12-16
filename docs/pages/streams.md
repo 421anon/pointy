@@ -6,7 +6,7 @@ description: "Follow step statuses, cluster activity, and ingest jobs as they ch
 
 ## Live event stream
 
-Open **one** `GET /events` connection for the application. It has no parameters and carries four named SSE events: `step-status`, `cluster-status`, `ingest-jobs`, and `storage`. On connect it sends the current `cluster-status`, `ingest-jobs`, and `storage` (once the backend has built its first storage view), then replays recent `step-status` snapshots, then sends each event as its state changes.
+Open **one** `GET /events` connection for the application. It carries the named SSE events `step-status`, `cluster-status`, `ingest-jobs`, and `storage`, plus `storage-patch` when the connection uses `?storagePatch=1`. On connect it sends the current `cluster-status`, `ingest-jobs`, and a full `storage` view (once the backend has built its first storage view), then replays recent `step-status` snapshots, then sends each event as its state changes.
 
 `step-status` events carry partial folder snapshots:
 
@@ -30,7 +30,7 @@ After subscribing, call `POST /project-status?project_id=1&commit=<hash>` to req
 A minimal browser listener is:
 
 ```js
-const events = new EventSource("/backend/events");
+const events = new EventSource("/backend/events?storagePatch=1");
 events.addEventListener("step-status", event => {
   const snapshot = JSON.parse(event.data);
   console.log(snapshot.projectId, snapshot.commit, snapshot.steps);
@@ -56,6 +56,6 @@ events.addEventListener("step-status", event => {
 
 `ingest-jobs` events carry every ingest job the backend tracks; [Ingest progress](files.md#ingest-progress) describes them.
 
-`storage` events carry the Storage panel's whole view, the same object `GET /storage` returns; [Cold storage](storage.md#cold-storage) says when it changes. A refresh requested by `GET /storage` is always sent, even when nothing but `updatedAt` changed, so an open panel sees the time of the last check. Clients showing cold status, such as the step status popover's Rewarm card, re-fetch `GET /step-inputs/cold` when a `storage` or `step-status` event arrives instead of polling.
+`storage` events carry the Storage panel's whole view, the same object `GET /storage` returns; [Cold storage](storage.md#cold-storage) says when it changes. By default every storage update is a full `storage` event. With `?storagePatch=1`, each connection starts with a full `storage` event and later updates are `storage-patch` events, except when more than half the revisions changed, which sends a full `storage` event. A `storage-patch` carries every top-level field of the full view except `revisions`, plus `length` (the new revision count) and `changed`, an array of `[index, revision]` pairs in ascending index order listing every changed revision up to the new length and every appended revision. Apply a `storage-patch` to the last view received on that connection: replace or append the listed revisions at their indices, truncate the list to `length`, and replace the other top-level fields wholesale. A full `storage` event replaces the view. A refresh requested by `GET /storage` is always sent, even when nothing but `updatedAt` changed, so an open panel sees the time of the last check. Clients showing cold status, such as the step status popover's Rewarm card, re-fetch `GET /step-inputs/cold` when a `storage`, `storage-patch`, or `step-status` event arrives instead of polling.
 
 The stream sends a `heartbeat` event with `{}` after about 30 idle seconds. A client that hears nothing for longer than that has lost the connection even if the browser has not noticed, and should reconnect. Ignore SSE comments, including connection padding. Responses use `Cache-Control: no-transform` and `X-Accel-Buffering: no`; preserve unbuffered, long-lived connections through your proxy. There are no SSE `id:` or `retry:` fields, and `Last-Event-ID` is not a resume cursor: a reconnect receives the current cluster status, ingest jobs, and storage view, and the replayed step statuses. Request fresh folder status after reconnecting when you need to establish current state beyond that replay.

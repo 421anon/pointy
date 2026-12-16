@@ -1168,6 +1168,31 @@ storageView =
         |> required "updatedAt" Iso8601Fast.decoder
 
 
+storagePatch : Decoder Model.StoragePatch
+storagePatch =
+    Decode.succeed Model.StoragePatch
+        |> required "coldConfigured" Decode.bool
+        |> required "local" Decode.int
+        |> required "cold" Decode.int
+        |> required "capacity" (Decode.nullable storageCapacity)
+        |> required "coldCapacity" (Decode.nullable storageCapacity)
+        |> required "scanning" Decode.bool
+        |> required "scanned" Decode.int
+        |> required "history" Decode.int
+        |> required "revisionCount" Decode.int
+        |> optional "error" (maybe Decode.string) Nothing
+        |> required "updatedAt" Iso8601Fast.decoder
+        |> required "length" Decode.int
+        |> required "changed" (Decode.list storagePatchChange)
+
+
+storagePatchChange : Decoder ( Int, Model.StorageRevision )
+storagePatchChange =
+    Decode.map2 Tuple.pair
+        (Decode.index 0 Decode.int)
+        (Decode.index 1 storageRevision)
+
+
 storageCapacity : Decoder Model.StorageCapacity
 storageCapacity =
     Decode.succeed Model.StorageCapacity

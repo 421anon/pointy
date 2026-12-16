@@ -50,6 +50,13 @@ function scrolledToBottom({ id, slack }) {
   return element !== null && element.scrollHeight - (element.scrollTop + element.clientHeight) < slack;
 }
 
+function adjustStorageScrollTop({ id, delta }) {
+  const element = document.getElementById(id);
+  if (!element) return null;
+  element.scrollTop += delta;
+  return element.scrollTop;
+}
+
 export function connectPorts(app) {
   const ffiFns = {
     openDialog,
@@ -72,6 +79,7 @@ export function connectPorts(app) {
     requestNotificationPermission,
     notifyAgentTurn: (turn) => notifyAgentTurn(app, turn),
     scrolledToBottom,
+    adjustStorageScrollTop,
   };
 
   installGutterDragListeners(app);

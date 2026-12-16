@@ -243,6 +243,23 @@ type alias StorageView =
     }
 
 
+type alias StoragePatch =
+    { coldConfigured : Bool
+    , local : Int
+    , cold : Int
+    , capacity : Maybe StorageCapacity
+    , coldCapacity : Maybe StorageCapacity
+    , scanning : Bool
+    , scanned : Int
+    , history : Int
+    , revisionCount : Int
+    , error : Maybe String
+    , updatedAt : Time.Posix
+    , length : Int
+    , changed : List ( Int, StorageRevision )
+    }
+
+
 type StorageBlocker
     = StorageBlockerStep Int String String
     | StorageBlockerError String
@@ -372,19 +389,6 @@ summarizeStorageGroups snapshot =
     in
     Dict.toList revisionsByStep
         |> List.map (\( stepId, revisions ) -> summarizeStorageGroup stepId (List.length revisions) revisions)
-
-
-summarizeAllStorageGroups : Dict Int Route.Route -> StorageView -> List StorageGroup
-summarizeAllStorageGroups stepRoutes snapshot =
-    summarizeStorageGroups snapshot
-        |> List.map
-            (\group ->
-                { group
-                    | removed =
-                        not (Dict.member group.stepId stepRoutes)
-                            && List.all (.currentName >> (==) Nothing) group.revisions
-                }
-            )
 
 
 filterStorageGroups : String -> StorageFilter -> List StorageGroup -> List StorageGroup
@@ -704,6 +708,33 @@ getStorageOpen (Model model) =
 getStorageView : Model -> ApiData StorageView
 getStorageView (Model model) =
     model.storageView
+
+
+getStorageGroups : Model -> List StorageGroup
+getStorageGroups (Model model) =
+    model.storageGroups
+
+
+getStreamedStorageView : Model -> Maybe StorageView
+getStreamedStorageView (Model model) =
+    model.streamedStorageView
+
+
+withStorageView : ApiData StorageView -> Model -> Model
+withStorageView view (Model model) =
+    Model
+        { model
+            | storageView = view
+            , storageGroups =
+                if model.storageOpen then
+                    view
+                        |> ApiData.toMaybe
+                        |> Maybe.map summarizeStorageGroups
+                        |> Maybe.withDefault []
+
+                else
+                    []
+        }
 
 
 getStorageOrder : Model -> StorageOrder
@@ -2555,6 +2586,8 @@ type Model
         , statusBarOpen : Bool
         , storageOpen : Bool
         , storageView : ApiData StorageView
+        , streamedStorageView : Maybe StorageView
+        , storageGroups : List StorageGroup
         , storageOrder : StorageOrder
         , storageMoving : Set String
         , storageExpandedSteps : Set Int
@@ -2565,6 +2598,7 @@ type Model
         , storageFilter : StorageFilter
         , storageHelpOpen : Bool
         , storageFullscreen : Bool
+        , storageList : StorageListState
         , backendConnection : BackendConnection
         , statusBarScrollTop : Float
         , sidebarOpen : Bool
@@ -3293,6 +3327,8 @@ initialModel key route flags =
         , statusBarOpen = False
         , storageOpen = False
         , storageView = ApiData.NotAsked
+        , streamedStorageView = Nothing
+        , storageGroups = []
         , storageOrder = defaultStorageOrder
         , storageMoving = Set.empty
         , storageExpandedSteps = Set.empty
@@ -3303,6 +3339,7 @@ initialModel key route flags =
         , storageFilter = FilterStorageAll
         , storageHelpOpen = False
         , storageFullscreen = False
+        , storageList = defaultStorageList
         , backendConnection = BackendUp
         , statusBarScrollTop = 0
         , sidebarOpen = not flags.isNarrow
@@ -4307,3 +4344,334 @@ getRelatedSearch (Model model) =
 getRelatedSearchDebounce : Model -> Debounce RelatedSearchJob
 getRelatedSearchDebounce (Model model) =
     model.relatedSearchDebounce
+
+
+type alias StorageRowMetrics =
+    { height : Float
+    , generation : Int
+    }
+
+
+type alias StorageListState =
+    { scrollTop : Float
+    , viewportHeight : Float
+    , headerHeight : Float
+    , width : Float
+    , focusedRow : Maybe String
+    , generation : Int
+    , heights : Dict String StorageRowMetrics
+    }
+
+
+defaultStorageList : StorageListState
+defaultStorageList =
+    { scrollTop = 0
+    , viewportHeight = 720
+    , headerHeight = 0
+    , width = 0
+    , focusedRow = Nothing
+    , generation = 0
+    , heights = Dict.empty
+    }
+
+
+getStorageList : Model -> StorageListState
+getStorageList (Model model) =
+    model.storageList
+
+
+type StorageRow
+    = StorageGroupRow Int StorageGroup
+    | StorageRevisionRow Int Int StorageGroup StorageRevision
+
+
+type alias StorageRowView =
+    { row : StorageRow
+    , top : Float
+    }
+
+
+type alias StorageRowWindow =
+    { totalHeight : Float
+    , rendered : List StorageRowView
+    }
+
+
+storageRowOverscan : Float
+storageRowOverscan =
+    400
+
+
+storageRevisionBucketSize : Int
+storageRevisionBucketSize =
+    32
+
+
+storageRowKey : StorageRow -> String
+storageRowKey row =
+    case row of
+        StorageGroupRow _ group ->
+            "g" ++ String.fromInt group.stepId
+
+        StorageRevisionRow _ _ group revision ->
+            "r" ++ String.fromInt group.stepId ++ "-" ++ revision.revision
+
+
+storageRowEstimatedHeight : StorageRow -> Float
+storageRowEstimatedHeight row =
+    case row of
+        StorageGroupRow _ _ ->
+            55
+
+        StorageRevisionRow _ _ _ _ ->
+            48
+
+
+storageRowHeight : StorageListState -> StorageRow -> Float
+storageRowHeight state row =
+    case Dict.get (storageRowKey row) state.heights of
+        Just metrics ->
+            metrics.height
+
+        Nothing ->
+            storageRowEstimatedHeight row
+
+
+storageVisibleGroups : Model -> List StorageGroup
+storageVisibleGroups (Model model) =
+    filterStorageGroups model.storageQuery model.storageFilter model.storageGroups
+        |> orderStorageGroups model.storageSort model.storageOrder.stepIds
+
+
+storageRowsForGroups : Set Int -> List StorageGroup -> List StorageRow
+storageRowsForGroups expandedSteps groups =
+    groups
+        |> List.indexedMap
+            (\groupIndex group ->
+                StorageGroupRow groupIndex group
+                    :: (if Set.member group.stepId expandedSteps then
+                            List.indexedMap
+                                (\revisionIndex -> StorageRevisionRow groupIndex revisionIndex group)
+                                group.revisions
+
+                        else
+                            []
+                       )
+            )
+        |> List.concat
+
+
+storageRows : Model -> List StorageRow
+storageRows (Model model) =
+    storageRowsForGroups model.storageExpandedSteps (storageVisibleGroups (Model model))
+
+
+storageRevisionBucket : StorageRow -> Maybe ( Int, Int )
+storageRevisionBucket row =
+    case row of
+        StorageGroupRow _ _ ->
+            Nothing
+
+        StorageRevisionRow groupIndex revisionIndex _ _ ->
+            Just ( groupIndex, revisionIndex // storageRevisionBucketSize )
+
+
+storageRowWindow : StorageListState -> List StorageRow -> StorageRowWindow
+storageRowWindow state rows =
+    let
+        heightOf row =
+            storageRowHeight state row
+
+        totalHeight =
+            List.foldl (\row total -> total + heightOf row) 0 rows
+
+        viewport =
+            max 1 state.viewportHeight
+
+        maxScroll =
+            toFloat (max 0 (ceiling (totalHeight - viewport)))
+
+        scrollTop =
+            clamp 0 maxScroll state.scrollTop
+
+        topThreshold =
+            scrollTop - storageRowOverscan
+
+        bottomThreshold =
+            scrollTop + viewport + storageRowOverscan
+
+        scanRow row acc =
+            let
+                height =
+                    heightOf row
+
+                endOffset =
+                    acc.prefix + height
+
+                started =
+                    case acc.start of
+                        Just _ ->
+                            acc
+
+                        Nothing ->
+                            if endOffset > topThreshold then
+                                { acc | start = Just acc.index, top = acc.prefix }
+
+                            else
+                                acc
+
+                ended =
+                    if acc.prefix < bottomThreshold then
+                        { started | end = acc.index + 1 }
+
+                    else
+                        started
+
+                focused =
+                    case state.focusedRow of
+                        Just focusedKey ->
+                            if focusedKey == storageRowKey row then
+                                { ended | focused = Just ( acc.index, acc.prefix ) }
+
+                            else
+                                ended
+
+                        Nothing ->
+                            ended
+            in
+            { focused
+                | index = acc.index + 1
+                , prefix = endOffset
+            }
+
+        scanned =
+            List.foldl scanRow
+                { index = 0
+                , prefix = 0
+                , start = Nothing
+                , top = 0
+                , end = 0
+                , focused = Nothing
+                }
+                rows
+
+        startIndex =
+            Maybe.withDefault scanned.index scanned.start
+
+        endIndex =
+            max startIndex scanned.end
+
+        inRawWindow index =
+            (index >= startIndex && index < endIndex)
+                || (case scanned.focused of
+                        Just ( focusedIndex, _ ) ->
+                            index == focusedIndex
+
+                        Nothing ->
+                            False
+                   )
+
+        indexedRows =
+            List.indexedMap Tuple.pair rows
+
+        renderedBuckets =
+            indexedRows
+                |> List.filterMap
+                    (\( index, row ) ->
+                        if inRawWindow index then
+                            storageRevisionBucket row
+
+                        else
+                            Nothing
+                    )
+                |> Set.fromList
+
+        includeRow index row =
+            inRawWindow index
+                || (case storageRevisionBucket row of
+                        Just bucket ->
+                            Set.member bucket renderedBuckets
+
+                        Nothing ->
+                            False
+                   )
+
+        ( _, reversedViews ) =
+            List.foldl
+                (\( index, row ) ( prefix, acc ) ->
+                    let
+                        nextPrefix =
+                            prefix + heightOf row
+                    in
+                    if includeRow index row then
+                        ( nextPrefix, { row = row, top = prefix } :: acc )
+
+                    else
+                        ( nextPrefix, acc )
+                )
+                ( 0, [] )
+                indexedRows
+    in
+    { totalHeight = totalHeight
+    , rendered = List.reverse reversedViews
+    }
+
+
+storageScrollDeltaAfterHeights : StorageListState -> List StorageRow -> Dict String StorageRowMetrics -> Float
+storageScrollDeltaAfterHeights state rows newHeights =
+    let
+        oldHeightOf row =
+            storageRowHeight state row
+
+        newState =
+            { state | heights = newHeights }
+
+        newHeightOf row =
+            storageRowHeight newState row
+
+        oldTotal =
+            List.foldl (\row total -> total + oldHeightOf row) 0 rows
+
+        viewport =
+            max 1 state.viewportHeight
+
+        oldMax =
+            toFloat (max 0 (ceiling (oldTotal - viewport)))
+
+        oldScroll =
+            clamp 0 oldMax state.scrollTop
+
+        anchorScan row ( oldPrefix, accumulatedDelta, found ) =
+            if found then
+                ( oldPrefix, accumulatedDelta, True )
+
+            else
+                let
+                    oldHeight =
+                        oldHeightOf row
+
+                    oldEnd =
+                        oldPrefix + oldHeight
+                in
+                if oldEnd > oldScroll then
+                    ( oldEnd, accumulatedDelta, True )
+
+                else
+                    ( oldEnd
+                    , accumulatedDelta + (newHeightOf row - oldHeight)
+                    , False
+                    )
+    in
+    if oldMax > 0 && oldScroll >= oldMax - 0.5 then
+        let
+            newTotal =
+                List.foldl (\row total -> total + newHeightOf row) 0 rows
+        in
+        toFloat (max 0 (ceiling (newTotal - viewport))) - oldMax
+
+    else
+        let
+            ( _, deltaAbove, _ ) =
+                List.foldl anchorScan ( 0, 0, False ) rows
+        in
+        deltaAbove
