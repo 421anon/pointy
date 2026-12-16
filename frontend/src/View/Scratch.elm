@@ -2,7 +2,7 @@ module View.Scratch exposing (viewScratchPicker)
 
 import Actions
 import Api.ApiData as ApiData
-import Filesize
+import Extra.Filesize as Filesize
 import Flow exposing (Flow)
 import Html exposing (Html)
 import Html.Attributes exposing (class, disabled, id, title)

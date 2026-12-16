@@ -1242,6 +1242,11 @@ storageView =
     lens ".storageView" Model.getStorageView (\(Model m) view -> Model { m | storageView = view })
 
 
+storageOrder : Lens ls Model Model.StorageOrder x y
+storageOrder =
+    lens ".storageOrder" Model.getStorageOrder (\(Model m) order -> Model { m | storageOrder = order })
+
+
 storageMoving : Lens ls Model (Set String) x y
 storageMoving =
     lens ".storageMoving" Model.getStorageMoving (\(Model m) moving -> Model { m | storageMoving = moving })

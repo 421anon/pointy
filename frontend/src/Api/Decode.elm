@@ -3,8 +3,8 @@ module Api.Decode exposing (..)
 import Api.ApiData exposing (ApiData(..))
 import ConfigForm
 import Dict exposing (Dict)
+import Extra.Iso8601Fast as Iso8601Fast
 import Http
-import Iso8601
 import Json.Decode as Decode exposing (Decoder, maybe)
 import Json.Decode.Pipeline exposing (custom, optional, required)
 import Model.Core as Model exposing (ArtifactAvailability(..), DirectoryItem(..), FileView, Status(..), StepRecord, TemplateSource(..), blankProject, blankStep)
@@ -197,8 +197,8 @@ stepValueOnly stepType_ =
         |> optional "reviewedRevision" (maybe Decode.string) Nothing
         |> optional "reviewedBy" Decode.string ""
         |> optional "reviewComments" Decode.string ""
-        |> optional "lastModifiedAt" (maybe Iso8601.decoder) Nothing
-        |> optional "createdAt" (maybe Iso8601.decoder) Nothing
+        |> optional "lastModifiedAt" (maybe Iso8601Fast.decoder) Nothing
+        |> optional "createdAt" (maybe Iso8601Fast.decoder) Nothing
 
 
 stepDefs : List ( Model.ChildLink, Maybe StepRecord ) -> Dict Int StepRecord
@@ -268,8 +268,8 @@ projectDecode stepConfig_ =
         )
         |> required "id" Decode.int
         |> required "name" Decode.string
-        |> optional "lastModifiedAt" (maybe Iso8601.decoder) Nothing
-        |> optional "createdAt" (maybe Iso8601.decoder) Nothing
+        |> optional "lastModifiedAt" (maybe Iso8601Fast.decoder) Nothing
+        |> optional "createdAt" (maybe Iso8601Fast.decoder) Nothing
         |> required "preset" (maybe Decode.string)
         |> required "templates" (maybe (Decode.list Decode.string))
         |> required "children" (Decode.list (childEntry stepConfig_))
@@ -991,7 +991,7 @@ stepActivity =
     Decode.succeed Model.StepActivity
         |> required "stepId" Decode.int
         |> required "phase" stepPhase
-        |> required "since" Iso8601.decoder
+        |> required "since" Iso8601Fast.decoder
         |> optional "reason" (Decode.nullable Decode.string) Nothing
         |> required "commits" (Decode.list Decode.string)
 
@@ -1165,7 +1165,7 @@ storageView =
         |> required "revisionCount" Decode.int
         |> required "revisions" (Decode.list storageRevision)
         |> optional "error" (maybe Decode.string) Nothing
-        |> required "updatedAt" Iso8601.decoder
+        |> required "updatedAt" Iso8601Fast.decoder
 
 
 storageCapacity : Decoder Model.StorageCapacity
@@ -1200,7 +1200,7 @@ storageRevision =
         |> optional "current" Decode.bool False
         |> required "revision" Decode.string
         |> required "kind" (Decode.string |> Decode.andThen storageKind)
-        |> required "committedAt" Iso8601.decoder
+        |> required "committedAt" Iso8601Fast.decoder
         |> required "local" Decode.int
         |> required "cold" Decode.int
         |> required "frees" Decode.int

@@ -14,7 +14,7 @@ import Html.Lazy
 import Iso8601
 import Json.Decode as Decode
 import List.Extra as List
-import Model.Core as Model exposing (BackendConnection(..), ClusterStatus(..), Model, StorageBlocker(..), StorageCapacity, StorageFilter(..), StorageKind(..), StorageRevision, StorageSort(..), StorageState(..), StorageView, TrayState(..), TrayStep)
+import Model.Core as Model exposing (BackendConnection(..), ClusterStatus(..), Model, StorageBlocker(..), StorageCapacity, StorageFilter(..), StorageGroup, StorageKind(..), StorageRevision, StorageSort(..), StorageState(..), StorageView, TrayState(..), TrayStep)
 import Model.Lenses exposing (loadedProjects, route, toastHistory)
 import Model.Lib exposing (canonicalNamePath, canonicalPathNames, rootProjectName)
 import Route
@@ -1334,14 +1334,19 @@ viewStorageContent model snapshot =
             storageStepRoutes model
 
         allGroups =
-            summarizeAllStorageGroups stepRoutes snapshot
+            Model.summarizeAllStorageGroups stepRoutes snapshot
 
-        groups =
-            filterAndSortStorageGroups
+        visibleGroups =
+            Model.filterStorageGroups
                 (Model.getStorageQuery model)
                 (Model.getStorageFilter model)
-                (Model.getStorageSort model)
                 allGroups
+
+        groups =
+            Model.orderStorageGroups
+                (Model.getStorageSort model)
+                (Model.getStorageOrder model).stepIds
+                visibleGroups
 
         hasFilters =
             not (String.isEmpty (String.trim (Model.getStorageQuery model)))
@@ -2079,252 +2084,9 @@ storageCount count singular plural =
     String.fromInt count ++ " " ++ (if count == 1 then singular else plural)
 
 
-type alias StorageGroup =
-    { stepId : Int
-    , name : String
-    , removed : Bool
-    , local : Int
-    , cold : Int
-    , maxFrees : Int
-    , newestCommittedAt : Int
-    , totalRevisionCount : Int
-    , revisionCount : Int
-    , localRevisionCount : Int
-    , coldRevisionCount : Int
-    , inUseCount : Int
-    , issueCount : Int
-    , movableLocal : Int
-    , blocked : Maybe StorageBlocker
-    , revisions : List StorageRevision
-    }
-
-
-summarizeAllStorageGroups : Dict Int Route.Route -> StorageView -> List StorageGroup
-summarizeAllStorageGroups stepRoutes snapshot =
-    let
-        revisionsByStep =
-            List.foldr
-                (\revision accumulated ->
-                    Dict.update revision.step
-                        (\current ->
-                            Just (revision :: Maybe.withDefault [] current)
-                        )
-                        accumulated
-                )
-                Dict.empty
-                snapshot.revisions
-    in
-    Dict.toList revisionsByStep
-        |> List.map (\( stepId, revisions ) -> summarizeStorageGroup stepRoutes stepId (List.length revisions) revisions)
-
-
-filterAndSortStorageGroups : String -> StorageFilter -> StorageSort -> List StorageGroup -> List StorageGroup
-filterAndSortStorageGroups rawQuery filterMode sortMode groups =
-    let
-        tokens =
-            String.words (String.toLower (String.trim rawQuery))
-    in
-    groups
-        |> List.filterMap (filterStorageGroup tokens filterMode)
-        |> List.sortWith (compareStorageGroups sortMode)
-
-
-filterStorageGroup : List String -> StorageFilter -> StorageGroup -> Maybe StorageGroup
-filterStorageGroup tokens filterMode group =
-    let
-        stepMatchesTokens =
-            List.all
-                (\token ->
-                    String.contains token (String.toLower group.name)
-                        || String.contains token ("#" ++ String.fromInt group.stepId)
-                )
-                tokens
-
-        matchesRevision revision =
-            let
-                stateMatches =
-                    case filterMode of
-                        FilterStorageAll ->
-                            True
-
-                        FilterStorageFreezing ->
-                            revision.state == StorageOffloading
-
-                        FilterStorageRewarming ->
-                            revision.state == StorageOnloading
-
-                        FilterStorageInUse ->
-                            Model.storageRevisionInUse revision
-
-                        FilterStorageIssues ->
-                            Model.storageRevisionHasIssue revision
-
-                queryMatches =
-                    stepMatchesTokens
-                        || List.all
-                            (\token ->
-                                String.contains token (String.toLower revision.name)
-                                    || String.contains token (String.toLower revision.revision)
-                                    || String.contains token (String.toLower group.name)
-                                    || String.contains token ("#" ++ String.fromInt group.stepId)
-                            )
-                            tokens
-            in
-            stateMatches && queryMatches
-
-        filteredRevisions =
-            List.filter matchesRevision group.revisions
-    in
-    if List.isEmpty filteredRevisions then
-        Nothing
-
-    else if List.length filteredRevisions == List.length group.revisions then
-        Just group
-
-    else
-        Just (rebuildStorageGroup group filteredRevisions)
-
-
-rebuildStorageGroup : StorageGroup -> List StorageRevision -> StorageGroup
-rebuildStorageGroup original revisions =
-    let
-        movableRevisions =
-            List.filter storageRevisionMovable revisions
-    in
-    { original
-        | local = List.sum (List.map .local revisions)
-        , cold = List.sum (List.map .cold revisions)
-        , maxFrees = List.maximum (List.map .frees revisions) |> Maybe.withDefault 0
-        , newestCommittedAt = List.maximum (List.map (.committedAt >> Time.posixToMillis) revisions) |> Maybe.withDefault 0
-        , revisionCount = List.length revisions
-        , localRevisionCount = List.length movableRevisions
-        , coldRevisionCount = List.length (List.filter (\revision -> revision.state == StorageCold) revisions)
-        , inUseCount = List.length (List.filter Model.storageRevisionInUse revisions)
-        , issueCount = List.length (List.filter Model.storageRevisionHasIssue revisions)
-        , movableLocal = List.sum (List.map .local movableRevisions)
-        , blocked = List.filterMap .blocked revisions |> List.head
-        , revisions = revisions
-    }
-
-
-summarizeStorageGroup : Dict Int Route.Route -> Int -> Int -> List StorageRevision -> StorageGroup
-summarizeStorageGroup stepRoutes stepId totalCount rawRevisions =
-    let
-        revisions =
-            List.sortWith compareStorageRevisions rawRevisions
-
-        name =
-            case List.filterMap .currentName revisions |> List.find (\current -> not (String.isEmpty (String.trim current))) of
-                Just current ->
-                    current
-
-                Nothing ->
-                    case List.head revisions of
-                        Just newest ->
-                            if String.isEmpty (String.trim newest.name) then
-                                "Step " ++ String.fromInt stepId
-
-                            else
-                                newest.name
-
-                        Nothing ->
-                            "Step " ++ String.fromInt stepId
-
-        removed =
-            not (Dict.member stepId stepRoutes)
-                && List.all (.currentName >> (==) Nothing) revisions
-
-        movableRevisions =
-            List.filter storageRevisionMovable revisions
-    in
-    { stepId = stepId
-    , name = name
-    , removed = removed
-    , local = List.sum (List.map .local revisions)
-    , cold = List.sum (List.map .cold revisions)
-    , maxFrees = List.maximum (List.map .frees revisions) |> Maybe.withDefault 0
-    , newestCommittedAt = List.maximum (List.map (.committedAt >> Time.posixToMillis) revisions) |> Maybe.withDefault 0
-    , totalRevisionCount = totalCount
-    , revisionCount = List.length revisions
-    , localRevisionCount = List.length movableRevisions
-    , coldRevisionCount = List.length (List.filter (\revision -> revision.state == StorageCold) revisions)
-    , inUseCount = List.length (List.filter Model.storageRevisionInUse revisions)
-    , issueCount = List.length (List.filter Model.storageRevisionHasIssue revisions)
-    , movableLocal = List.sum (List.map .local movableRevisions)
-    , blocked = List.filterMap .blocked revisions |> List.head
-    , revisions = revisions
-    }
-
-
-compareStorageRevisions : StorageRevision -> StorageRevision -> Order
-compareStorageRevisions first second =
-    case compare (Time.posixToMillis second.committedAt) (Time.posixToMillis first.committedAt) of
-        EQ ->
-            case compare (max second.local second.cold) (max first.local first.cold) of
-                EQ ->
-                    compare first.revision second.revision
-
-                order ->
-                    order
-
-        order ->
-            order
-
-
 storageRevisionRewarmable : StorageRevision -> Bool
 storageRevisionRewarmable revision =
     revision.cold > 0 && (revision.state == StorageCold || revision.state == StorageFailed)
-
-
-storageRevisionMovable : StorageRevision -> Bool
-storageRevisionMovable revision =
-    revision.state == StorageLocal
-
-
-compareStorageGroups : StorageSort -> StorageGroup -> StorageGroup -> Order
-compareStorageGroups sortMode first second =
-    let
-        primary =
-            case sortMode of
-                SortStorageSize ->
-                    compare (largerTier second) (largerTier first)
-
-                SortStorageLocal ->
-                    compare second.local first.local
-
-                SortStorageCold ->
-                    compare second.cold first.cold
-
-                SortStorageFrees ->
-                    compare second.maxFrees first.maxFrees
-
-                SortStorageNewest ->
-                    compare second.newestCommittedAt first.newestCommittedAt
-
-                SortStorageRevisions ->
-                    compare second.revisionCount first.revisionCount
-    in
-    case primary of
-        EQ ->
-            case compare (largerTier second) (largerTier first) of
-                EQ ->
-                    case compare (second.local + second.cold) (first.local + first.cold) of
-                        EQ ->
-                            compare first.stepId second.stepId
-
-                        order ->
-                            order
-
-                order ->
-                    order
-
-        order ->
-            order
-
-
-largerTier : StorageGroup -> Int
-largerTier group =
-    max group.local group.cold
 
 
 viewStorageGroup : Model -> Bool -> Dict Int Route.Route -> Set Int -> StorageGroup -> Html (Flow Model ())
@@ -2399,14 +2161,14 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group =
             List.filter
                 (\revision ->
                     not revision.current
-                        && storageRevisionMovable revision
+                        && Model.storageRevisionMovable revision
                         && revision.blocked == Nothing
                         && not (Actions.storageRevisionActionPending model revision)
                 )
                 group.revisions
 
         hasCurrentLocal =
-            List.any (\revision -> revision.current && storageRevisionMovable revision) group.revisions
+            List.any (\revision -> revision.current && Model.storageRevisionMovable revision) group.revisions
 
         oldDeletableRevisions =
             List.filter
@@ -2918,7 +2680,7 @@ storageRevisionActionEntries model coldConfigured revision blockedId =
      else
         []
     )
-        ++ (if coldConfigured && storageRevisionMovable revision then
+        ++ (if coldConfigured && Model.storageRevisionMovable revision then
                 [ ( "freeze", storageRevisionMoveButton model revision blockedId ) ]
 
             else

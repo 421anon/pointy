@@ -7,7 +7,7 @@ import Api.ApiData as ApiData exposing (ApiData(..), success)
 import Basics.Extra exposing (flip)
 import Dict exposing (Dict)
 import Extra.Accessors exposing (where_)
-import Filesize
+import Extra.Filesize as Filesize
 import Flow exposing (Flow)
 import FormInputs
 import Grid

@@ -6189,10 +6189,65 @@ onStorageIn json =
     case Decode.decodeString ApiDecode.storageView json of
         Ok view ->
             Flow.setAll storageView (ApiData.Success view)
+                |> Flow.seq syncStorageOrder
                 |> Flow.seq refreshColdInputs
 
         Err _ ->
             Flow.pure ()
+
+
+syncStorageOrder : Flow Model ()
+syncStorageOrder =
+    Flow.get
+        |> Flow.andThen
+            (\model ->
+                if not (Model.getStorageOpen model) then
+                    Flow.pure ()
+
+                else
+                    case ApiData.toMaybe (Model.getStorageView model) of
+                        Nothing ->
+                            Flow.pure ()
+
+                        Just view ->
+                            let
+                                query =
+                                    Model.getStorageQuery model
+
+                                filterMode =
+                                    Model.getStorageFilter model
+
+                                sortMode =
+                                    Model.getStorageSort model
+
+                                sortedGroups =
+                                    Model.sortStorageGroups sortMode
+                                        (Model.filterStorageGroups query filterMode (Model.summarizeStorageGroups view))
+
+                                visibleSteps =
+                                    Set.fromList (List.map .stepId sortedGroups)
+
+                                current =
+                                    Model.getStorageOrder model
+
+                                changed =
+                                    current.sort /= sortMode
+                                        || current.query /= query
+                                        || current.filter /= filterMode
+                                        || current.visibleSteps /= visibleSteps
+                            in
+                            if changed then
+                                Flow.setAll storageOrder
+                                    { stepIds = List.map .stepId sortedGroups
+                                    , sort = sortMode
+                                    , query = query
+                                    , filter = filterMode
+                                    , visibleSteps = visibleSteps
+                                    }
+
+                            else
+                                Flow.pure ()
+            )
 
 
 toggleStatusBar : Flow Model ()
@@ -6231,6 +6286,8 @@ toggleStoragePanel =
                 else
                     Flow.setAll statusBarOpen False
                         |> Flow.seq (Flow.setAll storageOpen True)
+                        |> Flow.seq (Flow.setAll storageOrder Model.defaultStorageOrder)
+                        |> Flow.seq syncStorageOrder
                         |> Flow.seq (Flow.async loadStorage)
                         |> Flow.seq (Flow.attemptTask (Dom.focus storagePanelId))
             )
@@ -6285,6 +6342,7 @@ refreshStorage =
 setStorageQuery : String -> Flow Model ()
 setStorageQuery query =
     Flow.setAll storageQuery query
+        |> Flow.seq syncStorageOrder
         |> Flow.seq
             (if String.isEmpty (String.trim query) then
                 Flow.pure ()
@@ -6295,13 +6353,15 @@ setStorageQuery query =
 
 
 setStorageSort : Model.StorageSort -> Flow Model ()
-setStorageSort =
-    Flow.setAll storageSort
+setStorageSort sortMode =
+    Flow.setAll storageSort sortMode
+        |> Flow.seq syncStorageOrder
 
 
 setStorageFilter : Model.StorageFilter -> Flow Model ()
 setStorageFilter filterMode =
     Flow.setAll storageFilter filterMode
+        |> Flow.seq syncStorageOrder
         |> Flow.seq
             (if filterMode == Model.FilterStorageAll then
                 Flow.pure ()
@@ -6368,6 +6428,7 @@ clearStorageFilters : Flow Model ()
 clearStorageFilters =
     Flow.setAll storageQuery ""
         |> Flow.seq (Flow.setAll storageFilter Model.FilterStorageAll)
+        |> Flow.seq syncStorageOrder
 
 
 toggleStorageHelp : Flow Model ()
@@ -6410,6 +6471,7 @@ loadStorage =
                             ( Err error, Nothing ) ->
                                 ApiData.Error error
                     )
+                    |> Flow.seq syncStorageOrder
             )
 
 
@@ -6571,6 +6633,7 @@ armStorageDelete revision =
                                             Ok () ->
                                                 Flow.over storageView
                                                     (storageViewWithoutRevision revision.step revision.revision)
+                                                    |> Flow.seq syncStorageOrder
 
                                             Err error ->
                                                 addToast False (storageDeleteErrorMessage error)
@@ -6784,6 +6847,7 @@ confirmStorageDeleteUpload =
                                                     Ok () ->
                                                         Flow.over storageView
                                                             (storageViewWithoutRevision target.stepId target.revision)
+                                                            |> Flow.seq syncStorageOrder
 
                                                     Err error ->
                                                         addToast False (storageDeleteErrorMessage error)
@@ -6967,7 +7031,10 @@ deleteStorageRevisions stepId =
     runStorageRevisionBatch
         { pendingKey = storageDeleteRequestKey
         , send = Api.deleteStorageRevisions stepId
-        , onApplied = \applied -> Flow.over storageView (\view -> List.foldl (storageViewWithoutRevision stepId) view applied)
+        , onApplied =
+            \applied ->
+                Flow.over storageView (\view -> List.foldl (storageViewWithoutRevision stepId) view applied)
+                    |> Flow.seq syncStorageOrder
         , errorMessage = storageDeleteErrorMessage
         }
 

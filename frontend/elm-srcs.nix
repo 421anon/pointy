@@ -20,11 +20,6 @@
         version = "1.0.1";
       };
 
-      "basti1302/elm-human-readable-filesize" = {
-        sha256 = "182hjyji8hj5zzn81f676p83fa15dxq5fgqq9li384qk33m5sh05";
-        version = "1.2.0";
-      };
-
       "dillonkearns/elm-markdown" = {
         sha256 = "0gmajcqih4fam4ydjkc10lz4sh9rig1vq2k1jz748jijwngbbhha";
         version = "7.0.1";

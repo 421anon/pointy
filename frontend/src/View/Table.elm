@@ -12,7 +12,7 @@ import Dict exposing (Dict)
 import Extra.Accessors exposing (A_Traversal, by, remkT, where_)
 import Extra.Decode as Decode
 import Extra.Http as Http
-import Filesize
+import Extra.Filesize as Filesize
 import Flow exposing (Flow)
 import FormInputs
 import Html exposing (Html)
