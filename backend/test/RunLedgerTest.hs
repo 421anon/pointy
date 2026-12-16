@@ -3,7 +3,7 @@
 module Main (main) where
 
 import Control.Exception (bracket)
-import Control.Monad (unless)
+import Control.Monad (forM_, unless)
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
@@ -54,6 +54,10 @@ runTests ledgerDir = do
             "commit-a"
             "/nix/store/aaaa-step-101.drv"
             "/nix/store/aaaa-step-101"
+            InfraFailure
+            SubmissionFailed
+            101
+            platformFailureSummary
             "sbatch failed (exit ExitFailure 4): Memory specification cannot be satisfied"
     reloadRunLedger
     subAttempt <- lookupAttemptByCertDrv "/nix/store/aaaa-step-101.drv"
@@ -212,6 +216,45 @@ runTests ledgerDir = do
     clearRunLedger
     cleared <- lookupAttemptByStepId 102
     assertEqual "clearRunLedger empties index and disk" Nothing cleared
+
+    forM_ [1 .. 300 :: Int] $ \n -> do
+        let drv = "/nix/store/hhhh-step-" ++ show n ++ ".drv"
+            out = "/nix/store/hhhh-step-" ++ show n
+        _ <- recordRunEnqueued (1000 + n) "commit-h" drv out (T.pack ("pointy-nix-build-h" ++ show n)) [T.pack (show (20000 + n))]
+        recordRunSucceeded (1000 + n) "commit-h" drv out
+    journalLines <- length . BC.lines <$> BC.readFile (ledgerDir </> "runs.jsonl")
+    assertBool "superseded journal lines are compacted away" (journalLines < 600)
+    reloadRunLedger
+    early <- lookupAttemptByStepId 1001
+    assertEqual "an attempt recorded before compaction survives a reload" (Just AttemptSucceeded) (attemptState <$> early)
+    late <- lookupAttemptByStepId 1300
+    assertEqual "an attempt recorded after compaction survives a reload" (Just "20300") (late >>= attemptJobId)
+
+    _ <- recordRunEnqueued 3001 "commit-k" "/nix/store/kkkk-step-3001.drv" "/nix/store/kkkk-step-3001" "pointy-nix-build-k3001" ["30001"]
+    forM_ [1 .. 2500 :: Int] $ \n -> do
+        _ <- recordRunEnqueued 3002 "commit-k" "/nix/store/kkkk-step-3002.drv" "/nix/store/kkkk-step-3002" "pointy-nix-build-k3002" [T.pack (show (40000 + n))]
+        recordRunSucceeded 3002 "commit-k" "/nix/store/kkkk-step-3002.drv" "/nix/store/kkkk-step-3002"
+    reloadRunLedger
+    quiet <- lookupAttemptByStepId 3001
+    assertEqual "a step's only attempt survives any number of runs of another step" (Just "30001") (quiet >>= attemptJobId)
+    rerun <- lookupAttemptByStepId 3002
+    assertEqual "the latest rerun of a target is the one kept" (Just "42500") (rerun >>= attemptJobId)
+    rerunLines <- length . BC.lines <$> BC.readFile (ledgerDir </> "runs.jsonl")
+    assertBool "rerunning a target does not grow the journal past one compaction's worth" (rerunLines < 302 + 2 * 256 + 2)
+
+    clearRunLedger
+    BC.writeFile
+        (ledgerDir </> "runs.snapshot.json")
+        "{\"attempts\":[{\"id\":\"legacy-1\",\"stepId\":2001,\"commit\":\"commit-l\",\"certDrv\":\"/nix/store/llll-step-2001.drv\",\"certOut\":\"/nix/store/llll-step-2001\",\"buildKey\":\"pointy-nix-build-llll\",\"state\":\"succeeded\",\"startedAt\":\"2026-11-01T10:00:00Z\"}],\"slurmJobs\":{}}"
+    reloadRunLedger
+    migrated <- lookupAttemptByStepId 2001
+    assertEqual "an attempt from an earlier version's snapshot is loaded" (Just "legacy-1") (attemptId <$> migrated)
+    snapshotKept <- doesFileExist (ledgerDir </> "runs.snapshot.json")
+    assertBool "the earlier version's snapshot is folded into the journal and removed" (not snapshotKept)
+    BC.appendFile (ledgerDir </> "runs.jsonl") "not json\n{\"type\":\"attempt\",\"attempt\":{\"id\":\"future-1\",\"stepId\":2002,\"kind\":\"from-a-later-version\"}}\n"
+    reloadRunLedger
+    survivor <- lookupAttemptByStepId 2001
+    assertEqual "an unreadable journal line costs only itself" (Just "legacy-1") (attemptId <$> survivor)
 
 assertBool :: String -> Bool -> IO ()
 assertBool label ok = unless ok (fail label)

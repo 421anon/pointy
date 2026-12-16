@@ -13,6 +13,7 @@ module Handlers.Cold (
     clearRefusalsAndBroadcast,
     recordAndBroadcastColdStatus,
     coldStatusHandler,
+    statusUnavailable,
     onloadHandler,
     startOnload,
 ) where
@@ -61,23 +62,31 @@ isOffloadingFile file = case coldFileState file of
     Offloading _ _ -> True
     _ -> False
 
-coldFilesFor :: (ColdStorage :> es, IOE :> es) => Text -> Eff es (Maybe (Set Text))
+coldFilesFor :: (ColdStorage :> es, IOE :> es) => Text -> Eff es (Either Text (Set Text))
 coldFilesFor outPath = fmap notLocalPaths <$> coldStatusFor outPath
   where
     notLocalPaths = Set.fromList . map (T.pack . normalise . T.unpack . coldFilePath) . filter (not . isOffloadingFile) . coldStatusFiles
 
-coldStatusFor :: (ColdStorage :> es, IOE :> es) => Text -> Eff es (Maybe ColdStatus)
+coldStatusFor :: (ColdStorage :> es, IOE :> es) => Text -> Eff es (Either Text ColdStatus)
 coldStatusFor outPath = do
     configured <- coldStorageConfigured
     if not configured
-        then pure (Just (ColdStatus [] Nothing Nothing))
+        then pure (Right (ColdStatus [] Nothing Nothing))
         else do
             raw <- coldStorageStatus outPath
-            let (status, dataset) = case either (const Nothing) parseColdStatus raw of
-                    Just (ColdStatusReport cold name) -> (Just cold, name)
-                    Nothing -> (Nothing, Nothing)
-            liftIO $ recordAndBroadcastColdStatus outPath dataset status False
-            pure status
+            case raw >>= maybe (Left "cold storage returned an unreadable status") Right . parseColdStatus of
+                Right (ColdStatusReport cold dataset) -> do
+                    liftIO $ recordAndBroadcastColdStatus outPath dataset (Just cold) False
+                    pure (Right cold)
+                Left failure -> do
+                    let reason = T.strip failure
+                    liftIO $ do
+                        putStrLn ("Cold storage status of " ++ T.unpack outPath ++ " is unavailable: " ++ T.unpack reason)
+                        recordAndBroadcastColdStatus outPath Nothing Nothing False
+                    pure (Left reason)
+
+statusUnavailable :: Text -> Text -> LBS.ByteString
+statusUnavailable what reason = LBS.fromStrict (TE.encodeUtf8 (what <> " (" <> reason <> "). Try again when storage status is available."))
 
 recordAndBroadcastColdStatus :: Text -> Maybe Text -> Maybe ColdStatus -> Bool -> IO ()
 recordAndBroadcastColdStatus outPath dataset status localChanged = do
@@ -124,9 +133,9 @@ offloadedEnclosing coldFiles rel = find (`Set.member` coldFiles) enclosing
     components = dropWhile (== "/") (splitDirectories (normalise rel))
     enclosing = [T.pack (joinPath (take n components)) | n <- [1 .. length components]]
 
-requireColdFiles :: Maybe (Set Text) -> AppM (Set Text)
+requireColdFiles :: Either Text (Set Text) -> AppM (Set Text)
 requireColdFiles =
-    maybe (throwError err503{errBody = "Cannot check whether this file is frozen in cold storage. Try again when storage status is available."}) pure
+    either (\reason -> throwError err503{errBody = statusUnavailable "Cannot check whether this file is frozen in cold storage" reason}) pure
 
 refuseColdFile :: Text -> FilePath -> AppM ()
 refuseColdFile storePath rel = do
@@ -145,8 +154,8 @@ coldStatusHandler stepId mCommit = do
         then pure (ColdStatus [] Nothing Nothing)
         else do
             outPath <- coldOutPath stepId mCommit
-            maybe
-                (throwError err503{errBody = "Cannot read the cold storage status. Try again when storage status is available."})
+            either
+                (\reason -> throwError err503{errBody = statusUnavailable "Cannot read the cold storage status" reason})
                 pure
                 =<< lift (coldStatusFor outPath)
 

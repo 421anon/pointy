@@ -36,7 +36,7 @@ import Control.Concurrent.QSem (newQSem, signalQSem, waitQSem)
 import Control.Exception (IOException, SomeException, bracket_, catch, displayException, throwIO, try)
 import Control.Monad (filterM, foldM, forM_, forever, unless, void, when)
 
-import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError)
+import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Class (lift)
 import Data.Aeson (FromJSON (..), decodeStrict', eitherDecodeStrict', encode, withObject, (.:))
@@ -47,7 +47,7 @@ import EvalOutput (evalOutputText)
 import Data.Function (on)
 import Data.List (intercalate, isPrefixOf, nub, nubBy, partition)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, fromMaybe)
+import Data.Maybe (catMaybes, fromMaybe, listToMaybe)
 import Data.Time (NominalDiffTime, UTCTime, addUTCTime, getCurrentTime)
 import Config (Config (..), SlurmConfig (..), loadConfig, resolveConfigPath)
 import qualified Data.Set as Set
@@ -259,9 +259,34 @@ certificateOrLegacyStep = "step: { path = (step.certificate or step).outPath; dr
 
 data StepOutcome
     = Certified
-    | BuildFailed
-    | NotSubmitted (Maybe StepTarget) String
+    | BuildFailed FailureDomain
+    | NotSubmitted (Maybe StepTarget) Rejection
     | NotSubmittedCold (Maybe StepTarget) [Int] (Set.Set T.Text) String
+
+data Rejection = Rejection
+    { rejectionDomain :: FailureDomain
+    , rejectionKind :: FailureKind
+    , rejectionUpstream :: Maybe Int
+    , rejectionSummary :: T.Text
+    , rejectionDetail :: String
+    }
+
+platformRejection :: String -> Rejection
+platformRejection = Rejection InfraFailure SubmissionFailed Nothing platformFailureSummary
+
+evaluationRejection :: String -> Rejection
+evaluationRejection err = Rejection UserFailure StepBuildFailed Nothing (T.pack (friendlyEvalError "" err)) err
+
+upstreamRejection :: [(Int, (FailureDomain, String))] -> Rejection
+upstreamRejection failed =
+    Rejection
+        (if InfraFailure `elem` map (fst . snd) failed then InfraFailure else UserFailure)
+        UpstreamFailed
+        (fst <$> listToMaybe failed)
+        (T.pack ("Upstream " ++ stepList ids ++ " did not build, so this step was not run."))
+        (intercalate "\n" (("dependency step(s) " ++ show ids ++ " did not build") : ["step " ++ show sid ++ ": " ++ reason | (sid, (_, reason)) <- failed]))
+  where
+    ids = map fst failed
 
 data ColdCheck = FilesLocal | FilesCold (Set.Set T.Text) String
 
@@ -395,8 +420,8 @@ settleFlight (buildKey, flight) = do
         StepJob ctx sid certDrv certificate notifyOutputs -> do
             let commitText = T.pack (readCommitHash ctx)
             liftIO $ endBuild sid commitText
-            certified <- settleCompletedBuild ctx sid commitText certDrv certificate buildKey [jobId] notifyOutputs
-            return (buildKey, Just (if certified then Certified else BuildFailed))
+            outcome <- settleCompletedBuild ctx sid commitText certDrv certificate buildKey [jobId] notifyOutputs
+            return (buildKey, Just outcome)
         ExtrasJob extrasPath -> do
             built <- pathValid extrasPath
             when built $ rootStorePathReporting extrasPath
@@ -493,7 +518,7 @@ retryOrReject candidate err = do
 rejectCandidate :: App es => Candidate -> String -> Eff es ()
 rejectCandidate candidate err = case candidate of
     StepCandidate ctx sid target _ -> do
-        let outcome = NotSubmitted (Just target) err
+        let outcome = NotSubmitted (Just target) (platformRejection err)
         recordUnscheduled ctx sid outcome
         liftIO $ atomically $ do
             modifyTVar' scheduledRuns (Map.map (settleRunStep (candidateKey candidate) outcome))
@@ -545,8 +570,8 @@ advanceRun run = do
 stepProgress :: App es => ReadRepoContext -> (FilePath -> FilePath -> Eff es Bool) -> (FilePath -> Eff es Bool) -> Map.Map Int StepOutcome -> [Int] -> Int -> Either String StepTarget -> Eff es Progress
 stepProgress ctx isCertified isPathBuilt outcomes deps sid resolved = do
     result <- runExceptT $ do
-        target <- liftEither resolved
-        liftEither $ validateStepTarget sid target
+        target <- withExceptT evaluationRejection (liftEither resolved)
+        withExceptT evaluationRejection (liftEither (validateStepTarget sid target))
         let certificate = stepTargetPath target
             buildKey = buildKeyForOutPath certificate
         certified <- lift $ isCertified certificate (stepTargetOutput target)
@@ -554,12 +579,12 @@ stepProgress ctx isCertified isPathBuilt outcomes deps sid resolved = do
         if
             | certified -> return (FoundCertified certificate)
             | inFlight -> return Waiting
-            | not (null failedOn) -> return (Decided (NotSubmitted (Just target) ("dependency step(s) " ++ show failedOn ++ " did not build")))
+            | not (null failedOn) -> return (Decided (NotSubmitted (Just target) (upstreamRejection failedOn)))
             | any (`Map.notMember` outcomes) deps -> return Waiting
             | otherwise -> do
                 certificateBuilt <- lift $ isPathBuilt certificate
                 outputBuilt <- lift $ isPathBuilt (stepTargetOutput target)
-                coldCheck <- if outputBuilt then checkOffloadedOutput sid (stepTargetOutput target) else checkOffloadedInputs ctx sid certifiedDeps
+                coldCheck <- withExceptT platformRejection $ if outputBuilt then checkOffloadedOutput sid (stepTargetOutput target) else checkOffloadedInputs ctx sid certifiedDeps
                 case (coldCheck, coldRoots) of
                     (FilesLocal, []) -> return (Ready (StepCandidate ctx sid target certificateBuilt))
                     (FilesLocal, _) -> return (Decided (coldRefusal target coldRoots [] Set.empty))
@@ -567,13 +592,13 @@ stepProgress ctx isCertified isPathBuilt outcomes deps sid resolved = do
     return $ either (Decided . NotSubmitted (either (const Nothing) Just resolved)) id result
   where
     dependencyOutcomes = [(d, Map.lookup d outcomes) | d <- deps]
-    failedOn = [d | (d, Just outcome) <- dependencyOutcomes, isFailure outcome]
+    failedOn = [(d, failure) | (d, Just outcome) <- dependencyOutcomes, Just failure <- [failureOf outcome]]
     certifiedDeps = [d | (d, Just Certified) <- dependencyOutcomes]
     coldRoots = nub (concat [readers | (_, Just (NotSubmittedCold _ readers _ _)) <- dependencyOutcomes])
     coldRootPaths = Set.unions [paths | (_, Just (NotSubmittedCold _ _ paths _)) <- dependencyOutcomes]
-    isFailure BuildFailed = True
-    isFailure NotSubmitted{} = True
-    isFailure _ = False
+    failureOf (BuildFailed domain) = Just (domain, "its build failed")
+    failureOf (NotSubmitted _ rejection) = Just (rejectionDomain rejection, rejectionDetail rejection)
+    failureOf _ = Nothing
     coldRefusal target readers ownMessages ownPaths =
         NotSubmittedCold (Just target) readers (Set.union coldRootPaths ownPaths) $
             unwords (ownMessages ++ [dependsOnColdReaders | not (null coldRoots)] ++ ["Rewarm them from the step's status, then run again."])
@@ -621,10 +646,10 @@ checkOffloadedOutput sid output = do
         else do
             coldFiles <- lift $ coldFilesFor (T.pack output)
             case coldFiles of
-                Nothing ->
+                Left reason ->
                     throwError $
-                        "Cannot check whether the output of step " ++ show sid ++ ", which its certificate reads, has files frozen in cold storage. Run again when storage status is available."
-                Just files
+                        "Cannot check whether the output of step " ++ show sid ++ ", which its certificate reads, has files frozen in cold storage (" ++ T.unpack reason ++ "). Run again when storage status is available."
+                Right files
                     | Set.null files -> pure FilesLocal
                     | otherwise ->
                         pure $
@@ -639,19 +664,21 @@ checkOffloadedInputs ctx sid builtInputs = do
         else do
             outPaths <- mapM (getStepOutPath ctx) builtInputs
             inputColdFiles <- lift $ zip3 builtInputs outPaths <$> mapColdProvider coldFilesFor outPaths
-            let unknown = [input | (input, _, Nothing) <- inputColdFiles]
-                offloaded = [(input, outPath, Set.toList files) | (input, outPath, Just files) <- inputColdFiles, not (Set.null files)]
-            unless (null unknown) $
-                throwError $
-                    "Cannot check whether " ++ stepList unknown ++ ", read by step " ++ show sid ++ ", " ++ hasOrHave unknown ++ " files frozen in cold storage. Run again when storage status is available."
-            pure $
-                if null offloaded
-                    then FilesLocal
-                    else
+            let unknown = [(input, reason) | (input, _, Left reason) <- inputColdFiles]
+                offloaded = [(input, outPath, Set.toList files) | (input, outPath, Right files) <- inputColdFiles, not (Set.null files)]
+            if
+                | not (null offloaded) ->
+                    pure $
                         FilesCold (Set.fromList [outPath | (_, outPath, _) <- offloaded]) $
                             "Step " ++ show sid ++ " reads files frozen in cold storage: "
                                 ++ intercalate "; " [fileList files ++ " of step " ++ show input | (input, _, files) <- offloaded]
                                 ++ "."
+                | not (null unknown) ->
+                    throwError $
+                        "Cannot check whether " ++ stepList (map fst unknown) ++ ", read by step " ++ show sid ++ ", " ++ hasOrHave unknown ++ " files frozen in cold storage ("
+                            ++ intercalate "; " (nub (map (T.unpack . snd) unknown))
+                            ++ "). Run again when storage status is available."
+                | otherwise -> pure FilesLocal
   where
     hasOrHave inputs = if length inputs == 1 then "has" else "have"
 
@@ -728,12 +755,12 @@ ensureRooted ctx sid certificateBuilt evaluated =
 
 recordUnscheduled :: App es => ReadRepoContext -> Int -> StepOutcome -> Eff es ()
 recordUnscheduled ctx sid outcome = case outcome of
-    NotSubmitted mTarget err -> do
+    NotSubmitted mTarget rejection -> do
         let certDrv = maybe "" stepTargetDrv mTarget
             certOut = maybe "" stepTargetPath mTarget
-        void $ liftIO $ recordRunSubmissionFailure sid targetCommitText certDrv certOut (T.pack err)
-        liftIO $ putStrLn $ "buildStep error: " ++ err
-        broadcastKnownStepStatus sid targetCommitText ("failure", Just platformFailureSummary)
+        void $ liftIO $ recordRunSubmissionFailure sid targetCommitText certDrv certOut (rejectionDomain rejection) (rejectionKind rejection) (fromMaybe sid (rejectionUpstream rejection)) (rejectionSummary rejection) (T.pack (rejectionDetail rejection))
+        liftIO $ putStrLn $ "buildStep error: " ++ rejectionDetail rejection
+        broadcastKnownStepStatus sid targetCommitText ("failure", Just (rejectionSummary rejection))
     NotSubmittedCold mTarget _ paths err -> do
         let certDrv = maybe "" stepTargetDrv mTarget
             certOut = maybe "" stepTargetPath mTarget
@@ -751,27 +778,29 @@ finishCertified ctx (sid, certificate) = do
     broadcastSingleStepForProjects sid (T.pack (readCommitHash ctx)) certificate
     buildExtras ctx sid
 
-settleCompletedBuild :: App es => ReadRepoContext -> Int -> T.Text -> FilePath -> FilePath -> BuildKey -> [String] -> Bool -> Eff es Bool
+settleCompletedBuild :: App es => ReadRepoContext -> Int -> T.Text -> FilePath -> FilePath -> BuildKey -> [String] -> Bool -> Eff es StepOutcome
 settleCompletedBuild ctx sid commitText certDrv certificate buildKey jobIds notifyOutputs = do
     certValid <- pathValid certificate
     outputValid <- if certValid then restoredOutputValid ctx sid else pure False
-    let certified = certValid && outputValid
-    if certified
-        then do
-            unless (null certDrv) $ liftIO $ recordRunSucceeded sid commitText certDrv certificate
-            registerCertificationRoots ctx sid certificate
-            when notifyOutputs $ liftIO outputsBuilt
-            broadcastSingleStepForProjects sid commitText certificate
-        else do
-            mirrorBuildLog certificate
-            recordEnqueuedFailure ctx sid commitText certDrv certificate buildKey certValid
-            broadcastFailedStepForProjects sid commitText
+    outcome <-
+        if certValid && outputValid
+            then do
+                unless (null certDrv) $ liftIO $ recordRunSucceeded sid commitText certDrv certificate
+                registerCertificationRoots ctx sid certificate
+                when notifyOutputs $ liftIO outputsBuilt
+                broadcastSingleStepForProjects sid commitText certificate
+                pure Certified
+            else do
+                mirrorBuildLog certificate
+                domain <- recordEnqueuedFailure ctx sid commitText certDrv certificate buildKey certValid
+                broadcastFailedStepForProjects sid commitText
+                pure (BuildFailed domain)
     settleJobs jobIds
     broadcastStepCertificateAtMovedHead sid commitText
-    when certified $ buildExtras ctx sid
-    return certified
+    when (succeeded outcome) $ buildExtras ctx sid
+    return outcome
 
-recordEnqueuedFailure :: App es => ReadRepoContext -> Int -> T.Text -> FilePath -> FilePath -> BuildKey -> Bool -> Eff es ()
+recordEnqueuedFailure :: App es => ReadRepoContext -> Int -> T.Text -> FilePath -> FilePath -> BuildKey -> Bool -> Eff es FailureDomain
 recordEnqueuedFailure ctx sid commitText certDrv certOut buildKey certValid = do
     let keyName = unBuildKey buildKey
     mOutcome <- liftIO $ jobOutcome keyName
@@ -794,6 +823,7 @@ recordEnqueuedFailure ctx sid commitText certDrv certOut buildKey certValid = do
                 viaRefs
                 outputText
                 rawBytes
+    pure domain
 
 classifyEnqueuedFailure ::
     Int ->

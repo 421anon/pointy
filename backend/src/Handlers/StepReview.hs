@@ -24,14 +24,14 @@ module Handlers.StepReview (
     readableStepReviews,
 ) where
 
-import Control.Monad (unless, when)
+import Control.Monad (forM_, unless, when)
 import Compat (legacyStepReviewDefNixExpr)
 import Control.Monad.Except (ExceptT (..), catchError, liftEither, runExceptT, throwError)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Class (lift)
 import Data.Aeson (FromJSON (..), ToJSON (..), eitherDecodeStrict, object, withObject, (.!=), (.:), (.:?), (.=))
 import Data.ByteString (ByteString)
-import Data.Either (rights)
+import Data.Either (lefts, rights)
 import Data.Map (Map)
 import qualified Data.Map as Map
 import Data.Maybe (fromMaybe, isJust, listToMaybe)
@@ -233,21 +233,19 @@ renderReport stepId reviewed viewed = do
     let reportPath = dir </> "step-" ++ show stepId ++ "-" ++ storeHash reviewed ++ "-" ++ storeHash viewed ++ ".html"
     cached <- liftIO $ createDirectoryIfMissing True dir >> doesFileExist reportPath
     unless cached $ do
-        offloaded <-
-            fmap concat $
+        checked <-
+            lift $
                 mapM
-                    ( \(label, output) -> do
-                        files <- lift (coldFilesFor (T.pack output))
-                        case files of
-                            Nothing -> throwError "Cannot check whether the outputs being compared have files in cold storage. Try again when storage status is available."
-                            Just cold -> pure (map (\file -> file <> " of the " <> label <> " output") (Set.toList cold))
-                    )
+                    (\(label, output) -> fmap (map (\file -> file <> " of the " <> label <> " output") . Set.toList) <$> coldFilesFor (T.pack output))
                     [("reviewed", reviewed), ("viewed", viewed)]
+        let offloaded = concat (rights checked)
         unless (null offloaded) $
             throwError $
                 "Comparing reads files frozen in cold storage: "
                     ++ T.unpack (T.intercalate ", " offloaded)
                     ++ ". Rewarm them in the file browser or Storage panel, then compare again."
+        forM_ (lefts checked) $ \reason ->
+            throwError ("Cannot check whether the outputs being compared have files in cold storage (" ++ T.unpack reason ++ "). Try again when storage status is available.")
         reviewedSource <- liftIO $ resolveStorePath reviewed
         viewedSource <- liftIO $ resolveStorePath viewed
         let relabel = T.replace (T.pack viewedSource) (T.pack viewed) . T.replace (T.pack reviewedSource) (T.pack reviewed)

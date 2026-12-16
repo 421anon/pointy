@@ -17,7 +17,7 @@ import qualified Data.ByteString.Lazy as LBS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.List (isInfixOf, isPrefixOf, isSuffixOf)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, listToMaybe, mapMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import Effectful (runEff)
@@ -51,6 +51,7 @@ data World = World
     , worldPublished :: [[String]]
     , worldReleaseConfigured :: Bool
     , worldNextJob :: Int
+    , worldCold :: Maybe (Map.Map FilePath (Either T.Text [String]))
     }
 
 graph :: Map.Map Int [Int]
@@ -62,10 +63,13 @@ graph =
         , (31, []), (32, [31]), (33, [31]), (34, [32, 33])
         , (41, []), (42, [41])
         , (51, []), (52, [51])
+        , (61, []), (62, []), (63, [61, 62]), (64, [63])
+        , (71, []), (72, [71]), (73, [72])
+        , (81, [])
         ]
 
 certifiedAtStart :: [Int]
-certifiedAtStart = [1, 11, 21, 31, 41, 51]
+certifiedAtStart = [1, 11, 21, 31, 41, 51, 61, 62, 71]
 
 storePath :: Char -> Int -> String -> FilePath
 storePath kind step name = "/nix/store/" ++ take 32 (kind : cycle (show step ++ "abc")) ++ "-" ++ name
@@ -122,8 +126,12 @@ worldRunner world = Runner $ \action ->
             )
         . interpret
             ( \_ -> \case
-                ColdStorageConfigured -> pure False
-                ColdStorageStatus _ -> pure (Left "no cold storage")
+                ColdStorageConfigured -> liftIO (isJust . worldCold <$> readIORef world)
+                ColdStorageStatus outPath -> liftIO $ do
+                    w <- readIORef world
+                    pure $ case Map.findWithDefault (Right []) (T.unpack outPath) (fromMaybe Map.empty (worldCold w)) of
+                        Left reason -> Left reason
+                        Right files -> Right (json (object ["files" .= [object ["path" .= file, "size" .= (1 :: Int), "state" .= ("offloaded" :: String)] | file <- files]]))
                 ColdStorageOnload _ _ -> pure (Left "no cold storage")
                 ColdStorageOffload _ _ -> pure (Left "no cold storage")
                 ColdStorageDelete _ -> pure (Left "no cold storage")
@@ -174,6 +182,8 @@ worldRunner world = Runner $ \action ->
                 EvalJsonApply _ expression attr
                     | "genericClosure" `isInfixOf` expression && "stepRefsOf" `isInfixOf` expression ->
                         pure (Right (json (toJSON [(step, Map.findWithDefault [] step graph) | step <- closure (closureRoot expression)])))
+                    | "step.certificate or step" `isInfixOf` expression, Just 81 <- trailingNumber attr ->
+                        pure (Left "error: attribute 'certificate' missing")
                     | "step.certificate or step" `isInfixOf` expression, Just step <- trailingNumber attr ->
                         pure (Right (json (object ["path" .= certificate step, "drv" .= certificateDrv step, "output" .= output step, "outputDrv" .= outputDrv step])))
                     | otherwise -> pure (Left ("no answer for " ++ attr))
@@ -233,6 +243,12 @@ failureLog home step = do
   where
     stripLabel label line = if label `isPrefixOf` line then Just (drop (length label) line) else Nothing
 
+stepSummary :: FilePath -> Int -> IO String
+stepSummary home step = do
+    let summaryFile = home </> ".local" </> "state" </> "pointy" </> "runs" </> "by-step" </> (show step ++ ".txt")
+    present <- doesFileExist summaryFile
+    if present then readFile summaryFile else pure ""
+
 scheduledRuns :: FilePath -> IO String
 scheduledRuns home = readFile (home </> ".local" </> "state" </> "pointy" </> "scheduled-runs.json")
 
@@ -256,7 +272,7 @@ main = withSystemTempDirectory "scheduler-test" $ \home -> do
     setEnv "POINTY_CONFIG_PATH" configPath
     ensureUserRepo =<< loadConfig configPath
     commit <- takeWhile (/= '\n') <$> readProcess "git" ["-C", origin, "rev-parse", "HEAD"] ""
-    world <- newIORef (World (Set.fromList (concatMap (\step -> [certificate step, output step]) certifiedAtStart)) Map.empty [] Map.empty [] False 100)
+    world <- newIORef (World (Set.fromList (concatMap (\step -> [certificate step, output step]) certifiedAtStart)) Map.empty [] Map.empty [] False 100 Nothing)
     installRunner (worldRunner world)
 
     createDirectoryIfMissing True (home </> ".local" </> "state" </> "pointy")
@@ -314,6 +330,23 @@ main = withSystemTempDirectory "scheduler-test" $ \home -> do
     remaining <- Map.lookup (jobName 52) . worldRejections <$> readIORef world
     expect "the failing submission was attempted three times" (remaining == Just 7)
     finish world 42 True
+
+    modifyIORef' world (\w -> w{worldCold = Just (Map.fromList [(output 61, Right ["counts.csv"]), (output 62, Left "status provider timed out"), (output 71, Left "status provider timed out")])})
+    run 64
+    eventually "a step reading a cold input and an input of unknown status is refused as cold" (("counts.csv of step 61" `isInfixOf`) <$> stepSummary home 63)
+    expect "the refusal is recorded as blocked by cold inputs, not as a failure" . ("state: cold-blocked" `isInfixOf`) =<< stepSummary home 63
+    eventually "the dependent of that step is refused because of the cold input" (("depends on step 63" `isInfixOf`) <$> stepSummary home 64)
+    run 73
+    eventually "a step whose input status is unavailable fails with the provider's reason" (("status provider timed out" `isInfixOf`) <$> failureLog home 72)
+    eventually "the dependent names the step that did not build and carries its reason" ((\text -> all (`isInfixOf` text) ["dependency step(s) [72] did not build", "status provider timed out"]) <$> failureLog home 73)
+    blocked <- stepSummary home 73
+    expect "the dependent's summary names the upstream step" ("Upstream step 72 did not build" `isInfixOf` blocked)
+    expect "the dependent's cause is the upstream step's platform problem" ("cause: platform" `isInfixOf` blocked)
+    modifyIORef' world (\w -> w{worldCold = Nothing})
+    run 81
+    eventually "a step whose build target does not evaluate fails" (("state: failed" `isInfixOf`) <$> stepSummary home 81)
+    expect "an evaluation failure is blamed on the step, not the platform" . ("cause: step" `isInfixOf`) =<< stepSummary home 81
+    expect "steps refused before submission are never submitted" . not . any (`elem` [63, 64, 72, 73, 81]) =<< steps world
 
     arguments <- concatMap submittedArgs . worldSubmitted <$> readIORef world
     expect "no submission carries a Slurm dependency" (not (any ("--dependency" `isPrefixOf`) arguments))

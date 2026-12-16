@@ -54,7 +54,6 @@ import Data.List (sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
-import Data.Ord (Down (..))
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -62,11 +61,12 @@ import qualified Data.Text.Encoding as TE
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
 import StepLog (BuildRef (..), BuildStage (..), StepBuild (..), StepLogView (..), logSections, shownOutput)
-import System.Directory (createDirectoryIfMissing, doesFileExist, getHomeDirectory, removeFile, removePathForcibly, renameFile)
+import System.Directory (createDirectoryIfMissing, getHomeDirectory, removeFile, removePathForcibly, renameFile)
 import System.Environment (lookupEnv)
 import System.FilePath ((</>), takeFileName)
 import System.IO (IOMode (AppendMode), hClose, hFlush, openBinaryTempFile, withBinaryFile)
 import System.IO.Unsafe (unsafePerformIO)
+import System.IO.Error (isDoesNotExistError)
 
 data JobOutcome = OutOfMemory | TimeLimitReached | NodeFailed | PlatformFailed
     deriving (Eq, Show)
@@ -296,22 +296,11 @@ instance FromJSON LedgerEvent where
             "slurmJob" -> SlurmJobEvent <$> o .: "jobName" <*> o .: "jobId" <*> o .:? "state" <*> o .:? "exitCode"
             other -> fail ("unknown ledger event type: " ++ T.unpack other)
 
-data LedgerSnapshot = LedgerSnapshot
-    { snapshotAttempts :: [RunAttempt]
-    , snapshotSlurmJobs :: Map Text LatestJob
-    }
-    deriving (Eq, Show)
+data LegacySnapshot = LegacySnapshot [RunAttempt] (Map Text LatestJob)
 
-instance ToJSON LedgerSnapshot where
-    toJSON snapshot =
-        object
-            [ "attempts" .= snapshotAttempts snapshot
-            , "slurmJobs" .= snapshotSlurmJobs snapshot
-            ]
-
-instance FromJSON LedgerSnapshot where
-    parseJSON = withObject "LedgerSnapshot" $ \o ->
-        LedgerSnapshot
+instance FromJSON LegacySnapshot where
+    parseJSON = withObject "LegacySnapshot" $ \o ->
+        LegacySnapshot
             <$> o .:? "attempts" .!= []
             <*> o .:? "slurmJobs" .!= Map.empty
 
@@ -323,7 +312,7 @@ data LoadedLedger = LoadedLedger
     , ledgerByStepId :: Map Int Text
     , ledgerByBuildKey :: Map Text Text
     , ledgerSlurmJobs :: Map Text LatestJob
-    , ledgerPendingLines :: Int
+    , ledgerLines :: Int
     , ledgerSeq :: Integer
     }
 
@@ -337,7 +326,7 @@ emptyLedger root =
         , ledgerByStepId = Map.empty
         , ledgerByBuildKey = Map.empty
         , ledgerSlurmJobs = Map.empty
-        , ledgerPendingLines = 0
+        , ledgerLines = 0
         , ledgerSeq = 0
         }
 
@@ -356,8 +345,8 @@ runLedgerDirectory = do
         Just directory | not (null directory) -> pure directory
         _ -> (</> ".local" </> "state" </> "pointy" </> "runs") <$> getHomeDirectory
 
-snapshotPath :: FilePath -> FilePath
-snapshotPath root = root </> "runs.snapshot.json"
+legacySnapshotPath :: FilePath -> FilePath
+legacySnapshotPath root = root </> "runs.snapshot.json"
 
 journalPath :: FilePath -> FilePath
 journalPath root = root </> "runs.jsonl"
@@ -377,7 +366,7 @@ clearRunLedger :: IO ()
 clearRunLedger =
     withMVar ledgerWriteLock $ \_ -> do
         root <- runLedgerDirectory
-        tryIO $ removePathForcibly (snapshotPath root)
+        tryIO $ removePathForcibly (legacySnapshotPath root)
         tryIO $ removePathForcibly (journalPath root)
         tryIO $ removePathForcibly (logsDirectory root)
         tryIO $ removePathForcibly (byStepDirectory root)
@@ -405,39 +394,36 @@ ensureLedgerLoaded = do
 
 loadLedgerFromDisk :: FilePath -> IO LoadedLedger
 loadLedgerFromDisk root = do
-    let initial = emptyLedger root
-    withSnap <- readSnapshot (snapshotPath root) initial
-    withJournal <- replayJournal (journalPath root) withSnap
-    pure withJournal
+    legacy <- readLegacySnapshot root
+    ledger <- replayJournal (fromMaybe (emptyLedger root) legacy)
+    case legacy of
+        Nothing -> pure ledger
+        Just _ -> do
+            migrated <- try @SomeException $ do
+                compacted <- compactLedgerOnDisk root ledger
+                removeFile (legacySnapshotPath root)
+                pure compacted
+            either (\err -> ledger <$ putStrLn ("Could not move the run ledger snapshot into " ++ journalPath root ++ ": " ++ show err)) pure migrated
   where
-    readSnapshot path base = do
-        exists <- doesFileExist path
-        if not exists
-            then pure base
-            else do
-                outcome <- try (BS.readFile path) :: IO (Either IOException ByteString)
-                pure $ case outcome of
-                    Left _ -> base
-                    Right bytes -> case eitherDecodeStrict' bytes of
-                        Left _ -> base
-                        Right snapshot ->
-                            let withAttempts = foldl' (\acc attempt -> applyEvent (AttemptEvent attempt) acc) base (sortOn attemptStartedAt (snapshotAttempts snapshot))
-                             in withAttempts{ledgerSlurmJobs = Map.union (snapshotSlurmJobs snapshot) (ledgerSlurmJobs withAttempts)}
-    replayJournal path base = do
-        exists <- doesFileExist path
-        if not exists
-            then pure base
-            else do
-                outcome <- try (BS.readFile path) :: IO (Either IOException ByteString)
-                pure $ case outcome of
-                    Left _ -> base
-                    Right bytes ->
-                        let rawLines = filter (not . BS.null) (BC.lines bytes)
-                            events = mapMaybe eitherDecodeStrictMaybe rawLines
-                         in (foldl' (flip applyEvent) base events){ledgerPendingLines = length rawLines}
-    eitherDecodeStrictMaybe bytes = case eitherDecodeStrict' bytes of
-        Left _ -> Nothing
-        Right value -> Just value
+    replayJournal base = do
+        outcome <- try (BS.readFile (journalPath root)) :: IO (Either IOException ByteString)
+        case outcome of
+            Left err
+                | isDoesNotExistError err -> pure base
+                | otherwise -> base <$ putStrLn ("Cannot read the run ledger " ++ journalPath root ++ ": " ++ show err)
+            Right bytes -> do
+                let rawLines = filter (not . BS.null) (BC.lines bytes)
+                    events = mapMaybe (either (const Nothing) Just . eitherDecodeStrict') rawLines
+                pure (foldl' (flip applyEvent) base events){ledgerLines = length rawLines}
+
+readLegacySnapshot :: FilePath -> IO (Maybe LoadedLedger)
+readLegacySnapshot root = do
+    outcome <- try (BS.readFile (legacySnapshotPath root)) :: IO (Either IOException ByteString)
+    case eitherDecodeStrict' <$> outcome of
+        Left _ -> pure Nothing
+        Right (Left err) -> Nothing <$ putStrLn ("Ignoring the unreadable run ledger snapshot " ++ legacySnapshotPath root ++ ": " ++ err)
+        Right (Right (LegacySnapshot attempts jobs)) ->
+            pure (Just ((foldl' (\acc attempt -> applyEvent (AttemptEvent attempt) acc) (emptyLedger root) (sortOn attemptStartedAt attempts)){ledgerSlurmJobs = jobs}))
 
 applyEvent :: LedgerEvent -> LoadedLedger -> LoadedLedger
 applyEvent (AttemptEvent attempt) ledger =
@@ -462,13 +448,13 @@ applyEvent (AttemptEvent attempt) ledger =
             , ledgerByCertDrv = nextByDrv
             , ledgerByStepId = nextByStep
             , ledgerByBuildKey = nextByKey
-            , ledgerPendingLines = ledgerPendingLines ledger + 1
+            , ledgerLines = ledgerLines ledger + 1
             , ledgerSeq = ledgerSeq ledger + 1
             }
 applyEvent (SlurmJobEvent name jobId mState mExitCode) ledger =
     let nextJobs = case numericJobId (T.unpack jobId) of
             Just number ->
-                boundedSlurmJobs (Map.insertWith laterJob name (LatestJob number mState mExitCode) (ledgerSlurmJobs ledger))
+                Map.insertWith laterJob name (LatestJob number mState mExitCode) (ledgerSlurmJobs ledger)
             Nothing -> ledgerSlurmJobs ledger
         nextAttempts = case Map.lookup name (ledgerByBuildKey ledger) >>= (`Map.lookup` ledgerAttempts ledger) of
             Just attempt | shouldAttach attempt ->
@@ -482,7 +468,7 @@ applyEvent (SlurmJobEvent name jobId mState mExitCode) ledger =
      in ledger
             { ledgerSlurmJobs = nextJobs
             , ledgerAttempts = nextAttempts
-            , ledgerPendingLines = ledgerPendingLines ledger + 1
+            , ledgerLines = ledgerLines ledger + 1
             }
   where
     shouldAttach attempt = case attemptJobId attempt of
@@ -499,17 +485,12 @@ laterJob candidate existing = case compare (latestJobId candidate) (latestJobId 
             , latestJobExitCode = latestJobExitCode candidate <|> latestJobExitCode existing
             }
 
-boundedSlurmJobs :: Map Text LatestJob -> Map Text LatestJob
-boundedSlurmJobs known
-    | Map.size known > latestJobLimit =
-        Map.fromList (take latestJobLimit (sortOn (Down . latestJobId . snd) (Map.toList known)))
-    | otherwise = known
-
-latestJobLimit :: Int
-latestJobLimit = 4096
-
-maxRetainedAttempts :: Int
-maxRetainedAttempts = 2000
+-- Every lookup returns the latest attempt of a step, certificate or build key, so those are the only attempts worth keeping.
+liveAttempts :: LoadedLedger -> Map Text RunAttempt
+liveAttempts ledger =
+    Map.restrictKeys
+        (ledgerAttempts ledger)
+        (Set.fromList (concat [Map.elems (ledgerByCertDrv ledger), Map.elems (ledgerByCertOut ledger), Map.elems (ledgerByStepId ledger), Map.elems (ledgerByBuildKey ledger)]))
 
 compactLineThreshold :: Int
 compactLineThreshold = 256
@@ -538,45 +519,35 @@ persistEvent root event ledger = do
         createDirectoryIfMissing True root
         createDirectoryIfMissing True (logsDirectory root)
         createDirectoryIfMissing True (byStepDirectory root)
-        let line = BL.toStrict (encode event) <> "\n"
         withBinaryFile (journalPath root) AppendMode $ \handle -> do
-            BS.hPut handle line
+            BS.hPut handle (eventLine event)
             hFlush handle
         case event of
             AttemptEvent attempt -> writeStepSummaryFile root attempt
             SlurmJobEvent name _ _ _ ->
                 forM_ (Map.lookup name (ledgerByBuildKey ledger) >>= (`Map.lookup` ledgerAttempts ledger)) $ \attempt ->
                     writeStepSummaryFile root attempt
-        if ledgerPendingLines ledger >= compactLineThreshold || Map.size (ledgerAttempts ledger) > maxRetainedAttempts
+        if ledgerLines ledger - Map.size (liveAttempts ledger) - Map.size (ledgerSlurmJobs ledger) >= compactLineThreshold
             then compactLedgerOnDisk root ledger
             else pure ledger
     pure $ either (const ledger) id outcome
 
+eventLine :: LedgerEvent -> ByteString
+eventLine event = BL.toStrict (encode event) <> "\n"
+
 compactLedgerOnDisk :: FilePath -> LoadedLedger -> IO LoadedLedger
 compactLedgerOnDisk root ledger = do
-    let ordered = sortOn (Down . attemptStartedAt) (Map.elems (ledgerAttempts ledger))
-        (keptList, droppedList) = splitAt maxRetainedAttempts ordered
-        keptIds = Set.fromList (map attemptId keptList)
-        keptMap = Map.fromList [(attemptId a, a) | a <- keptList]
-        pruned =
-            LoadedLedger
-                { ledgerRoot = root
-                , ledgerAttempts = keptMap
-                , ledgerByCertOut = Map.filter (`Set.member` keptIds) (ledgerByCertOut ledger)
-                , ledgerByCertDrv = Map.filter (`Set.member` keptIds) (ledgerByCertDrv ledger)
-                , ledgerByStepId = Map.filter (`Set.member` keptIds) (ledgerByStepId ledger)
-                , ledgerByBuildKey = Map.filter (`Set.member` keptIds) (ledgerByBuildKey ledger)
-                , ledgerSlurmJobs = ledgerSlurmJobs ledger
-                , ledgerPendingLines = 0
-                , ledgerSeq = ledgerSeq ledger
-                }
-        snapshot = LedgerSnapshot keptList (ledgerSlurmJobs ledger)
-    writeAtomicBytes (snapshotPath root) (BL.toStrict (encode snapshot))
-    writeAtomicBytes (journalPath root) BS.empty
-    forM_ droppedList $ \dropped ->
-        forM_ (attemptLogFile dropped) $ \rel ->
+    let kept = liveAttempts ledger
+        dropped = Map.difference (ledgerAttempts ledger) kept
+        -- Slurm jobs come first so that replaying them attaches nothing to the attempts that follow.
+        events =
+            [SlurmJobEvent name (T.pack (show (latestJobId job))) (latestJobState job) (latestJobExitCode job) | (name, job) <- Map.toList (ledgerSlurmJobs ledger)]
+                ++ map AttemptEvent (sortOn attemptStartedAt (Map.elems kept))
+    writeAtomicBytes (journalPath root) (BS.concat (map eventLine events))
+    forM_ dropped $ \attempt ->
+        forM_ (attemptLogFile attempt) $ \rel ->
             tryIO (removeFile (root </> rel))
-    pure pruned
+    pure (foldl' (flip applyEvent) (emptyLedger root) events){ledgerSeq = ledgerSeq ledger}
 
 writeStepSummaryFile :: FilePath -> RunAttempt -> IO ()
 writeStepSummaryFile root attempt =
@@ -728,8 +699,8 @@ recordRunEnqueued stepId commit certDrv certOut buildKey jobIds = do
     appendAndPublish (AttemptEvent attempt)
     pure attempt
 
-recordRunSubmissionFailure :: Int -> Text -> FilePath -> FilePath -> Text -> IO RunAttempt
-recordRunSubmissionFailure stepId commit certDrv certOut errText = do
+recordRunSubmissionFailure :: Int -> Text -> FilePath -> FilePath -> FailureDomain -> FailureKind -> Int -> Text -> Text -> IO RunAttempt
+recordRunSubmissionFailure stepId commit certDrv certOut domain kind failedStep summary errText = do
     now <- getCurrentTime
     aid <- newAttemptId stepId now
     logRel <- storeAttemptLog aid (TE.encodeUtf8 errText)
@@ -744,10 +715,10 @@ recordRunSubmissionFailure stepId commit certDrv certOut errText = do
                 , attemptJobId = Nothing
                 , attemptSlurmState = Nothing
                 , attemptState = AttemptFailed
-                , attemptDomain = Just InfraFailure
-                , attemptKind = Just SubmissionFailed
-                , attemptSummary = Just platformFailureSummary
-                , attemptFailed = Just (StepRef stepId "" StageBuild)
+                , attemptDomain = Just domain
+                , attemptKind = Just kind
+                , attemptSummary = Just summary
+                , attemptFailed = Just (StepRef failedStep "" StageBuild)
                 , attemptVia = []
                 , attemptOutput = Just errText
                 , attemptLogFile = logRel

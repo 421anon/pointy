@@ -179,8 +179,8 @@ removeColdCopy :: (ColdStorage :> es, IOE :> es) => Text -> Eff es (Either Text 
 removeColdCopy path = do
     status <- coldStatusFor path
     case status of
-        Nothing -> pure (Left "Cannot check whether this output has files in cold storage, so it was not deleted. Try again when storage status is available.")
-        Just cold
+        Left reason -> pure (Left ("Cannot check whether this output has files in cold storage (" <> reason <> "), so it was not deleted. Try again when storage status is available."))
+        Right cold
             | any isOffloadingFile (coldStatusFiles cold) -> pure (Left "This output is freezing to cold storage, so it was not deleted. Wait for it to finish, then try again.")
             | otherwise -> do
                 deleted <- coldStorageDelete path

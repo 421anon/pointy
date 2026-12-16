@@ -114,10 +114,10 @@ runReads graph certified outputBuilt = Map.mapMaybeWithKey readsOf graph
 coldInputsView :: RunInputs -> AppM ColdInputsView
 coldInputsView inputs = do
     statuses <- lift $ mapColdProvider (\(step, outPath) -> (step,) <$> coldStatusFor outPath) (Map.toList (runInputsOutPaths inputs))
-    case [step | (step, Nothing) <- statuses] of
-        step : _ -> failWith err503 ("Cold storage status is unavailable for step " ++ show step ++ ". Try again.")
+    case [(step, reason) | (step, Left reason) <- statuses] of
+        (step, reason) : _ -> failWith err503 ("Cold storage status is unavailable for step " ++ show step ++ " (" ++ T.unpack reason ++ "). Try again.")
         [] -> do
-            let filesByStep = Map.fromList [(step, filter (not . isOffloadingFile) (coldStatusFiles status)) | (step, Just status) <- statuses]
+            let filesByStep = Map.fromList [(step, filter (not . isOffloadingFile) (coldStatusFiles status)) | (step, Right status) <- statuses]
                 filesOf step = Map.findWithDefault [] step filesByStep
                 readers = coldInputReaders (runInputsReads inputs) (not . null . filesOf)
                 sources = nubOrd (concat (Map.elems readers))

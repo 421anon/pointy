@@ -94,8 +94,8 @@ stepArtifactStatusHandler stepId mCommit rel = do
             if not present
                 then pure (ArtifactStatus "not-built" Nothing)
                 else do
-                    mColdFiles <- lift (coldFilesFor outPath)
-                    if maybe False (isJust . flip offloadedEnclosing rel) mColdFiles
+                    coldFiles <- requireColdFiles =<< lift (coldFilesFor outPath)
+                    if isJust (offloadedEnclosing coldFiles rel)
                         then pure (ArtifactStatus "cold" (Just "This artifact is frozen in cold storage."))
                         else do
                             exists <- liftIO (stepFileExists basePath absPath rel)
@@ -184,7 +184,7 @@ storeFilesHandler' segments respond = do
             let headers = [("Content-Type", TE.encodeUtf8 mime)]
             respond $ responseLBS status200 headers lbs
 
-listHandler :: Maybe (Set Text) -> Text -> Maybe FilePath -> AppM [DirEntry]
+listHandler :: Either Text (Set Text) -> Text -> Maybe FilePath -> AppM [DirEntry]
 listHandler mColdFiles outPathText mRel = do
     let basePath = T.unpack outPathText
     assertNixStorePath basePath
@@ -199,7 +199,7 @@ listHandler mColdFiles outPathText mRel = do
             map zipItemToDirEntry <$> liftZip err400 (Zip.listZipDirectory zipPath internalPath)
         Nothing -> do
             names <- liftIO $ listDirectory =<< resolveStorePath absPath
-            liftIO $ mapConcurrently (runAppEffects . buildDirEntry mColdFiles rel absPath) names
+            liftIO $ mapConcurrently (runAppEffects . buildDirEntry (either (const Nothing) Just mColdFiles) rel absPath) names
 
 buildDirEntry :: (Nix :> es, IOE :> es) => Maybe (Set Text) -> FilePath -> FilePath -> FilePath -> Eff es DirEntry
 buildDirEntry mColdFiles rel absPath n = do

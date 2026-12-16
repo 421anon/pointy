@@ -41,7 +41,7 @@ import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVarIO, retry, writeTVar)
 import Control.Exception (IOException, SomeException, bracket_, displayException, try)
-import Control.Monad (forM, join, unless, void, when)
+import Control.Monad (forM, forM_, join, unless, void, when)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.Trans.Class (lift)
 import Data.Aeson (FromJSON (..), Value (..), eitherDecodeStrict', withObject, (.!=), (.:), (.:?))
@@ -65,7 +65,7 @@ import EffectRunner (runAppEffects)
 import Effectful (Eff, IOE, UnliftStrategy (SeqUnlift), liftIO, withEffToIO, (:>))
 import EvalOutput (evalOutputText)
 import Effects (AppEffects, AppM, Eval, Nix, Slurm, SlurmQuery (..), coldStorageConfigured, coldStorageOffload, currentGcRootTargets, derivationRootTargets, querySlurm, runNixCli)
-import Handlers.Cold (clearRefusalsAndBroadcast, coldStatusFor, isOffloadingFile, mapColdProvider, onloadable, startOnload)
+import Handlers.Cold (clearRefusalsAndBroadcast, coldStatusFor, isOffloadingFile, mapColdProvider, onloadable, startOnload, statusUnavailable)
 import Handlers.StepOutput (resolveStepOutPath)
 import Ingest (storeRefName)
 import NixEvaluator (EvalFailure (..), HistoryEvaluator, historyEvaluators)
@@ -264,13 +264,13 @@ onloadOutPaths paths = do
         refusePathsBusy paths
         mapM_ refuseOffloadRunning paths
     statuses <- lift $ mapColdProvider (\outPath -> fmap ((,) outPath) (coldStatusFor outPath)) paths
-    when (any (isNothing . snd) statuses) $
-        throwError err503{errBody = "Cannot read the cold storage status. Try again when storage status is available."}
-    when (any (maybe False (any isOffloadingFile . coldStatusFiles) . snd) statuses) $
+    forM_ [reason | (_, Left reason) <- statuses] $ \reason ->
+        throwError err503{errBody = statusUnavailable "Cannot read the cold storage status" reason}
+    when (any (either (const False) (any isOffloadingFile . coldStatusFiles) . snd) statuses) $
         throwError err409{errBody = "This output is freezing to cold storage. Wait for it to finish, then try again."}
     let requests =
             [ (outPath, file)
-            | (outPath, Just cold) <- statuses
+            | (outPath, Right cold) <- statuses
             , file <- filter onloadable (coldStatusFiles cold)
             ]
     outcomes <- lift $ mapColdProvider (\(outPath, file) -> startOnload outPath (T.unpack (coldFilePath file))) requests
