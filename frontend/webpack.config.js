@@ -1,6 +1,10 @@
 const path = require("path");
+const os = require("os");
 const HtmlWebpackPlugin = require("html-webpack-plugin");
 const nodeModulePaths = (process.env.NODE_PATH || "node_modules").split(":").filter(Boolean);
+const account = process.env.POINTY_ACCOUNT;
+const cloudDomain = process.env.POINTY_CLOUD_DOMAIN || "pointy.cloud";
+const accountUrl = account && `https://${account}.${cloudDomain}`;
 
 // The account's session cookie is Secure; drop that so it is kept over plain HTTP.
 function devSessionCookie(proxyRes, req) {
@@ -94,6 +98,7 @@ module.exports = {
       directory: path.join(__dirname, "dist"),
     },
     compress: false,
+    allowedHosts: [os.hostname()],
     port: 3000,
     hot: true,
     liveReload: true,
@@ -102,7 +107,6 @@ module.exports = {
       {
         context: ["/backend"],
         target: process.env.PROXY_TARGET || (accountUrl ? `${accountUrl}/backend` : "http://localhost:8080"),
-        secure: !process.env.PROXY_TARGET, 
         changeOrigin: true,
         pathRewrite: { "^/backend": "" },
         // Missing over plain HTTP; without it the account's nginx answers 401s with a login redirect.
