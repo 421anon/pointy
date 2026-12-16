@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pointy dev login</title>
+</head>
+<body>
+<form id="login">
+<p>Account: <%- account %></p>
+<p><input name="username" placeholder="Username" autocomplete="username" required></p>
+<p><input name="password" type="password" placeholder="Password" autocomplete="current-password" required></p>
+<p><button>Log in</button> <output name="error"></output></p>
+</form>
+<form id="handoff" method="post" action="/token-login"><input type="hidden" name="token"><input type="hidden" name="redirect"></form>
+<script>
+const login = document.getElementById("login");
+const handoff = document.getElementById("handoff");
+login.onsubmit = async (event) => {
+  event.preventDefault();
+  const response = await fetch("/cloud-login/password", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      account: <%= JSON.stringify(account) %>,
+      username: login.username.value,
+      password: login.password.value,
+    }),
+  });
+  if (!response.ok) {
+    login.error.value = `Login failed (HTTP ${response.status})`;
+    return;
+  }
+  handoff.token.value = (await response.json()).token;
+  handoff.redirect.value = new URLSearchParams(location.search).get("redirect") || "/";
+  handoff.submit();
+};
+</script>
+</body>
+</html>

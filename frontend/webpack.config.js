@@ -2,6 +2,25 @@ const path = require("path");
 const HtmlWebpackPlugin = require("html-webpack-plugin");
 const nodeModulePaths = (process.env.NODE_PATH || "node_modules").split(":").filter(Boolean);
 
+// The account's session cookie is Secure; drop that so it is kept over plain HTTP.
+function devSessionCookie(proxyRes, req) {
+  const cookies = proxyRes.headers["set-cookie"];
+  if (cookies) proxyRes.headers["set-cookie"] = cookies.map((cookie) => cookie.replace(/;\s*Secure/i, ""));
+  if (req.url === "/token-logout") proxyRes.headers.location = "/login.html";
+}
+
+// Like the account's nginx: page loads without a session go to the login page.
+// Browsers send no Sec-Fetch-* headers to plain-HTTP hosts, so detect page loads by Accept.
+function loginRedirect(req, res, next) {
+  const navigation = req.method === "GET" && (req.headers.accept || "").includes("text/html");
+  if (!navigation || req.url.startsWith("/login.html") || /(^|;\s*)pointy-session=/.test(req.headers.cookie || "")) {
+    next();
+    return;
+  }
+  res.writeHead(302, { Location: `/login.html?redirect=${encodeURIComponent(req.url)}` });
+  res.end();
+}
+
 module.exports = {
   entry: "./index.js",
   output: {
@@ -55,6 +74,16 @@ module.exports = {
       template: "index.html",
       inject: "body",
     }),
+    ...(account
+      ? [
+          new HtmlWebpackPlugin({
+            filename: "login.html",
+            template: "dev-login.html",
+            inject: false,
+            templateParameters: { account },
+          }),
+        ]
+      : []),
   ],
   performance: {
     maxAssetSize: 6 * 1024 * 1024,
@@ -72,12 +101,32 @@ module.exports = {
     proxy: [
       {
         context: ["/backend"],
-        target: process.env.PROXY_TARGET || "http://localhost:8080",
+        target: process.env.PROXY_TARGET || (accountUrl ? `${accountUrl}/backend` : "http://localhost:8080"),
         secure: !process.env.PROXY_TARGET, 
         changeOrigin: true,
         pathRewrite: { "^/backend": "" },
+        // Missing over plain HTTP; without it the account's nginx answers 401s with a login redirect.
+        headers: { "Sec-Fetch-Mode": "cors" },
       },
+      ...(account
+        ? [
+            {
+              context: ["/cloud-login"],
+              target: `https://login.${cloudDomain}/backend/login`,
+              changeOrigin: true,
+              pathRewrite: { "^/cloud-login": "" },
+            },
+            {
+              context: ["/token-login", "/token-logout"],
+              target: accountUrl,
+              changeOrigin: true,
+              onProxyRes: devSessionCookie,
+            },
+          ]
+        : []),
     ],
+    setupMiddlewares: (middlewares) =>
+      account ? [{ name: "login-redirect", middleware: loginRedirect }, ...middlewares] : middlewares,
   },
 
   resolve: {
