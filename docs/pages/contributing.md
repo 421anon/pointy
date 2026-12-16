@@ -49,12 +49,14 @@ nix develop .#frontend -c npm run dev-vm
 
 Press `Ctrl+a`, then `x`, to stop the VM console. Restart the VM to pick up backend changes. The VM disk retains state between launches; deleting `nixos.qcow2` is a destructive reset, not a normal restart. If a host Nix daemon is exposed on port 5000, the guest's daemon proxy uses it; otherwise it uses the guest daemon. Do not expose that daemon port on an untrusted network. The guest shares the host's `/nix/var/log` over virtiofs; the backend keeps its Nix cache on the VM disk, since an unprivileged virtiofsd can only create files as the host user.
 
-## Pointy Cloud frontend
+## Remote instance frontend
 
-To run the frontend dev server against a Pointy Cloud account, from `frontend/`:
+To run the frontend dev server against a remote instance with a [login gate](login.md), set `PROXY_TARGET` to the instance's `/backend` URL and `POINTY_LOGIN_URL` to a login page that hands its token to the dev server's `/token-login`. From `frontend/`:
 
 ```sh
-POINTY_ACCOUNT=ACCOUNT nix develop .#frontend -c npm run production
+PROXY_TARGET=https://lab.example.com/backend \
+POINTY_LOGIN_URL=https://login.example.com/ \
+nix develop .#frontend -c npm run production
 ```
 
-Open port 3000 and sign in with a user of that account; without a session cookie, page loads redirect to `/login.html`. The dev server also accepts its machine's hostname, so `http://HOSTNAME:3000` works from another host. The page logs in through Pointy Cloud's login service and hands the token to the account's `/token-login`, as the Pointy Cloud login page does. The dev server proxies `/backend`, `/token-login`, and `/token-logout` to `ACCOUNT.pointy.cloud` and strips `Secure` from the session cookie, so it is kept over plain HTTP; the password and session token then cross the network unencrypted. Set `POINTY_CLOUD_DOMAIN` to target another deployment.
+The dev server then stands in for the instance's gate: page loads without a `pointy-session` cookie redirect to `POINTY_LOGIN_URL` with a `redirect` query parameter, as `tokenAuth.loginUrl` does, and `/token-login` and `/token-logout` are proxied to the instance. It strips `Secure` from the session cookie so the cookie is kept over plain HTTP; the token then crosses the network unencrypted. The dev server also accepts its machine's hostname, so `http://HOSTNAME:3000` works from another host.

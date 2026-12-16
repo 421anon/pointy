@@ -2,26 +2,26 @@ const path = require("path");
 const os = require("os");
 const HtmlWebpackPlugin = require("html-webpack-plugin");
 const nodeModulePaths = (process.env.NODE_PATH || "node_modules").split(":").filter(Boolean);
-const account = process.env.POINTY_ACCOUNT;
-const cloudDomain = process.env.POINTY_CLOUD_DOMAIN || "pointy.cloud";
-const accountUrl = account && `https://${account}.${cloudDomain}`;
+const backendTarget = process.env.PROXY_TARGET || "http://localhost:8080";
+// The instance's tokenAuth.loginUrl; when set, the dev server stands in for its token gate.
+const loginUrl = process.env.POINTY_LOGIN_URL;
+const loginSeparator = !loginUrl?.includes("?") ? "?" : /[?&]$/.test(loginUrl) ? "" : "&";
 
-// The account's session cookie is Secure; drop that so it is kept over plain HTTP.
-function devSessionCookie(proxyRes, req) {
+// The instance's session cookie is Secure; drop that so it is kept over plain HTTP.
+function devSessionCookie(proxyRes) {
   const cookies = proxyRes.headers["set-cookie"];
   if (cookies) proxyRes.headers["set-cookie"] = cookies.map((cookie) => cookie.replace(/;\s*Secure/i, ""));
-  if (req.url === "/token-logout") proxyRes.headers.location = "/login.html";
 }
 
-// Like the account's nginx: page loads without a session go to the login page.
+// Like the instance's nginx: page loads without a session go to the login page.
 // Browsers send no Sec-Fetch-* headers to plain-HTTP hosts, so detect page loads by Accept.
 function loginRedirect(req, res, next) {
   const navigation = req.method === "GET" && (req.headers.accept || "").includes("text/html");
-  if (!navigation || req.url.startsWith("/login.html") || /(^|;\s*)pointy-session=/.test(req.headers.cookie || "")) {
+  if (!navigation || /(^|;\s*)pointy-session=/.test(req.headers.cookie || "")) {
     next();
     return;
   }
-  res.writeHead(302, { Location: `/login.html?redirect=${encodeURIComponent(req.url)}` });
+  res.writeHead(302, { Location: `${loginUrl}${loginSeparator}redirect=${req.url}` });
   res.end();
 }
 
@@ -78,16 +78,6 @@ module.exports = {
       template: "index.html",
       inject: "body",
     }),
-    ...(account
-      ? [
-          new HtmlWebpackPlugin({
-            filename: "login.html",
-            template: "dev-login.html",
-            inject: false,
-            templateParameters: { account },
-          }),
-        ]
-      : []),
   ],
   performance: {
     maxAssetSize: 6 * 1024 * 1024,
@@ -106,23 +96,17 @@ module.exports = {
     proxy: [
       {
         context: ["/backend"],
-        target: process.env.PROXY_TARGET || (accountUrl ? `${accountUrl}/backend` : "http://localhost:8080"),
+        target: backendTarget,
         changeOrigin: true,
         pathRewrite: { "^/backend": "" },
-        // Missing over plain HTTP; without it the account's nginx answers 401s with a login redirect.
+        // Missing over plain HTTP; without it the token gate answers 401s with a login redirect.
         headers: { "Sec-Fetch-Mode": "cors" },
       },
-      ...(account
+      ...(loginUrl
         ? [
             {
-              context: ["/cloud-login"],
-              target: `https://login.${cloudDomain}/backend/login`,
-              changeOrigin: true,
-              pathRewrite: { "^/cloud-login": "" },
-            },
-            {
               context: ["/token-login", "/token-logout"],
-              target: accountUrl,
+              target: new URL(backendTarget).origin,
               changeOrigin: true,
               onProxyRes: devSessionCookie,
             },
@@ -130,7 +114,7 @@ module.exports = {
         : []),
     ],
     setupMiddlewares: (middlewares) =>
-      account ? [{ name: "login-redirect", middleware: loginRedirect }, ...middlewares] : middlewares,
+      loginUrl ? [{ name: "login-redirect", middleware: loginRedirect }, ...middlewares] : middlewares,
   },
 
   resolve: {
