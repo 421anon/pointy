@@ -351,6 +351,7 @@ blankStorageDirectory =
     , extras = ApiData.NotAsked
     , size = Nothing
     , mimeType = Nothing
+    , hasRewarming = False
     }
 
 
@@ -915,6 +916,7 @@ blankStep type_ =
         , extras = NotAsked
         , size = Nothing
         , mimeType = Nothing
+        , hasRewarming = False
         }
     , srcFileDraftOpen = False
     , srcFileWriting = False
@@ -2493,16 +2495,36 @@ stepsRewarming model =
             (\step ->
                 case ( step.id, ApiData.toMaybe step.runState ) of
                     ( Just id, Just runState_ ) ->
-                        case filePathsWhere (.availability >> isRewarming) [] runState_.directoryView of
-                            [] ->
-                                Nothing
+                        if runState_.directoryView.hasRewarming then
+                            case filePathsWhere (.availability >> isRewarming) [] runState_.directoryView of
+                                [] ->
+                                    Nothing
 
-                            paths ->
-                                Just { id = id, commit = runState_.outputsCommit, paths = paths }
+                                paths ->
+                                    Just { id = id, commit = runState_.outputsCommit, paths = paths }
+
+                        else
+                            Nothing
 
                     _ ->
                         Nothing
             )
+
+
+stepsHaveRewarming : Model -> Bool
+stepsHaveRewarming model =
+    getSteps model
+        |> Dict.foldl
+            (\_ step found ->
+                found
+                    || case ( step.id, ApiData.toMaybe step.runState ) of
+                        ( Just _, Just runState_ ) ->
+                            runState_.directoryView.hasRewarming
+
+                        _ ->
+                            False
+            )
+            False
 
 
 isRewarming : Availability -> Bool
@@ -3138,12 +3160,40 @@ type alias DirectoryFolder =
     , extras : ApiData (Dict String Value)
     , size : Maybe Int
     , mimeType : Maybe String
+    , hasRewarming : Bool
     }
 
 
 type DirectoryItem
     = File DirectoryFile
     | Folder DirectoryFolder
+
+
+childrenHaveRewarming : ApiData (Dict String DirectoryItem) -> Bool
+childrenHaveRewarming children_ =
+    children_
+        |> ApiData.toMaybe
+        |> Maybe.unwrap False
+            (Dict.foldl
+                (\_ item found ->
+                    found
+                        || case item of
+                            File file_ ->
+                                isRewarming file_.availability
+
+                            Folder child ->
+                                child.hasRewarming
+                )
+                False
+            )
+
+
+withFolderChildren : ApiData (Dict String DirectoryItem) -> DirectoryFolder -> DirectoryFolder
+withFolderChildren children_ folder_ =
+    { folder_
+        | children = children_
+        , hasRewarming = childrenHaveRewarming children_
+    }
 
 
 hasFileChanges : DirectoryFile -> Bool
@@ -3211,7 +3261,9 @@ viewedFileContents parent folder_ =
 
 closeDirectoryFileViews : DirectoryFolder -> DirectoryFolder
 closeDirectoryFileViews folder_ =
-    { folder_ | children = ApiData.map (Dict.map (always closeDirectoryFileView)) folder_.children }
+    withFolderChildren
+        (ApiData.map (Dict.map (always closeDirectoryFileView)) folder_.children)
+        folder_
 
 
 closeDirectoryFileView : DirectoryItem -> DirectoryItem
@@ -3231,27 +3283,27 @@ closeFileView view_ =
 
 discardDirectoryFileChanges : DirectoryFolder -> DirectoryFolder
 discardDirectoryFileChanges folder_ =
-    { folder_
-        | children =
-            ApiData.map
-                (Dict.toList
-                    >> List.filterMap
-                        (\( name, item ) ->
-                            case item of
-                                File file_ ->
-                                    if file_.isNew then
-                                        Nothing
+    withFolderChildren
+        (ApiData.map
+            (Dict.toList
+                >> List.filterMap
+                    (\( name, item ) ->
+                        case item of
+                            File file_ ->
+                                if file_.isNew then
+                                    Nothing
 
-                                    else
-                                        Just ( name, File { file_ | isDeleted = False, view = closeFileView file_.view } )
+                                else
+                                    Just ( name, File { file_ | isDeleted = False, view = closeFileView file_.view } )
 
-                                Folder child ->
-                                    Just ( name, Folder (discardDirectoryFileChanges child) )
-                        )
-                    >> Dict.fromList
-                )
-                folder_.children
-    }
+                            Folder child ->
+                                Just ( name, Folder (discardDirectoryFileChanges child) )
+                    )
+                >> Dict.fromList
+            )
+            folder_.children
+        )
+        folder_
 
 
 updateDirectoryChildren : Dict String DirectoryItem -> Dict String DirectoryItem -> Dict String DirectoryItem
@@ -3276,6 +3328,7 @@ updateDirectoryChildren fetched previous =
                                 | children = old.children
                                 , expanded = old.expanded
                                 , extras = old.extras
+                                , hasRewarming = old.hasRewarming
                             }
 
                     _ ->

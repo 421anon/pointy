@@ -458,6 +458,7 @@ directoryItem fileView =
                                     else
                                         Nothing
                                 , mimeType = mimeType
+                                , hasRewarming = False
                                 }
                             )
                         )

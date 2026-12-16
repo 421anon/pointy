@@ -570,7 +570,7 @@ applyStepStatus snapshotCommit mCertificate status_ rs =
                     , certificate = mCertificate
                     , status = status_
                     , outputsCommit = snapshotCommit
-                    , directoryView = { children = NotAsked, expanded = False, extras = NotAsked, size = Nothing, mimeType = Nothing }
+                    , directoryView = { children = NotAsked, expanded = False, extras = NotAsked, size = Nothing, mimeType = Nothing, hasRewarming = False }
                     }
     in
     if rs == Success updated then
@@ -3169,7 +3169,12 @@ storageDeleteRewarming model =
 
 storageDeleteHasRewarming : Model -> Bool
 storageDeleteHasRewarming model =
-    storageDeleteRewarmingPaths model /= Nothing
+    case Model.getStorageDeleteUpload model of
+        Nothing ->
+            False
+
+        Just target ->
+            target.directory.hasRewarming
 
 
 storageDeleteRewarmingPaths : Model -> Maybe { stepId : Int, revision : String, paths : List (List String) }
@@ -3179,15 +3184,19 @@ storageDeleteRewarmingPaths model =
             Nothing
 
         Just target ->
-            let
-                paths =
-                    Model.filePathsWhere (.availability >> Model.isRewarming) [] target.directory
-            in
-            if List.isEmpty paths then
+            if not target.directory.hasRewarming then
                 Nothing
 
             else
-                Just { stepId = target.stepId, revision = target.revision, paths = paths }
+                let
+                    paths =
+                        Model.filePathsWhere (.availability >> Model.isRewarming) [] target.directory
+                in
+                if List.isEmpty paths then
+                    Nothing
+
+                else
+                    Just { stepId = target.stepId, revision = target.revision, paths = paths }
 
 
 refreshColdStatus : ColdFileTarget -> List (List String) -> Flow Model ()
@@ -5851,22 +5860,44 @@ bufferUnlistedStatuses model commit statuses =
 applyListedStatuses : Dict Int Model.StatusReport -> Model -> Flow Model ()
 applyListedStatuses statuses model =
     let
-        settles =
+        statusEntries =
             Dict.toList statuses
-                |> List.map (\( stepId, report ) -> settlePendingBuild report.commit stepId report.status)
+
+        settles =
+            List.map (\( stepId, report ) -> settlePendingBuild report.commit stepId report.status) statusEntries
 
         coldUpdates =
             openColdInputsUpdates model statuses
 
         reviewReloads =
-            all (stepRecordsListed statuses) model
-                |> List.filter (renewsReview statuses)
-                |> List.map (always (Flow.async loadProjectReviews))
+            List.filterMap
+                (\( stepId, _ ) ->
+                    Dict.get stepId (get steps model)
+                        |> Maybe.andThen
+                            (\record ->
+                                if renewsReview statuses record then
+                                    Just (Flow.async loadProjectReviews)
+
+                                else
+                                    Nothing
+                            )
+                )
+                statusEntries
     in
-    Flow.over (remkT stepRecords) (applyStatusToStepRecord model statuses)
+    Flow.over steps (applyStatusesToSteps model statuses)
         |> Flow.seq runBuiltStepStatusHooks
         |> Flow.seq (Flow.batchM (settles ++ coldUpdates ++ reviewReloads))
         |> Flow.seq settlePendingStops
+
+
+applyStatusesToSteps : Model -> Dict Int Model.StatusReport -> Dict Int StepRecord -> Dict Int StepRecord
+applyStatusesToSteps model statuses steps_ =
+    Dict.foldl
+        (\stepId _ ->
+            Dict.update stepId (Maybe.map (applyStatusToStepRecord model statuses))
+        )
+        steps_
+        statuses
 
 
 openColdInputsUpdates : Model -> Dict Int Model.StatusReport -> List (Flow Model ())
@@ -5922,8 +5953,7 @@ settlePendingStops =
                 let
                     stillRunning stepId =
                         has
-                            (stepRecords
-                                << where_ (.id >> (==) (Just stepId))
+                            (stepRecordById stepId
                                 << runState
                                 << success
                                 << status

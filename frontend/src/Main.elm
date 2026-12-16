@@ -274,7 +274,7 @@ subscriptions model =
 
 rewarmSubscription : Model -> Sub (Flow Model ())
 rewarmSubscription model =
-    if List.isEmpty (Model.Core.stepsRewarming model) && not (Actions.storageDeleteHasRewarming model) then
+    if not (Model.Core.stepsHaveRewarming model) && not (Actions.storageDeleteHasRewarming model) then
         Sub.none
 
     else

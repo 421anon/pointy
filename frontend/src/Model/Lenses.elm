@@ -1,6 +1,6 @@
 module Model.Lenses exposing (..)
 
-import Accessors exposing (A_Prism, Lens, Prism, Traversal, all, each, get, has, just, lens, new, over, prism, set, traversal, try, values)
+import Accessors exposing (A_Prism, Lens, Prism, Traversal, all, each, get, has, just, lens, new, over, prism, set, traversal, try)
 import Api.ApiData as ApiData exposing (ApiData(..), success)
 import Browser.Navigation
 import Components.Select exposing (SelectState)
@@ -93,6 +93,11 @@ stepRevisionById stepId model =
 children : Lens ls { a | children : b } b x y
 children =
     lens ".children" .children (\record children_ -> { record | children = children_ })
+
+
+folderChildren : Lens ls DirectoryFolder (ApiData (Dict String DirectoryItem)) x y
+folderChildren =
+    lens ".children" .children (\folder_ children_ -> Model.withFolderChildren children_ folder_)
 
 
 commitHash : Lens ls Model (ApiData String) x y
@@ -321,16 +326,6 @@ mimeType =
     lens ".mimeType" .mimeType (\t mimeType_ -> { t | mimeType = mimeType_ })
 
 
-stepRecords : Traversal Model StepRecord x y
-stepRecords =
-    steps << values
-
-
-stepRecordsListed : Dict Int a -> Traversal Model StepRecord x y
-stepRecordsListed statuses =
-    stepRecords << where_ (\step -> Maybe.unwrap False (\id -> Dict.member id statuses) step.id)
-
-
 args : Lens ls { a | args : b } b x y
 args =
     lens ".args" .args (\t args_ -> { t | args = args_ })
@@ -541,10 +536,10 @@ entryAtPath path =
             reversePrism folder
 
         segment :: [] ->
-            children << entryAt segment
+            folderChildren << entryAt segment
 
         segment :: rest ->
-            children << entryAt segment << folder << entryAtPath rest
+            folderChildren << entryAt segment << folder << entryAtPath rest
 
 
 directoryItemAtPath : Int -> List String -> Traversal Model DirectoryItem x y
@@ -569,7 +564,7 @@ directoryItemForTargetAt target recordId_ path =
 
 childrenAt : Int -> List String -> Traversal Model (ApiData (Dict String DirectoryItem)) x y
 childrenAt recordId_ path =
-    directoryItemAtPath recordId_ path << folder << children
+    directoryItemAtPath recordId_ path << folder << folderChildren
 
 
 extrasAt : Int -> List String -> Traversal Model (ApiData (Dict String Value)) x y
@@ -629,7 +624,7 @@ fileSeekWindowAt recordId_ path =
 
 srcFilesChildrenAt : Int -> List String -> Traversal Model (ApiData (Dict String DirectoryItem)) x y
 srcFilesChildrenAt recordId_ path =
-    srcFilesItemAtPath recordId_ path << folder << children
+    srcFilesItemAtPath recordId_ path << folder << folderChildren
 
 
 srcFilesFolderExpandedAt : Int -> List String -> Traversal Model Bool x y
@@ -1304,7 +1299,7 @@ storageDeleteItemAtPath path =
 
 storageDeleteChildrenAt : List String -> Traversal Model (ApiData (Dict String DirectoryItem)) x y
 storageDeleteChildrenAt path =
-    storageDeleteItemAtPath path << folder << children
+    storageDeleteItemAtPath path << folder << folderChildren
 
 
 storageDeleteFolderExpandedAt : List String -> Traversal Model Bool x y
