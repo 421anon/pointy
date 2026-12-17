@@ -1,6 +1,6 @@
 # Pointy Notebook
 
-A notebook for writing, running, organizing and sharing research computation.
+The Nix-backed autonomous research platform
 
 [Home page](https://pointy.cloud/)
 
