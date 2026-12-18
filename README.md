@@ -1,6 +1,6 @@
 # Pointy Notebook
 
-The Nix-backed autonomous research platform
+The Nix-powered autonomous research platform
 
 [Home page](https://pointy.cloud/)
 
