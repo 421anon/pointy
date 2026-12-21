@@ -178,7 +178,7 @@ writeConfig configPath origin keyfile branch mAgent sandboxCommand runnerCommand
             [ "agent"
                 .= object
                     [ "sbox-command" .= sandboxCommand
-                    , "sbox-args" .= (["--bind", "{home}", "{home}"] :: [String])
+                    , "sbox-args" .= (["--network", "blocked", "--bind", "{home}", "{home}"] :: [String])
                     , "runner-command" .= runnerCommand
                     , "runner-args" .= (["--plan", planPath] :: [String])
                     , "title-prompt" .= (if isJust (agentTitle agent) then fixtureTitlePrompt else "")

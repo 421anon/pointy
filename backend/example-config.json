@@ -13,7 +13,7 @@
   },
   "agent": {
     "sbox-command": "sbox",
-    "sbox-args": ["--bind", "{home}", "{home}"],
+    "sbox-args": ["--network", "blocked", "--bind", "{home}", "{home}"],
     "runner-command": "pi",
     "runner-args": [],
     "timeout-seconds": 1800,

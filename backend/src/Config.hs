@@ -102,7 +102,7 @@ defaultAgentConfig :: AgentConfig
 defaultAgentConfig =
     AgentConfig
         { agentSboxCommand = "sbox"
-        , agentSboxArgs = ["--bind", "{home}", "{home}"]
+        , agentSboxArgs = ["--network", "blocked", "--bind", "{home}", "{home}"]
         , agentRunnerCommand = "pi"
         , agentRunnerArgs = []
         , agentTimeoutSeconds = 1800
