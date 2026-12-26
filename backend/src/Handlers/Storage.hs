@@ -68,7 +68,7 @@ import Effects (AppEffects, AppM, Eval, Nix, Slurm, SlurmQuery (..), coldStorage
 import Handlers.Cold (clearRefusalsAndBroadcast, coldStatusFor, isOffloadingFile, mapColdProvider, onloadable, startOnload, statusUnavailable)
 import Handlers.StepOutput (resolveStepOutPath)
 import Ingest (storeRefName)
-import NixEvaluator (EvalFailure (..), HistoryEvaluator, historyEvaluators)
+import NixEvaluator (EvalFailure (..), HistoryEvaluator, historyEvaluators, storageHeadEvaluator)
 import NixStore (rootedPath)
 import Processes (cli)
 import qualified Released
@@ -1146,7 +1146,11 @@ refreshHistory repoPath caches = do
 evalHeadSteps :: (Eval :> es, IOE :> es) => FilePath -> Text -> ExceptT String (Eff es) (Map Int HeadStep)
 evalHeadSteps repoPath headHash = do
     ctx <- commitContextEff repoPath headHash
-    output <- runNixEvalJsonApplyInRepo ctx headStepsExpression "#pointy.steps"
+    outcome <- lift $ runHistoryEvalJsonApplyInRepo storageHeadEvaluator ctx headStepsExpression "#pointy.steps"
+    output <- case outcome of
+        Left (EvalError message) -> throwError message
+        Left (EvalUnavailable message) -> throwError message
+        Right bytes -> pure bytes
     either (throwError . ("Cannot decode step information: " ++)) (pure . Map.mapMaybe id) (eitherDecodeStrict' output :: Either String (Map Int (Maybe HeadStep)))
 
 headStepsExpression :: String

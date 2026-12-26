@@ -10,6 +10,7 @@ module NixEvaluator (
     EvalFailure (..),
     defaultNixEvaluator,
     historyEvaluators,
+    storageHeadEvaluator,
     jsonExpression,
     rawExpression,
     jsonAppliedExpression,
@@ -118,6 +119,10 @@ newNixEvaluator = NixEvaluator <$> newWorker PureRepl WarmHandover
 {-# NOINLINE historyEvaluators #-}
 historyEvaluators :: [HistoryEvaluator]
 historyEvaluators = unsafePerformIO $ replicateM 12 (HistoryEvaluator . replWorkerQueue <$> newWorker PureRepl HistoryRelease)
+
+{-# NOINLINE storageHeadEvaluator #-}
+storageHeadEvaluator :: HistoryEvaluator
+storageHeadEvaluator = unsafePerformIO (HistoryEvaluator . replWorkerQueue <$> newWorker PureRepl HistoryRelease)
 
 jsonExpression :: String -> RepoExpression
 jsonExpression = expression EvalJson Nothing
