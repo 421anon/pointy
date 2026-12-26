@@ -956,6 +956,14 @@ type alias ArtifactComparison =
     }
 
 
+type alias ArtifactComparisonRequest =
+    { request : Int
+    , stepId : Int
+    , revision : String
+    , head : String
+    }
+
+
 type alias ReviewDraft =
     { stepId : Int
     , reviewedBy : String
@@ -2533,6 +2541,8 @@ type Model
         , route : Route
         , origin : String
         , artifactComparison : Maybe ArtifactComparison
+        , artifactComparisonRequest : Int
+        , artifactComparisonPending : Maybe ArtifactComparisonRequest
         , key : Browser.Navigation.Key
         , toasts : List (Toast (Flow Model ()))
         , nextToastId : Int
@@ -2548,6 +2558,10 @@ type Model
         , stepConfig : ApiData StepConfig
         , presets : ApiData Presets
         , commitHash : ApiData String
+        , commitHashRequest : Int
+        , workspaceRevision : Maybe String
+        , workspaceReloadRevision : Maybe String
+        , workspaceRefreshPending : Bool
         , userRepoInfo : ApiData UserRepoInfo
         , uploadProgress : Dict Int UploadProgress
         , ingestJobs : Dict Int IngestJob
@@ -2675,13 +2689,14 @@ type alias CapturedArea =
     , selection : ComposerImage
     , documentSize : AreaSize
     , selectionRect : AreaRect
+    , context : Value
     , artifact : Route.ArtifactParams
     }
 
 
 capturedAreaDecoder : Route.ArtifactParams -> Decode.Decoder CapturedArea
 capturedAreaDecoder artifact =
-    Decode.map5 CapturedArea
+    Decode.map6 CapturedArea
         (Decode.field "overview" (Decode.map (ComposerImage "image/png") Decode.string))
         (Decode.field "selection" (Decode.map (ComposerImage "image/png") Decode.string))
         (Decode.field "documentSize" (Decode.map2 AreaSize (Decode.field "width" Decode.float) (Decode.field "height" Decode.float)))
@@ -2693,6 +2708,7 @@ capturedAreaDecoder artifact =
                 (Decode.field "height" Decode.float)
             )
         )
+        (Decode.field "context" Decode.value)
         (Decode.succeed artifact)
 
 
@@ -3015,6 +3031,16 @@ getArtifactComparison (Model model) =
     model.artifactComparison
 
 
+getArtifactComparisonRequest : Model -> Int
+getArtifactComparisonRequest (Model model) =
+    model.artifactComparisonRequest
+
+
+getArtifactComparisonPending : Model -> Maybe ArtifactComparisonRequest
+getArtifactComparisonPending (Model model) =
+    model.artifactComparisonPending
+
+
 getStepConfig : Model -> ApiData StepConfig
 getStepConfig (Model model) =
     model.stepConfig
@@ -3046,6 +3072,26 @@ defaultTemplateSource presets =
 getCommitHash : Model -> ApiData String
 getCommitHash (Model model) =
     model.commitHash
+
+
+getCommitHashRequest : Model -> Int
+getCommitHashRequest (Model model) =
+    model.commitHashRequest
+
+
+getWorkspaceRevision : Model -> Maybe String
+getWorkspaceRevision (Model model) =
+    model.workspaceRevision
+
+
+getWorkspaceReloadRevision : Model -> Maybe String
+getWorkspaceReloadRevision (Model model) =
+    model.workspaceReloadRevision
+
+
+getWorkspaceRefreshPending : Model -> Bool
+getWorkspaceRefreshPending (Model model) =
+    model.workspaceRefreshPending
 
 
 stepRevision : Model -> StepRecord -> Maybe String
@@ -3268,6 +3314,8 @@ initialModel key route flags =
         , route = route
         , origin = flags.origin
         , artifactComparison = Nothing
+        , artifactComparisonRequest = 0
+        , artifactComparisonPending = Nothing
         , key = key
         , toasts = []
         , nextToastId = Maybe.unwrap 0 ((+) 1 << .id) (List.head storedToastHistory)
@@ -3283,6 +3331,10 @@ initialModel key route flags =
         , stepConfig = NotAsked
         , presets = NotAsked
         , commitHash = NotAsked
+        , commitHashRequest = 0
+        , workspaceRevision = Nothing
+        , workspaceReloadRevision = Nothing
+        , workspaceRefreshPending = False
         , userRepoInfo = NotAsked
         , stepLogs = Dict.empty
         , coldInputs = Dict.empty

@@ -25,7 +25,7 @@ module Agent.Runner (
     awaitRunnersDrain,
 ) where
 
-import Agent.Git (AgentSessionView, ApplyOrigin (..), applyAgentChanges, commitAgentTurnOutputs, discardStaleApplyConflict, finalizeApplyResolution, findReviewedSteps, loadAgentSessionView, nameUnnamedAgentSession, refreshSessionBase, requireEditableSession, sessionHasActiveRunner)
+import Agent.Git (AgentSessionView, ApplyOrigin (..), applyAgentChanges, commitAgentTurnOutputs, discardStaleApplyConflict, finalizeApplyResolution, findReviewedSteps, loadAgentSessionView, nameUnnamedAgentSession, refreshSessionBase, refreshSessionBaseWithoutFetch, requireEditableSession, sessionHasActiveRunner)
 import Agent.Model (AgentRole (..), agentRoleName, chatModelArgs, prepareChatModel)
 import Agent.Policy (answererRules, automaticFixPrompt, promptWithApplyConflict, promptWithEvaluationFailure, renderAreaCapture, renderCurrentProject, renderEmbeddedRules, userMessage)
 import Agent.Router (JudgedMessage (..), Route (..), routeTurn)
@@ -92,7 +92,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
-import Data.Time.Clock (getCurrentTime)
+import Data.Time.Clock (NominalDiffTime, diffUTCTime, getCurrentTime)
 import RunLedger (runLedgerDirectory)
 import Servant (Handler, err404, errBody, throwError)
 import qualified Servant.Types.SourceT as S
@@ -331,16 +331,25 @@ startAgentTurn sid prompt images areaCaptures viewedArtifact mCurrentProjectId e
 
 data TurnOrigin = UserTurn [TurnImage] [AreaCapture] (Maybe (ViewedArtifact, Text)) | AutomaticFix (Maybe Text)
 
+freshSessionFetchWindow :: NominalDiffTime
+freshSessionFetchWindow = 5
+
 beginAgentTurn :: AgentSession -> Text -> Maybe Int -> TurnOrigin -> ExceptT String IO AgentTurn
 beginAgentTurn session_ prompt mCurrentProjectId origin = do
     draining <- liftIO isDrainingRunners
     when draining $ Except.throwError "server_restarting"
     cfg <- liftIO $ resolveConfigPath >>= loadConfig
-    (refreshedSession, syncNotes, upstreamContext) <- refreshSessionBase session_
+    let sid = sessionId session_
+    requestedAt <- liftIO getCurrentTime
+    existingTurns <- liftIO $ listTurns sid
+    let isFirstTurn = null existingTurns
+        sessionAge = diffUTCTime requestedAt (createdAt session_)
+        sessionCreatedJustNow = sessionAge >= 0 && sessionAge <= freshSessionFetchWindow
+        refreshBase = if isFirstTurn && sessionCreatedJustNow then refreshSessionBaseWithoutFetch else refreshSessionBase
+    (refreshedSession, syncNotes, upstreamContext) <- refreshBase session_
     reviewedSteps <- findReviewedSteps refreshedSession
     freshSession <- discardStaleApplyConflict refreshedSession
-    let sid = sessionId session_
-        changedCurrentProjectId = mfilter ((/= agentCurrentProjectId freshSession) . Just) mCurrentProjectId
+    let changedCurrentProjectId = mfilter ((/= agentCurrentProjectId freshSession) . Just) mCurrentProjectId
     tid <- liftIO newTurnId
     logPath <- liftIO $ turnLogFilePath sid tid
     now <- liftIO getCurrentTime
@@ -366,8 +375,6 @@ beginAgentTurn session_ prompt mCurrentProjectId origin = do
             turnImageFilePath sid tid index >>= \path -> BS.writeFile path (turnImageBytes image)
         mapM_ (appendLogLine (configAgent cfg) logPath "system") syncNotes
         noteDiscardedConflict (configAgent cfg) logPath refreshedSession freshSession
-        existingTurns <- listTurns sid
-        let isFirstTurn = null existingTurns
         saveTurn turn
         let pendingApply =
                 case preparedApply freshSession of
@@ -431,7 +438,9 @@ beginAgentTurn session_ prompt mCurrentProjectId origin = do
     storedAreaCaptures = zipWith storeAreaCapture firstCaptureImages areaCaptures
     storeAreaCapture firstImage capture = StoredAreaCapture firstImage (firstImage + 1) (areaCaptureDocumentSize capture) (areaCaptureSelectionRect capture) (Just (areaCaptureArtifact capture))
     areaCaptureContexts = zipWith describeAreaCapture firstCaptureImages areaCaptures
-    describeAreaCapture firstImage capture = renderAreaCapture (firstImage + 1) (firstImage + 2) (areaCaptureDocumentSize capture) (areaCaptureSelectionRect capture)
+    describeAreaCapture firstImage capture =
+        renderAreaCapture (firstImage + 1) (firstImage + 2) (areaCaptureDocumentSize capture) (areaCaptureSelectionRect capture)
+            <> maybe "" (("\nartifact selection context: " <>) . jsonLine) (areaCaptureContext capture)
     artifactInView = (fst <$> viewedArtifact) <|> listToMaybe [ViewedArtifact (capturedStepId captured) (capturedCommit captured) (capturedPath captured) | captured <- map areaCaptureArtifact areaCaptures]
 
 setRunningAutoApply :: Text -> Bool -> ExceptT String IO ()
@@ -1308,9 +1317,9 @@ finishTurn cfg _session turn sentCurrentProject exitCode = do
         Left ex -> appendLogLine cfg (turnLogPath turn) "system" ("Session finalization error: " <> T.pack (show ex))
         Right (Left err) -> appendLogLine cfg (turnLogPath turn) "system" ("Failed to finalize session: " <> T.pack err)
         Right (Right turnWarning) -> when (finalStatus == "succeeded") $ do
-            autoApplyOn <- applyTurnChanges cfg turn turnWarning
+            needsAutomaticFix <- applyTurnChanges cfg turn turnWarning
             stoppedWhileApplying <- atomically $ takeStopRequest (turnId turn)
-            when (autoApplyOn && not stoppedWhileApplying) $ startAutomaticFix cfg turn
+            when (needsAutomaticFix && not stoppedWhileApplying) $ startAutomaticFix cfg turn
     now <- getCurrentTime
     let finalTurn = turn{turnStatus = finalStatus, turnExitCode = Just exitCodeInt, turnFinishedAt = Just now}
     saveResult <- try (saveTurn finalTurn) :: IO (Either SomeException ())
@@ -1327,15 +1336,25 @@ applyTurnChanges cfg turn turnWarning = do
     sid = turnSessionId turn
     applyWhenEnabled = do
         session_ <- ExceptT $ loadSessionById sid
-        when (autoApply session_) $
-            applyAgentChanges (AutomaticApply announce turnWarning) sid `Except.catchError` (liftIO . logFailure)
-        return (autoApply session_)
+        if autoApply session_
+            then do
+                applyAgentChanges (AutomaticApply announce turnWarning) sid `Except.catchError` (liftIO . logFailure)
+                needsAutomaticFix
+            else return False
+    needsAutomaticFix = do
+        reloaded <- liftIO (try (loadSessionById sid) :: IO (Either SomeException (Either String AgentSession)))
+        return $ case reloaded of
+            Right (Right session_) -> status session_ `elem` automaticFixStatuses
+            _ -> True
     logSystem = appendLogLine cfg (turnLogPath turn) "system"
     announce = logSystem . ("changeset-applying " <>) . jsonLine
     logFailure = logSystem . ("Apply failed: " <>) . T.pack
 
 automaticFixLimit :: Int
 automaticFixLimit = 2
+
+automaticFixStatuses :: [Text]
+automaticFixStatuses = ["evaluation_failed", "prepare_conflict"]
 
 startAutomaticFix :: AgentConfig -> AgentTurn -> IO ()
 startAutomaticFix cfg turn = do
@@ -1349,7 +1368,7 @@ beginAutomaticFix sid fixedTurnId = do
     session_ <- ExceptT $ loadSessionById sid
     turns_ <- liftIO $ listTurns sid
     let automaticInARow = length (takeWhile turnAutomatic (sortOn (Down . turnStartedAt) turns_))
-    when (status session_ `elem` ["evaluation_failed", "prepare_conflict"] && (isNothing fixedTurnId || automaticInARow < automaticFixLimit)) $
+    when (status session_ `elem` automaticFixStatuses && (isNothing fixedTurnId || automaticInARow < automaticFixLimit)) $
         void $
             beginAgentTurn session_ automaticFixPrompt Nothing (AutomaticFix fixedTurnId)
 

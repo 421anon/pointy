@@ -7,7 +7,69 @@ worktree=$POINTY_AGENT_WORKTREE
 installable="path:$worktree#pointy.steps.\"$step\""
 nix_flags=(--extra-experimental-features "nix-command flakes pipe-operators")
 
-inputs=$(nix "${nix_flags[@]}" eval --raw "$installable" --apply "$inputs_expression")
+# HOME is session-local. Keep only the last evaluation, never its path availability.
+cache=$HOME/.cache/pointy-step-shell
+cache_key() {
+	local version tree
+	jq -e 'all(.nodes[]; .locked == null or .locked.narHash != null)' "$worktree/flake.lock" >/dev/null || return 1
+	version=$(nix --version) || return 1
+	tree=$(nix "${nix_flags[@]}" hash path "$worktree") || return 1
+	printf '%s\0' "$installable" "$version" "$tree" "$inputs_expression" | sha256sum
+}
+
+dependency_line_re='^dependency [0-9]+ /nix/store/[0-9a-z]{32}-[A-Za-z0-9+._?=-]+ -$'
+package_line_re='^package (cached|local) /nix/store/[0-9a-z]{32}-[A-Za-z0-9+._?=-]+ /nix/store/[0-9a-z]{32}-[A-Za-z0-9+._?=-]+\.drv\^[A-Za-z0-9+._?=-]+$'
+read_cache() {
+	local cached key body line
+	[ -f "$cache" ] && [ ! -L "$cache" ] || return 1
+	cached=$(head -c 1048577 -- "$cache") || return 1
+	[ "${#cached}" -le 1048576 ] || return 1
+	key=${cached%%$'\n'*}
+	body=${cached#*$'\n'}
+	[ "$key" = "$1 $(printf '%s' "$body" | sha256sum)" ] || return 1
+	while IFS= read -r line; do
+		[[ "$line" =~ $dependency_line_re || "$line" =~ $package_line_re ]] || return 1
+	done <<<"$body"
+	printf '%s' "$body"
+}
+
+write_cache() {
+	local temp
+	[ -n "$inputs" ] && [ "${#inputs}" -lt 1048000 ] || return 0
+	# Don't publish an evaluation that raced a worktree edit.
+	[ "$(cache_key)" = "$key" ] || return 0
+	mkdir -p "$HOME/.cache" || return 1
+	temp=$(mktemp "$cache.XXXXXX") || return 1
+	if ! { printf '%s %s\n%s' "$key" "$(printf '%s' "$inputs" | sha256sum)" "$inputs" >"$temp" && mv -fT -- "$temp" "$cache"; }; then
+		rm -f -- "$temp"
+	fi
+}
+
+all_paths_present() {
+	local kind qualifier path drv
+	local paths=()
+	while read -r kind qualifier path drv; do
+		[ -z "$kind" ] || paths+=("$path")
+	done <<<"$inputs"
+	((${#paths[@]} == 0)) || nix "${nix_flags[@]}" path-info "${paths[@]}" >/dev/null 2>&1
+}
+
+# On any miss, re-evaluate to recreate GC'd package derivations, then
+# fall back to individual checks only if some outputs are still missing.
+all_present=1
+key=$(cache_key 2>/dev/null) || key=
+if ! { [ -n "$key" ] && inputs=$(read_cache "$key" 2>/dev/null) && all_paths_present; }; then
+	inputs=$(nix "${nix_flags[@]}" eval --raw "$installable" --apply "$inputs_expression")
+	if all_paths_present; then
+		[ -z "$key" ] || write_cache 2>/dev/null || true
+	else
+		all_present=0
+	fi
+fi
+
+path_present() {
+	((all_present)) || nix "${nix_flags[@]}" path-info "$1" >/dev/null 2>&1
+}
 
 dependency_links=()
 package_specs=()
@@ -20,7 +82,7 @@ while read -r kind qualifier path drv; do
 	dependency)
 		if [ -z "${seen_dependencies[$qualifier]+x}" ]; then
 			seen_dependencies[$qualifier]=1
-			if nix "${nix_flags[@]}" path-info "$path" >/dev/null 2>&1; then
+			if path_present "$path"; then
 				dependency_links+=("$qualifier=$path")
 			else
 				missing_steps+=("$qualifier")
@@ -69,7 +131,7 @@ packages=()
 missing_packages=()
 for spec in "${package_specs[@]}"; do
 	IFS='|' read -r mode path drv <<<"$spec"
-	if nix "${nix_flags[@]}" path-info "$path" >/dev/null 2>&1; then
+	if path_present "$path"; then
 		packages+=("$path")
 	elif nix "${nix_flags[@]}" build --no-link --max-jobs 0 --builders "" "$drv" >/dev/null 2>&1; then
 		packages+=("$path")

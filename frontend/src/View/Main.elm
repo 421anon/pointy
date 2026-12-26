@@ -19,7 +19,7 @@ import Html.Keyed
 import Json.Decode as Decode
 import Maybe.Extra as Maybe
 import Model.Core as Model exposing (Model)
-import Model.Lenses exposing (areaCapture, artifactBuildError, artifactComparison, artifactStatusAvailability, artifactStatusFor, artifactTableContent, artifactTableFor, currentProject, name, shownArtifactTitle, stepRecordById, toasts)
+import Model.Lenses exposing (areaCapture, artifactBuildError, artifactComparison, artifactStatusAvailability, artifactStatusFor, artifactTableContent, artifactTableFor, commitHash, currentProject, name, shownArtifactTitle, stepRecordById, toasts)
 import Model.Lib as Lib
 import Model.Shadow exposing (StepConfigEntry)
 import Model.TableSpec as TableSpec
@@ -330,7 +330,7 @@ viewArtifactState state =
 
 newerArtifactRevision : Model -> Route.ArtifactParams -> Maybe { revision : String, built : Bool }
 newerArtifactRevision model artifact =
-    try (artifactComparison << just << where_ (\shown -> shown.stepId == artifact.stepId && shown.revision == artifact.commit)) model
+    try (artifactComparison << just << where_ (\shown -> shown.stepId == artifact.stepId && shown.revision == artifact.commit && Just shown.head == ApiData.toMaybe (get commitHash model))) model
         |> Maybe.andThen
             (\shown ->
                 case shown.comparison of

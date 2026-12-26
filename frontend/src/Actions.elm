@@ -458,6 +458,14 @@ loadProjects =
                             target =
                                 try (route << Route.page << Route.viewedCommitT) model
 
+                            requestedRevision =
+                                case target of
+                                    Just commit ->
+                                        Just commit
+
+                                    Nothing ->
+                                        ApiData.toMaybe (Model.getCommitHash model)
+
                             request =
                                 Model.getProjectsRequest model + 1
                         in
@@ -474,7 +482,7 @@ loadProjects =
                                                             Flow.pure ()
 
                                                         else
-                                                            applyLoadedProjects target result
+                                                            applyLoadedProjects target requestedRevision result
                                                     )
                                         )
                                 )
@@ -484,8 +492,8 @@ loadProjects =
             )
 
 
-applyLoadedProjects : Maybe String -> Result Http.Error (Dict Int ApiDecode.ProjectDecode) -> Flow Model ()
-applyLoadedProjects target result =
+applyLoadedProjects : Maybe String -> Maybe String -> Result Http.Error (Dict Int ApiDecode.ProjectDecode) -> Flow Model ()
+applyLoadedProjects target requestedRevision result =
     case result of
         Ok projectDecodes_ ->
             Flow.get
@@ -507,6 +515,7 @@ applyLoadedProjects target result =
                         Flow.modify
                             (set projects (ApiData.Success mergedProjects)
                                 >> set steps mergedSteps
+                                >> set workspaceRevision requestedRevision
                             )
                             |> Flow.seq syncStorageList
                             |> Flow.seq
@@ -522,8 +531,8 @@ applyLoadedProjects target result =
                             |> Flow.seq
                                 (Flow.whenHas (route << Route.page << Route.artifact)
                                     (\artifact ->
-                                        Flow.async (loadArtifactComparison artifact)
-                                            |> Flow.seq (requestProjectStatus (Route.pathProjectId artifact.projectPath) Nothing)
+                                        Flow.async ensureArtifactComparison
+                                            |> Flow.seq (ensureArtifactProjectStatus artifact)
                                     )
                                 )
                     )
@@ -656,10 +665,122 @@ loadPresets =
 
 reloadWorkspaceData : Flow Model ()
 reloadWorkspaceData =
-    Flow.over commitHash ApiData.toLoading
-        |> Flow.seq loadStepConfig
-        |> Flow.seq loadPresets
-        |> Flow.seq loadProjects
+    Flow.get
+        |> Flow.andThen
+            (\model ->
+                if isReadOnlyRoute model then
+                    Flow.setAll workspaceRefreshPending False
+
+                else
+                    Flow.setAll workspaceRefreshPending True
+                        |> Flow.seq requestCommitHash
+            )
+
+
+-- A turn finishing and a status snapshot can announce the same change.
+-- Only a head the workspace is neither loaded at nor already reloading needs
+-- to reload the tree. A superseded commit-hash request leaves
+-- workspaceRefreshPending set so the winning request drives the refresh.
+refreshChangedHead : Model -> String -> Flow Model ()
+refreshChangedHead model head =
+    let
+        needsRefresh =
+            Model.getWorkspaceReloadRevision model /= Just head
+                && (Model.getWorkspaceRevision model /= Just head
+                        || ApiData.toMaybe (Model.getStepConfig model) == Nothing
+                        || ApiData.toMaybe (Model.getProjects model) == Nothing
+                   )
+    in
+    Flow.when needsRefresh (reloadWorkspaceAtHead head)
+
+
+reloadWorkspaceAtHead : String -> Flow Model ()
+reloadWorkspaceAtHead head =
+    let
+        atHead model =
+            not (isReadOnlyRoute model) && Model.viewedRevision model == Just head
+
+        configLoaded model =
+            ApiData.settled (Model.getPresets model) && ApiData.settled (Model.getStepConfig model)
+
+        clearReload =
+            Flow.over workspaceReloadRevision
+                (\loading ->
+                    if loading == Just head then
+                        Nothing
+
+                    else
+                        loading
+                )
+    in
+    Flow.setAll workspaceReloadRevision (Just head)
+        |> Flow.seq (Flow.over projectsRequest ((+) 1))
+        |> Flow.seq (Flow.async ensureArtifactComparison)
+        |> Flow.seq (Flow.whenHas (route << Route.page << Route.artifact) (Flow.async << ensureArtifactProjectStatus))
+        |> Flow.seq
+            (Flow.gather_
+                (Flow.batchM
+                    [ callApi (where_ atHead << presets) (Api.fetchPresets Nothing)
+                        |> Flow.map (always ())
+                    , callApi (where_ atHead << stepConfig) (Api.fetchStepConfig Nothing)
+                        |> Flow.map (always ())
+                    ]
+                )
+            )
+        |> Flow.seq
+            (Flow.get
+                |> Flow.andThen
+                    (\model ->
+                        if atHead model && configLoaded model then
+                            loadProjects
+                                |> Flow.seq
+                                    (Flow.get
+                                        |> Flow.andThen
+                                            (\after ->
+                                                if atHead after then
+                                                    clearReload
+                                                        |> Flow.seq (Flow.whenHas currentProjectId (\projectId -> requestProjectStatus projectId Nothing))
+
+                                                else
+                                                    resumeWorkspaceRefresh after
+                                            )
+                                    )
+
+                        else
+                            resumeWorkspaceRefresh model
+                    )
+            )
+
+
+resumeWorkspaceRefresh : Model -> Flow Model ()
+resumeWorkspaceRefresh model =
+    if isReadOnlyRoute model then
+        Flow.setAll workspaceReloadRevision Nothing
+            |> Flow.seq (Flow.setAll workspaceRefreshPending False)
+
+    else
+        case Model.viewedRevision model of
+            Just head ->
+                reloadWorkspaceAtHead head
+
+            Nothing ->
+                Flow.setAll workspaceReloadRevision Nothing
+                    |> Flow.seq (Flow.over (remkT presets) ApiData.stopLoading)
+                    |> Flow.seq (Flow.over (remkT stepConfig) ApiData.stopLoading)
+
+
+ensureArtifactProjectStatus : Route.ArtifactParams -> Flow Model ()
+ensureArtifactProjectStatus artifact =
+    Flow.get
+        |> Flow.andThen
+            (\model ->
+                let
+                    knownRevision =
+                        try (stepRecordById artifact.stepId << runState << success << commit) model
+                in
+                Flow.when (knownRevision == Nothing || knownRevision /= Model.viewedRevision model)
+                    (requestProjectStatus (Route.pathProjectId artifact.projectPath) Nothing)
+            )
 
 
 chooseProjectPreset : A_Traversal Model (Table ProjectRecord) -> String -> Flow Model ()
@@ -709,7 +830,55 @@ removeProjectTemplate tableLens template =
 
 refetchCommitHash : Flow Model ()
 refetchCommitHash =
-    callApi commitHash Api.fetchCommitHash |> Flow.map (always ())
+    requestCommitHash
+
+
+requestCommitHash : Flow Model ()
+requestCommitHash =
+    Flow.over commitHashRequest ((+) 1)
+        |> Flow.seq (Flow.over commitHash ApiData.toLoading)
+        |> Flow.seq
+            (Flow.forAll commitHashRequest
+                (\request ->
+                    Api.fetchCommitHash
+                        |> Flow.andThen (receiveCommitHash request)
+                )
+            )
+
+
+receiveCommitHash : Int -> Result Http.Error String -> Flow Model ()
+receiveCommitHash request result =
+    Flow.get
+        |> Flow.andThen
+            (\model ->
+                if Model.getCommitHashRequest model /= request then
+                    -- Leave workspaceRefreshPending set for the request that wins.
+                    Flow.pure ()
+
+                else if isReadOnlyRoute model then
+                    Flow.setAll workspaceRefreshPending False
+
+                else
+                    let
+                        refreshPending =
+                            Model.getWorkspaceRefreshPending model
+                    in
+                    case result of
+                        Ok head ->
+                            Flow.setAll commitHash (ApiData.Success head)
+                                |> Flow.seq (Flow.setAll workspaceRefreshPending False)
+                                |> Flow.seq
+                                    (Flow.when refreshPending
+                                        (Flow.get
+                                            |> Flow.andThen (\current -> refreshChangedHead current head)
+                                        )
+                                    )
+
+                        Err error ->
+                            Flow.setAll commitHash (ApiData.Error error)
+                                |> Flow.seq (Flow.setAll workspaceRefreshPending False)
+                                |> Flow.seq (addToast False (Http.errorMessage error))
+            )
 
 
 loadProjectRollup : Flow Model ()
@@ -5711,38 +5880,106 @@ requestProjectStatus projectId commit =
         |> ignoreResult
 
 
-resyncWorkspace : String -> Flow Model ()
-resyncWorkspace snapshotCommit =
-    refetchCommitHash
-        |> Flow.seq (Flow.get |> Flow.assertCondition (has (commitHash << success << where_ ((==) snapshotCommit))))
-        |> Flow.seq loadProjects
-        |> Flow.seq (Flow.forAll currentProjectId (\projectId -> requestProjectStatus projectId Nothing))
+ensureArtifactComparison : Flow Model ()
+ensureArtifactComparison =
+    Flow.whenHas (route << Route.page << Route.artifact)
+        (\artifact ->
+            Flow.get
+                |> Flow.andThen
+                    (\model ->
+                        let
+                            matches target =
+                                target.stepId == artifact.stepId
+                                    && target.revision == artifact.commit
+                                    && Just target.head == Model.viewedRevision model
+
+                            -- A build can make an unbuilt comparison stale while its
+                            -- status hook is consumed off-route, so reload it on entry.
+                            isUnbuilt comparison =
+                                case comparison of
+                                    Model.ViewedOutputUnbuilt ->
+                                        True
+
+                                    Model.ReviewedOutputUnbuilt ->
+                                        True
+
+                                    _ ->
+                                        False
+
+                            trusted comparison =
+                                matches comparison && not (isUnbuilt comparison.comparison)
+                        in
+                        Flow.unless
+                            (Maybe.unwrap False matches (Model.getArtifactComparisonPending model)
+                                || Maybe.unwrap False trusted (Model.getArtifactComparison model)
+                            )
+                            (loadArtifactComparison artifact)
+                    )
+        )
 
 
 loadArtifactComparison : Route.ArtifactParams -> Flow Model ()
 loadArtifactComparison artifact =
-    Flow.forAll (commitHash << success)
+    Flow.whenHas (commitHash << success)
         (\head ->
             if head == artifact.commit then
                 Flow.setAll artifactComparison Nothing
+                    |> Flow.seq (Flow.setAll artifactComparisonPending Nothing)
 
             else
-                Api.fetchStepComparison artifact.stepId artifact.commit head
+                Flow.get
                     |> Flow.andThen
-                        (\result ->
+                        (\model ->
                             let
-                                mComparison =
-                                    Maybe.join (Result.toMaybe result)
+                                request =
+                                    Model.ArtifactComparisonRequest (Model.getArtifactComparisonRequest model + 1) artifact.stepId artifact.commit head
                             in
-                            Flow.setAll artifactComparison (Maybe.map (Model.ArtifactComparison artifact.stepId artifact.commit head) mComparison)
-                                |> Flow.seq
-                                    (Flow.when (mComparison == Just Model.ViewedOutputUnbuilt)
-                                        (registerStepStatusHook artifact.stepId
-                                            (Flow.whenHas (route << Route.page << Route.artifact << where_ ((==) artifact)) (always (Flow.async (loadArtifactComparison artifact))))
-                                        )
-                                    )
+                            Flow.setAll artifactComparisonRequest request.request
+                                |> Flow.seq (Flow.setAll artifactComparisonPending (Just request))
+                                |> Flow.seq (Api.fetchStepComparison artifact.stepId artifact.commit head)
+                                |> Flow.andThen (receiveArtifactComparison request (builtAtHead request model))
                         )
         )
+
+
+builtAtHead : Model.ArtifactComparisonRequest -> Model -> Bool
+builtAtHead request =
+    has (stepRecordById request.stepId << runState << success << where_ (.commit >> (==) request.head) << status << success << where_ Model.hasBuiltOutput)
+
+
+receiveArtifactComparison : Model.ArtifactComparisonRequest -> Bool -> Result Http.Error (Maybe Model.ReviewComparison) -> Flow Model ()
+receiveArtifactComparison request wasBuilt result =
+    Flow.get
+        |> Flow.andThen
+            (\model ->
+                let
+                    target =
+                        stepArtifact request.stepId << where_ (.commit >> (==) request.revision)
+
+                    comparison =
+                        Maybe.join (Result.toMaybe result)
+
+                    refresh =
+                        Flow.whenHas target (\artifact -> Flow.async (loadArtifactComparison artifact))
+                in
+                Flow.when (Model.getArtifactComparisonPending model == Just request)
+                    (Flow.setAll artifactComparisonPending Nothing
+                        |> Flow.seq
+                            (Flow.when (has target model && Model.viewedRevision model == Just request.head)
+                                (Flow.setAll artifactComparison (Maybe.map (Model.ArtifactComparison request.stepId request.revision request.head) comparison)
+                                    |> Flow.seq
+                                        (Flow.when (comparison == Just Model.ViewedOutputUnbuilt)
+                                            (if not wasBuilt && builtAtHead request model then
+                                                refresh
+
+                                             else
+                                                registerStepStatusHook request.stepId refresh
+                                            )
+                                        )
+                                )
+                            )
+                    )
+            )
 
 
 showArtifactRevision : String -> Flow Model ()
@@ -5772,7 +6009,7 @@ onStepStatusIn json =
             Flow.get
                 |> Flow.andThen
                     (\model ->
-                        Flow.when (headMovedRemotely model commit) (Flow.async (resyncWorkspace commit))
+                        Flow.when (headMovedRemotely model commit) (Flow.async reloadWorkspaceData)
                             |> Flow.seq (bufferUnlistedStatuses model commit statuses)
                             |> Flow.seq (applyStepStatuses statuses)
                             |> Flow.seq refreshColdInputs
@@ -5800,8 +6037,14 @@ listenAndProcessBackendConnection =
 
 headMovedRemotely : Model -> String -> Bool
 headMovedRemotely model snapshotCommit =
-    has (commitHash << success << where_ ((/=) snapshotCommit)) model
-        && not (isReadOnlyRoute model)
+    not (isReadOnlyRoute model)
+        && (case Model.getCommitHash model of
+                Error _ ->
+                    True
+
+                known ->
+                    Maybe.unwrap False ((/=) snapshotCommit) (ApiData.toMaybe known)
+           )
 
 
 rollupAffectedFor : Model -> Dict Int Model.StatusReport -> Bool

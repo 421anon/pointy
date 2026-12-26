@@ -20,6 +20,7 @@ module Agent.Git (
     attachAgentWorktreeToBranch,
     advanceCleanWorktreeToCommit,
     refreshSessionBase,
+    refreshSessionBaseWithoutFetch,
     requireEditableSession,
     ApplyOrigin (..),
     applyAgentChanges,
@@ -123,6 +124,7 @@ createAgentSession = do
     let target = userRepoBranch (configUserRepo cfg)
         targetBranchName = T.unpack target
     fetchRepoStrict
+    now <- liftIO getCurrentTime
     repoPath <- liftIO userRepoPath
     base <- stripOutput <$> runGitChecked repoPath ["rev-parse", targetBranchName]
     sid <- liftIO newSessionId
@@ -132,7 +134,6 @@ createAgentSession = do
     _ <- runGitChecked repoPath ["worktree", "add", worktree, agentBranchName]
     _ <- runGitChecked worktree ["config", "user.email", "agent@invalid.local"]
     _ <- runGitChecked worktree ["config", "user.name", "agent"]
-    now <- liftIO getCurrentTime
     let session_ =
             AgentSession
                 { sessionId = sid
@@ -298,9 +299,15 @@ truncateCommitSummary available summary
          in shortened <> "…"
 
 refreshSessionBase :: AgentSession -> ExceptT String IO (AgentSession, [Text], Maybe Text)
-refreshSessionBase session_ = do
+refreshSessionBase = refreshSessionBaseWithFetch fetchRepoStrict
+
+refreshSessionBaseWithoutFetch :: AgentSession -> ExceptT String IO (AgentSession, [Text], Maybe Text)
+refreshSessionBaseWithoutFetch = refreshSessionBaseWithFetch (pure ())
+
+refreshSessionBaseWithFetch :: ExceptT String IO () -> AgentSession -> ExceptT String IO (AgentSession, [Text], Maybe Text)
+refreshSessionBaseWithFetch fetchLatest session_ = do
     fetchNotes <-
-        (fetchRepoStrict >> pure [])
+        (fetchLatest >> pure [])
             `catchError` \err ->
                 pure ["Warning: could not fetch latest repo state: " <> T.pack err]
     repoPath <- liftIO userRepoPath

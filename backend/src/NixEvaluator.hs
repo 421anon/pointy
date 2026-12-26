@@ -1,4 +1,5 @@
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
 module NixEvaluator (
@@ -18,14 +19,18 @@ module NixEvaluator (
 ) where
 
 import Control.Concurrent (forkIO)
-import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar)
-import Control.Concurrent.STM (TQueue, TMVar, atomically, check, isEmptyTQueue, newEmptyTMVarIO, newTQueueIO, orElse, putTMVar, readTQueue, readTVar, registerDelay, takeTMVar, writeTQueue)
-import Control.Exception (SomeException, catch, try)
-import Control.Monad (forever, replicateM, void, when)
+import Control.Concurrent.STM (TMVar, TQueue, atomically, check, newEmptyTMVarIO, newTQueueIO, orElse, putTMVar, readTQueue, readTVar, registerDelay, retry, takeTMVar, writeTQueue)
+import Control.Exception (SomeException, catch, mask, try)
+import Control.Monad (replicateM, void)
+import Data.Aeson ((.=))
+import Data.Aeson.Types (Pair)
 import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
 import Data.Char (toLower)
 import Data.List (isInfixOf)
-import Data.Maybe (fromMaybe)
+import Data.Word (Word64)
+import GHC.Clock (getMonotonicTimeNSec)
+import Logging (logEvent, summarizeForLog)
 import NixEvaluator.NixRepl (NixEvalOutput (..), NixEvalRequest (..), NixEvalTarget (..), ReplKind (..), ReplOutcome (..), ReplSession, closeSession, openSession, readSessionMemoryBytes, runRequest)
 import System.IO.Unsafe (unsafePerformIO)
 
@@ -52,17 +57,38 @@ newtype HistoryEvaluator = HistoryEvaluator (TQueue QueuedEval)
 
 data ReplWorker = ReplWorker
     { replWorkerKind :: ReplKind
-    , replWorkerSession :: MVar (Maybe ReplSession)
     , replWorkerQueue :: TQueue QueuedEval
-    , replWorkerRelease :: ReleasePolicy
+    , replWorkerPolicy :: ReplWorkerPolicy
     }
 
-data ReleasePolicy = ReleaseWhenIdle | ReleaseAfterRequest
+data ReplWorkerPolicy = WarmHandover | HistoryRelease
 
-data QueuedEval = QueuedEval NixEvalRequest (TMVar (Either EvalFailure ByteString))
+data ReplWorkerState = ReplWorkerState
+    { workerActive :: Maybe ActiveRepl
+    , workerReplacement :: Maybe (TMVar (Either String ActiveRepl))
+    }
 
-replMemoryLimitBytes :: Integer
-replMemoryLimitBytes = 2 * 1024 * 1024 * 1024
+data ActiveRepl = ActiveRepl
+    { activeSession :: ReplSession
+    , activeRecentRequests :: [NixEvalRequest]
+    , activeReplacementThresholdBytes :: Maybe Integer
+    }
+
+data ReplWorkerEvent
+    = ReplacementFinished (Either String ActiveRepl)
+    | EvalRequested QueuedEval
+    | IdleTimedOut
+
+data QueuedEval = QueuedEval Word64 NixEvalRequest (TMVar (Either EvalFailure ByteString))
+
+warmRequestCount :: Int
+warmRequestCount = 8
+
+warmReplFallbackMemoryLimitBytes :: Integer
+warmReplFallbackMemoryLimitBytes = 2 * 1024 * 1024 * 1024
+
+historyReplMemoryLimitBytes :: Integer
+historyReplMemoryLimitBytes = 2 * 1024 * 1024 * 1024
 
 historySessionIdleSeconds :: Int
 historySessionIdleSeconds = 60
@@ -87,11 +113,11 @@ defaultNixEvaluator :: NixEvaluator
 defaultNixEvaluator = unsafePerformIO newNixEvaluator
 
 newNixEvaluator :: IO NixEvaluator
-newNixEvaluator = NixEvaluator <$> newWorker PureRepl ReleaseWhenIdle
+newNixEvaluator = NixEvaluator <$> newWorker PureRepl WarmHandover
 
 {-# NOINLINE historyEvaluators #-}
 historyEvaluators :: [HistoryEvaluator]
-historyEvaluators = unsafePerformIO $ replicateM 12 (HistoryEvaluator . replWorkerQueue <$> newWorker PureRepl ReleaseAfterRequest)
+historyEvaluators = unsafePerformIO $ replicateM 12 (HistoryEvaluator . replWorkerQueue <$> newWorker PureRepl HistoryRelease)
 
 jsonExpression :: String -> RepoExpression
 jsonExpression = expression EvalJson Nothing
@@ -134,64 +160,222 @@ evaluateRequest evaluator request =
 
 enqueueEval :: TQueue QueuedEval -> NixEvalRequest -> IO (Either EvalFailure ByteString)
 enqueueEval queue request = do
+    queuedAt <- getMonotonicTimeNSec
     response <- newEmptyTMVarIO
-    atomically $ writeTQueue queue (QueuedEval request response)
+    atomically $ writeTQueue queue (QueuedEval queuedAt request response)
     atomically $ takeTMVar response
 
-newWorker :: ReplKind -> ReleasePolicy -> IO ReplWorker
-newWorker kind release = do
+newWorker :: ReplKind -> ReplWorkerPolicy -> IO ReplWorker
+newWorker kind policy = do
     queue <- newTQueueIO
-    session <- newMVar Nothing
-    let worker = ReplWorker kind session queue release
-    void $ forkIO $ replWorkerLoop worker
+    let worker = ReplWorker kind queue policy
+    void $ forkIO $ replWorkerLoop worker $ ReplWorkerState Nothing Nothing
     pure worker
 
-replWorkerLoop :: ReplWorker -> IO ()
-replWorkerLoop worker = forever $ do
-    QueuedEval request response <- nextQueuedEval worker
-    result <-
-        runRequestWithSession True worker request
-            `catch` \(err :: SomeException) -> pure $ Left $ EvalUnavailable $ "nix repl request failed: " ++ show err
-    atomically $ putTMVar response result
-    releaseWorkerSession worker
+replWorkerLoop :: ReplWorker -> ReplWorkerState -> IO ()
+replWorkerLoop worker state =
+    nextWorkerEvent worker state >>= handleWorkerEvent worker state >>= replWorkerLoop worker
 
-nextQueuedEval :: ReplWorker -> IO QueuedEval
-nextQueuedEval worker = case replWorkerRelease worker of
-    ReleaseWhenIdle -> atomically $ readTQueue (replWorkerQueue worker)
-    ReleaseAfterRequest -> do
-        idleTimeout <- registerDelay (historySessionIdleSeconds * 1000000)
-        next <- atomically $ (Just <$> readTQueue (replWorkerQueue worker)) `orElse` (readTVar idleTimeout >>= check >> pure Nothing)
-        case next of
-            Just queued -> pure queued
-            Nothing -> do
-                modifyMVar_ (replWorkerSession worker) $ \session -> mapM_ closeQuietly session >> pure Nothing
-                nextQueuedEval worker
+nextWorkerEvent :: ReplWorker -> ReplWorkerState -> IO ReplWorkerEvent
+nextWorkerEvent worker state = do
+    awaitIdleTimeout <- case (replWorkerPolicy worker, workerActive state) of
+        (HistoryRelease, Just _) -> do
+            timedOut <- registerDelay (historySessionIdleSeconds * 1000000)
+            pure $ readTVar timedOut >>= check
+        _ -> pure retry
+    atomically $
+        (ReplacementFinished <$> maybe retry takeTMVar (workerReplacement state))
+            `orElse` (EvalRequested <$> readTQueue (replWorkerQueue worker))
+            `orElse` (IdleTimedOut <$ awaitIdleTimeout)
 
-runRequestWithSession :: Bool -> ReplWorker -> NixEvalRequest -> IO (Either EvalFailure ByteString)
-runRequestWithSession mayRetry worker request = do
-    outcome <- modifyMVar (replWorkerSession worker) $ \mSession -> do
-        eSession <- maybe openActiveSession (pure . Right) mSession
-        case eSession of
-            Left (err :: SomeException) ->
-                pure (Nothing, ReplDied $ "failed to start " ++ show (replWorkerKind worker) ++ " nix repl: " ++ show err)
-            Right session -> do
-                result <-
-                    runRequest session request
-                        `catch` \(err :: SomeException) -> pure $ ReplDied $ "nix repl session failed: " ++ show err
-                case result of
-                    ReplDied err -> do
-                        closeQuietly session
-                        pure (Nothing, ReplDied err)
-                    ReplSucceeded output -> pure (Just session, ReplSucceeded output)
-                    ReplFailed err -> pure (Just session, ReplFailed err)
-    case outcome of
-        ReplSucceeded output -> pure $ Right output
-        ReplFailed err -> pure $ Left (classifyFailure err)
-        ReplDied err
-            | mayRetry -> runRequestWithSession False worker request
-            | otherwise -> pure $ Left $ EvalUnavailable err
+handleWorkerEvent :: ReplWorker -> ReplWorkerState -> ReplWorkerEvent -> IO ReplWorkerState
+handleWorkerEvent worker state = \case
+    ReplacementFinished (Right replacement) -> do
+        logHandover worker (workerActive state) replacement
+        mapM_ (forkIO . closeQuietly . activeSession) $ workerActive state
+        pure $ ReplWorkerState (Just replacement) Nothing
+    ReplacementFinished (Left err) -> do
+        logWarning $ show (replWorkerKind worker) ++ " nix repl kept because its replacement failed to warm up: " ++ err
+        pure $ ReplWorkerState (forgetRecentRequests <$> workerActive state) Nothing
+    EvalRequested queued -> do
+        active <- answerQueuedEval worker (workerActive state) queued
+        case replWorkerPolicy worker of
+            WarmHandover -> maintainWarmWorker worker state{workerActive = active}
+            HistoryRelease -> do
+                kept <- maybe (pure Nothing) (releaseOverHistoryLimit worker) active
+                pure state{workerActive = kept}
+    IdleTimedOut -> do
+        mapM_ (closeQuietly . activeSession) $ workerActive state
+        pure state{workerActive = Nothing}
   where
-    openActiveSession = try $ openSession $ replWorkerKind worker
+    forgetRecentRequests repl = repl{activeRecentRequests = []}
+
+answerQueuedEval :: ReplWorker -> Maybe ActiveRepl -> QueuedEval -> IO (Maybe ActiveRepl)
+answerQueuedEval worker current (QueuedEval queuedAt request response) = do
+    started <- getMonotonicTimeNSec
+    let requestFields = evalRequestFields request
+        waitedMillis = (started - queuedAt) `div` 1000000
+    logEvent "nix.eval.start" (requestFields ++ ["queued_ms" .= waitedMillis])
+    (result, active) <- runRequestWithRetry True worker current request
+    finished <- getMonotonicTimeNSec
+    logEvent
+        "nix.eval.finish"
+        (requestFields ++ ["duration_ms" .= ((finished - started) `div` 1000000)] ++ evalResultFields result)
+    atomically $ putTMVar response result
+    pure active
+
+evalRequestFields :: NixEvalRequest -> [Pair]
+evalRequestFields request = case evalTarget request of
+    EvalExpr exprText ->
+        [ "output" .= outputName
+        , "expr" .= summarizeForLog 240 exprText
+        , "expr_len" .= flattenedLength exprText
+        ]
+    EvalInstallable installable attr ->
+        [ "output" .= outputName
+        , "installable" .= installable
+        , "attr" .= attr
+        ]
+            ++ applyFields
+  where
+    outputName = case evalOutput request of
+        EvalJson -> "json" :: String
+        EvalRaw -> "raw"
+    applyFields = case evalApply request of
+        Nothing -> []
+        Just applyExpr ->
+            [ "apply" .= summarizeForLog 400 applyExpr
+            , "apply_len" .= flattenedLength applyExpr
+            ]
+
+evalResultFields :: Either EvalFailure ByteString -> [Pair]
+evalResultFields = \case
+    Left (EvalError message) ->
+        [ "outcome" .= ("error" :: String)
+        , "error" .= summarizeForLog 240 message
+        ]
+    Left (EvalUnavailable message) ->
+        [ "outcome" .= ("unavailable" :: String)
+        , "error" .= summarizeForLog 240 message
+        ]
+    Right output ->
+        [ "outcome" .= ("ok" :: String)
+        , "bytes" .= BS.length output
+        ]
+
+flattenedLength :: String -> Int
+flattenedLength = length . unwords . words
+
+runRequestWithRetry :: Bool -> ReplWorker -> Maybe ActiveRepl -> NixEvalRequest -> IO (Either EvalFailure ByteString, Maybe ActiveRepl)
+runRequestWithRetry mayRetry worker current request =
+    maybe (openRepl worker) (pure . Right) current >>= \case
+        Left err -> retryAfterDeath err
+        Right repl -> do
+            (outcome, served) <- serveRequest worker repl request
+            case outcome of
+                ReplSucceeded output -> pure (Right output, Just served)
+                ReplFailed err -> pure (Left (classifyFailure err), Just served)
+                ReplDied err -> do
+                    closeQuietly $ activeSession served
+                    retryAfterDeath err
+  where
+    retryAfterDeath err
+        | mayRetry = runRequestWithRetry False worker Nothing request
+        | otherwise = pure (Left (EvalUnavailable err), Nothing)
+
+openRepl :: ReplWorker -> IO (Either String ActiveRepl)
+openRepl worker =
+    try (openSession $ replWorkerKind worker) >>= \case
+        Left (err :: SomeException) -> pure $ Left $ "failed to start " ++ show (replWorkerKind worker) ++ " nix repl: " ++ show err
+        Right session -> pure $ Right $ ActiveRepl session [] Nothing
+
+serveRequest :: ReplWorker -> ActiveRepl -> NixEvalRequest -> IO (ReplOutcome, ActiveRepl)
+serveRequest worker repl request = do
+    outcome <-
+        runRequest (activeSession repl) request
+            `catch` \(err :: SomeException) -> pure $ ReplDied $ "nix repl session failed: " ++ show err
+    served <- case (replWorkerPolicy worker, outcome) of
+        (WarmHandover, ReplSucceeded _) -> measureOnceWarm repl{activeRecentRequests = recentRequests}
+        _ -> pure repl
+    pure (outcome, served)
+  where
+    recentRequests = take warmRequestCount $ request : filter (/= request) (activeRecentRequests repl)
+
+hasFullWarmupWindow :: ActiveRepl -> Bool
+hasFullWarmupWindow repl = length (activeRecentRequests repl) == warmRequestCount
+
+hasReplacementThreshold :: ActiveRepl -> Bool
+hasReplacementThreshold repl = case activeReplacementThresholdBytes repl of
+    Just _ -> hasFullWarmupWindow repl
+    Nothing -> False
+
+maintainWarmWorker :: ReplWorker -> ReplWorkerState -> IO ReplWorkerState
+maintainWarmWorker worker state = case workerActive state of
+    Nothing -> pure state
+    Just repl
+        | hasReplacementThreshold repl -> startReplacementWhenOutgrown worker state
+        | otherwise -> releaseOverWarmFallbackLimit worker state
+
+releaseOverWarmFallbackLimit :: ReplWorker -> ReplWorkerState -> IO ReplWorkerState
+releaseOverWarmFallbackLimit worker state = case workerActive state of
+    Nothing -> pure state
+    Just repl ->
+        readSessionMemoryBytes (activeSession repl) >>= \case
+            Just memoryBytes | memoryBytes > warmReplFallbackMemoryLimitBytes -> do
+                closeQuietly $ activeSession repl
+                logWarning $
+                    show (replWorkerKind worker)
+                        ++ " nix repl released at "
+                        ++ formatMiB memoryBytes
+                        ++ " RSS"
+                pure state{workerActive = Nothing}
+            _ -> pure state
+
+measureOnceWarm :: ActiveRepl -> IO ActiveRepl
+measureOnceWarm repl = case activeReplacementThresholdBytes repl of
+    Nothing | hasFullWarmupWindow repl -> do
+        warmBytes <- readSessionMemoryBytes $ activeSession repl
+        pure repl{activeReplacementThresholdBytes = (2 *) <$> warmBytes}
+    _ -> pure repl
+
+startReplacementWhenOutgrown :: ReplWorker -> ReplWorkerState -> IO ReplWorkerState
+startReplacementWhenOutgrown worker state = case state of
+    ReplWorkerState (Just repl) Nothing
+        | Just thresholdBytes <- activeReplacementThresholdBytes repl
+        , hasFullWarmupWindow repl -> do
+            memoryBytes <- readSessionMemoryBytes $ activeSession repl
+            if maybe False (> thresholdBytes) memoryBytes
+                then do
+                    finished <- newEmptyTMVarIO
+                    void $ forkIO $ mask $ \restore -> do
+                        outcome <- try (restore $ warmReplacement worker (reverse $ activeRecentRequests repl))
+                        atomically $ putTMVar finished $ case outcome of
+                            Left (err :: SomeException) -> Left ("warm replacement thread failed: " ++ show err)
+                            Right result -> result
+                    pure state{workerReplacement = Just finished}
+                else pure state
+    _ -> pure state
+
+warmReplacement :: ReplWorker -> [NixEvalRequest] -> IO (Either String ActiveRepl)
+warmReplacement worker requests = openRepl worker >>= either (pure . Left) (`replay` requests)
+  where
+    replay repl [] = pure $ Right repl
+    replay repl (request : rest) = do
+        (outcome, served) <- serveRequest worker repl request
+        case outcome of
+            ReplSucceeded _ -> replay served rest
+            ReplFailed err -> abandon served err
+            ReplDied err -> abandon served err
+    abandon repl err = closeQuietly (activeSession repl) >> pure (Left err)
+
+releaseOverHistoryLimit :: ReplWorker -> ActiveRepl -> IO (Maybe ActiveRepl)
+releaseOverHistoryLimit worker repl =
+    readSessionMemoryBytes (activeSession repl) >>= \case
+        Just memoryBytes | memoryBytes > historyReplMemoryLimitBytes -> do
+            closeQuietly $ activeSession repl
+            logWarning $ show (replWorkerKind worker) ++ " history nix repl released at " ++ formatMiB memoryBytes ++ " RSS"
+            pure Nothing
+        _ -> pure $ Just repl
 
 classifyFailure :: String -> EvalFailure
 classifyFailure message
@@ -206,36 +390,24 @@ failureMessage = \case
     EvalError message -> message
     EvalUnavailable message -> message
 
-releaseWorkerSession :: ReplWorker -> IO ()
-releaseWorkerSession worker =
-    case replWorkerRelease worker of
-        ReleaseWhenIdle -> do
-            idle <- atomically $ isEmptyTQueue (replWorkerQueue worker)
-            when idle $ releaseOverMemory worker
-        ReleaseAfterRequest -> releaseOverMemory worker
-
-releaseOverMemory :: ReplWorker -> IO ()
-releaseOverMemory worker =
-    modifyMVar_ (replWorkerSession worker) $ \case
-        Nothing -> pure Nothing
-        Just session -> do
-            memoryBytes <- readSessionMemoryBytes session
-            if maybe False (> replMemoryLimitBytes) memoryBytes
-                then do
-                    closeQuietly session
-                    logWarning $
-                        show (replWorkerKind worker)
-                            ++ " nix repl released at "
-                            ++ formatMiB (fromMaybe 0 memoryBytes)
-                            ++ " RSS"
-                    pure Nothing
-                else pure $ Just session
+logHandover :: ReplWorker -> Maybe ActiveRepl -> ActiveRepl -> IO ()
+logHandover worker released replacement = do
+    releasedBytes <- maybe (pure Nothing) (readSessionMemoryBytes . activeSession) released
+    logLine $
+        show (replWorkerKind worker)
+            ++ " nix repl released at "
+            ++ maybe "unknown" formatMiB releasedBytes
+            ++ " RSS to a warm replacement with a threshold of "
+            ++ maybe "unknown" formatMiB (activeReplacementThresholdBytes replacement)
 
 closeQuietly :: ReplSession -> IO ()
 closeQuietly session = closeSession session `catch` \(_ :: SomeException) -> pure ()
 
 logWarning :: String -> IO ()
-logWarning message = putStrLn ("Warning: " ++ message) `catch` \(_ :: SomeException) -> pure ()
+logWarning message = logLine $ "Warning: " ++ message
+
+logLine :: String -> IO ()
+logLine message = putStrLn message `catch` \(_ :: SomeException) -> pure ()
 
 formatMiB :: Integer -> String
 formatMiB bytes = show (bytes `div` (1024 * 1024)) ++ " MiB"

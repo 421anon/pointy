@@ -8,7 +8,8 @@ module Main (main) where
 import BuildRunner (BuildKey (..), JobComment (..), buildKeyForOutPath, decodeJobComment)
 import Config (loadConfig)
 import Control.Concurrent (threadDelay)
-import Control.Monad (unless, void)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar)
+import Control.Monad (unless, void, when)
 import Control.Monad.Except (runExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (Value (..), encode, object, toJSON, (.=))
@@ -24,9 +25,9 @@ import Effectful (runEff)
 import Effectful.Dispatch.Dynamic (interpret)
 import EffectRunner (Runner (..), installRunner, runAppEffects)
 import Effects
-import Handlers.RunStep (runStepHandler, startScheduler)
+import Handlers.RunStep (buildExtras, runStepHandler, startScheduler, stopStepHandler)
 import Interpreters.Production (submitArgs)
-import JobWatch (markJobNameEnded)
+import JobWatch (markJobNameEnded, watchedJobs)
 import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.Environment (setEnv)
 import System.Exit (ExitCode (..))
@@ -35,7 +36,7 @@ import System.IO (BufferMode (..), hSetBuffering, stdout)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess, readProcess)
 import Text.Read (readMaybe)
-import UserRepo (ensureUserRepo)
+import UserRepo (ReadRepoContext (..), ensureUserRepo)
 
 data Submission = Submission
     { submittedStep :: Int
@@ -49,9 +50,11 @@ data World = World
     , worldSubmitted :: [Submission]
     , worldRejections :: Map.Map String Int
     , worldPublished :: [[String]]
+    , worldHolds :: [[String]]
     , worldReleaseConfigured :: Bool
     , worldNextJob :: Int
     , worldCold :: Maybe (Map.Map FilePath (Either T.Text [String]))
+    , worldPathInfoBlock :: Maybe ([FilePath] -> IO ())
     }
 
 graph :: Map.Map Int [Int]
@@ -66,10 +69,12 @@ graph =
         , (61, []), (62, []), (63, [61, 62]), (64, [63])
         , (71, []), (72, [71]), (73, [72])
         , (81, [])
+        , (91, []), (92, [91])
+        , (100, [])
         ]
 
 certifiedAtStart :: [Int]
-certifiedAtStart = [1, 11, 21, 31, 41, 51, 61, 62, 71]
+certifiedAtStart = [1, 11, 21, 31, 41, 51, 61, 62, 71, 91]
 
 storePath :: Char -> Int -> String -> FilePath
 storePath kind step name = "/nix/store/" ++ take 32 (kind : cycle (show step ++ "abc")) ++ "-" ++ name
@@ -119,7 +124,9 @@ worldRunner world = Runner $ \action ->
                     modifyIORef' world (\w -> w{worldPublished = worldPublished w ++ [map T.unpack derivations]})
                     pure (Right ())
                 StoreReleasePaths _ -> pure (Right ())
-                StoreReleaseHold _ -> pure (Right ())
+                StoreReleaseHold paths -> liftIO $ do
+                    atomicModifyIORef' world $ \w -> (w{worldHolds = map T.unpack paths : worldHolds w}, ())
+                    pure (Right ())
                 StoreReleaseHoldStream _ -> pure (Right ())
                 StoreReleaseSettleJobs _ -> pure (Right ())
                 StoreReleaseSettleUpload _ -> pure (Right ())
@@ -166,13 +173,19 @@ worldRunner world = Runner $ \action ->
                     w <- readIORef world
                     pure (Right (".drv" `isSuffixOf` path || Set.member path (worldValid w)))
                 RunNixCli ("path-info" : "--offline" : "--json" : paths) -> liftIO $ do
+                    before <- worldPathInfoBlock <$> readIORef world
+                    maybe (pure ()) ($ paths) before
                     w <- readIORef world
                     let entry path = (T.pack path, if Set.member path (worldValid w) then object ["narSize" .= (1 :: Int)] else Null)
                     pure (ExitSuccess, json (toJSON (Map.fromList (map entry paths))), "")
                 RunNixCli _ -> pure (ExitFailure 1, "", "")
                 RunNixStoreCli _ -> pure (ExitFailure 1, "", "")
                 RegisterGcRoot _ _ -> pure (Right ())
-                RegisterDerivationRoot _ _ -> pure (Right ())
+                RegisterDerivationRoot _ drvPath ->
+                    pure $
+                        if drvPath == storePath 'f' 101 "extras.drv"
+                            then Left "derivation is no longer available in the store"
+                            else Right ()
                 LocalLogStamp _ -> pure Nothing
                 ProbeMimeType _ -> pure Nothing
                 IngestDirectory{} -> pure (Left "no ingest")
@@ -182,6 +195,16 @@ worldRunner world = Runner $ \action ->
                 EvalJsonApply _ expression attr
                     | "genericClosure" `isInfixOf` expression && "stepRefsOf" `isInfixOf` expression ->
                         pure (Right (json (toJSON [(step, Map.findWithDefault [] step graph) | step <- closure (closureRoot expression)])))
+                    | "meta.pointy.extras or null" `isInfixOf` expression && "\"91\"" `isInfixOf` expression ->
+                        pure (Right (json (toJSON [object ["path" .= storePath 'e' 91 "extras", "drv" .= storePath 'f' 91 "extras.drv"]])))
+                    | "meta.pointy.extras or null" `isInfixOf` expression && "\"112\"" `isInfixOf` expression ->
+                        pure (Right (json (toJSON [object ["path" .= storePath 'e' 112 "extras", "drv" .= storePath 'f' 112 "extras.drv"]])))
+                    | "extras: { path = extras.outPath" `isPrefixOf` expression, attr == "#pointy.steps.101.meta.pointy.extras" ->
+                        pure (Right (json (object ["path" .= storePath 'e' 101 "extras", "drv" .= storePath 'f' 101 "extras.drv"])))
+                    | "extras: { path = extras.outPath" `isPrefixOf` expression, attr == "#pointy.steps.102.meta.pointy.extras" ->
+                        pure (Right (json (object ["path" .= storePath 'e' 102 "extras", "drv" .= storePath 'f' 102 "extras.drv"])))
+                    | "extras: { path = extras.outPath" `isPrefixOf` expression, attr == "#pointy.steps.112.meta.pointy.extras" ->
+                        pure (Right (json (object ["path" .= storePath 'e' 112 "extras", "drv" .= storePath 'f' 112 "extras.drv"])))
                     | "step.certificate or step" `isInfixOf` expression, Just 81 <- trailingNumber attr ->
                         pure (Left "error: attribute 'certificate' missing")
                     | "step.certificate or step" `isInfixOf` expression, Just step <- trailingNumber attr ->
@@ -202,14 +225,16 @@ steps :: IORef World -> IO [Int]
 steps world = map submittedStep . worldSubmitted <$> readIORef world
 
 finish :: IORef World -> Int -> Bool -> IO ()
-finish world step succeeds = do
-    let name = jobName step
+finish world step = finishJobNamed world (jobName step) [certificate step, output step]
+
+finishJobNamed :: IORef World -> String -> [FilePath] -> Bool -> IO ()
+finishJobNamed world name validPaths succeeds = do
     w <- readIORef world
-    unless (Map.member name (worldRunning w)) $ fail ("no running job for step " ++ show step)
+    unless (Map.member name (worldRunning w)) $ fail ("no running job for " ++ show name)
     modifyIORef' world $ \current ->
         current
             { worldRunning = Map.delete name (worldRunning current)
-            , worldValid = if succeeds then foldr Set.insert (worldValid current) [certificate step, output step] else worldValid current
+            , worldValid = if succeeds then foldr Set.insert (worldValid current) validPaths else worldValid current
             }
     markJobNameEnded [name]
 
@@ -223,6 +248,11 @@ eventually label condition = go (200 :: Int)
 
 expect :: String -> Bool -> IO ()
 expect label holds = unless holds (fail label)
+
+waitWatched :: String -> IO ()
+waitWatched name =
+    eventually ("job " ++ name ++ " is watched") $
+        any (\(_, watched, _) -> watched == name) <$> watchedJobs
 
 run :: Int -> IO ()
 run step = void (runAppEffects (runExceptT (runStepHandler step Nothing)))
@@ -272,7 +302,7 @@ main = withSystemTempDirectory "scheduler-test" $ \home -> do
     setEnv "POINTY_CONFIG_PATH" configPath
     ensureUserRepo =<< loadConfig configPath
     commit <- takeWhile (/= '\n') <$> readProcess "git" ["-C", origin, "rev-parse", "HEAD"] ""
-    world <- newIORef (World (Set.fromList (concatMap (\step -> [certificate step, output step]) certifiedAtStart)) Map.empty [] Map.empty [] False 100 Nothing)
+    world <- newIORef (World (Set.fromList (concatMap (\step -> [certificate step, output step]) certifiedAtStart)) Map.empty [] Map.empty [] [] False 100 Nothing Nothing)
     installRunner (worldRunner world)
 
     createDirectoryIfMissing True (home </> ".local" </> "state" </> "pointy")
@@ -311,6 +341,7 @@ main = withSystemTempDirectory "scheduler-test" $ \home -> do
     let second = if first == 32 then 33 else 32
     finish world first True
     eventually "the waiting step is submitted when a slot frees" ((second `elem`) <$> steps world)
+    eventually "the certificate and output are held together" (([certificate first, output first] `elem`) . worldHolds <$> readIORef world)
     finish world second True
     eventually "the dependent of both is submitted" ((34 `elem`) <$> steps world)
     published <- worldPublished <$> readIORef world
@@ -347,6 +378,63 @@ main = withSystemTempDirectory "scheduler-test" $ \home -> do
     eventually "a step whose build target does not evaluate fails" (("state: failed" `isInfixOf`) <$> stepSummary home 81)
     expect "an evaluation failure is blamed on the step, not the platform" . ("cause: step" `isInfixOf`) =<< stepSummary home 81
     expect "steps refused before submission are never submitted" . not . any (`elem` [63, 64, 72, 73, 81]) =<< steps world
+
+    writeConfig configPath origin 1
+    run 92
+    eventually "the requested build takes the only slot ahead of upstream extras" ((92 `elem`) <$> steps world)
+    expect "upstream extras are not submitted over the limit" . notElem 91 =<< steps world
+    finish world 92 True
+    eventually "upstream extras run when the build frees its slot" ((91 `elem`) <$> steps world)
+    let wrapsExtras arg = "--wrap=" `isPrefixOf` arg && storePath 'f' 91 "extras.drv" `isInfixOf` arg
+    expect "the upstream extras use their own derivation" . any (\s -> submittedStep s == 91 && any wrapsExtras (submittedArgs s)) . worldSubmitted =<< readIORef world
+
+    let extras91Name = unBuildKey (buildKeyForOutPath (storePath 'e' 91 "extras"))
+    waitWatched extras91Name
+    finishJobNamed world extras91Name [storePath 'e' 91 "extras"] True
+
+    run 100
+    eventually "the dummy build takes the only slot" ((100 `elem`) <$> steps world)
+    waitWatched (jobName 100)
+    let ctx = ReadRepoContext origin commit
+    runAppEffects (buildExtras ctx 101)
+    runAppEffects (buildExtras ctx 102)
+    finish world 100 True
+    eventually "extras deferred behind a rejected extras build still run" ((102 `elem`) <$> steps world)
+    expect "the rejected extras build is never submitted" . notElem 101 =<< steps world
+
+    let extras102Path = storePath 'e' 102 "extras"
+        extras102Name = unBuildKey (buildKeyForOutPath extras102Path)
+    waitWatched extras102Name
+    arrivedFirst <- newEmptyMVar
+    releaseFirst <- newEmptyMVar
+    let blockPathInfo blockedPaths arrived release paths =
+            when (any (`elem` paths) blockedPaths) $ do
+                _ <- tryPutMVar arrived ()
+                takeMVar release
+    modifyIORef' world (\w -> w{worldPathInfoBlock = Just $ blockPathInfo [certificate 1, output 1] arrivedFirst releaseFirst})
+    run 1
+    takeMVar arrivedFirst
+    arrivedSecond <- newEmptyMVar
+    releaseSecond <- newEmptyMVar
+    modifyIORef' world (\w -> w{worldPathInfoBlock = Just $ blockPathInfo [certificate 11, output 11] arrivedSecond releaseSecond})
+    runAppEffects (buildExtras ctx 112)
+    run 11
+    putMVar releaseFirst ()
+    takeMVar arrivedSecond
+    runAppEffects (void (runExceptT (stopStepHandler 112 Nothing)))
+    finishJobNamed world extras102Name [extras102Path] True
+    putMVar releaseSecond ()
+    modifyIORef' world (\w -> w{worldPathInfoBlock = Nothing})
+    threadDelay 1000000
+    expect "extras stopped while their scheduling pass was running are never submitted" . notElem 112 =<< steps world
+
+    runAppEffects (buildExtras ctx 112)
+    eventually "a fresh extras request after a stop is submitted" ((112 `elem`) <$> steps world)
+    let wrapsExtras112 arg = "--wrap=" `isPrefixOf` arg && storePath 'f' 112 "extras.drv" `isInfixOf` arg
+    expect "the fresh extras build uses its own derivation" . any (\s -> submittedStep s == 112 && any wrapsExtras112 (submittedArgs s)) . worldSubmitted =<< readIORef world
+    let extras112Name = unBuildKey (buildKeyForOutPath (storePath 'e' 112 "extras"))
+    waitWatched extras112Name
+    finishJobNamed world extras112Name [storePath 'e' 112 "extras"] True
 
     arguments <- concatMap submittedArgs . worldSubmitted <$> readIORef world
     expect "no submission carries a Slurm dependency" (not (any ("--dependency" `isPrefixOf`) arguments))

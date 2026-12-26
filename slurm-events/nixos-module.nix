@@ -202,7 +202,7 @@ in
     accountWatchUsers = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      description = "Users allowed to request account-filtered watches. Native watches are allowed for the socket group; the shared cluster gateway user belongs here.";
+      description = "Users allowed to request account-filtered watches. Native watches are allowed for the socket group; add any gateway user that needs account-filtered watches.";
     };
 
     scopePrefix = lib.mkOption {

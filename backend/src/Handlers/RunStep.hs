@@ -29,10 +29,10 @@ import ColdRefusal (clearColdRefusals, recordColdRefusal)
 import Compat (legacyInputGraphStepClosureNixExpr, legacyStepKindNixExpr)
 import Control.Applicative ((<|>))
 import Control.Concurrent (forkIO, threadDelay)
-import Control.Concurrent.Async (mapConcurrently, mapConcurrently_)
-import Control.Concurrent.MVar (MVar, modifyMVar_, newEmptyMVar, newMVar, readMVar, tryPutMVar)
+import Control.Concurrent.Async (mapConcurrently)
+import Control.Concurrent.MVar (MVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, withMVar)
 import Control.Concurrent.STM (TVar, atomically, check, modifyTVar', newTVarIO, readTVar, readTVarIO, stateTVar, swapTVar, writeTVar)
-import Control.Concurrent.QSem (newQSem, signalQSem, waitQSem)
+import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Exception (IOException, SomeException, bracket_, catch, displayException, throwIO, try)
 import Control.Monad (filterM, foldM, forM_, forever, unless, void, when)
 
@@ -62,7 +62,7 @@ import JobWatch (JobEnded, jobHasEnded, unwatchJob)
 import Effectful (Eff, IOE, (:>))
 import Effectful.Exception (finally, onException)
 import Handlers.Cold (coldFilesFor, mapColdProvider)
-import Handlers.Statuses (broadcastFailedStepForProjects, broadcastKnownStepStatus, broadcastSingleStepForProjects, broadcastStatusForStepProjects, broadcastStepCertificateAtMovedHead, trackBuild)
+import Handlers.Statuses (broadcastCertifiedSteps, broadcastFailedStepForProjects, broadcastKnownStepStatus, broadcastSingleStepForProjects, broadcastStatusForStepProjects, broadcastStepCertificateAtMovedHead, forkReporting, trackBuild)
 import RunLedger (AttemptState (..), FailureDomain (..), FailureKind (..), RunAttempt (..), failureDomainName, failureKindName, lookupAttemptByCertDrv, lookupAttemptByCertOut, lookupAttemptByStepId, platformFailureSummary, platformStoppedSummary, recordRunColdBlocked, recordRunEnqueued, recordRunFailed, recordRunSubmissionFailure, recordRunSucceeded, stepLogFromAttempt)
 import Servant (NoContent (..), err404, err500, errBody)
 import StepLog (BuildRef (..), BuildStage (..), StepBuild, StepLogView (..), stepLogView, stepLogWithoutLog)
@@ -339,6 +339,14 @@ flights = unsafePerformIO (newTVarIO Map.empty)
 extrasRequests :: TVar [Candidate]
 extrasRequests = unsafePerformIO (newTVarIO [])
 
+{-# NOINLINE cancelledExtras #-}
+cancelledExtras :: TVar (Set.Set BuildKey)
+cancelledExtras = unsafePerformIO (newTVarIO Set.empty)
+
+{-# NOINLINE extrasStopLock #-}
+extrasStopLock :: MVar ()
+extrasStopLock = unsafePerformIO (newMVar ())
+
 {-# NOINLINE submitRetries #-}
 submitRetries :: TVar (Map.Map BuildKey (Int, UTCTime))
 submitRetries = unsafePerformIO (newTVarIO Map.empty)
@@ -390,10 +398,16 @@ awaitSchedulerWork = atomically $ do
 schedulePass :: App es => Eff es ()
 schedulePass = do
     settleEndedFlights
-    extras <- liftIO $ atomically $ swapTVar extrasRequests []
+    extras <- liftIO $ atomically $ do
+        pending <- swapTVar extrasRequests []
+        cancelled <- readTVar cancelledExtras
+        pure [candidate | candidate <- pending, not (extrasCandidateCancelled cancelled candidate)]
     runs <- liftIO $ readTVarIO scheduledRuns
-    stepCandidates <- concat <$> mapM advanceRun (Map.elems runs)
-    submitCandidates (reverse extras ++ stepCandidates)
+    submitted <- liftIO newEmptyMVar
+    let submit = do
+            stepCandidates <- concat <$> mapM (advanceRun submitted) (Map.elems runs)
+            submitCandidates (stepCandidates ++ reverse extras)
+    submit `finally` liftIO (void $ tryPutMVar submitted ())
 
 settleEndedFlights :: App es => Eff es ()
 settleEndedFlights = do
@@ -448,48 +462,92 @@ candidateKey :: Candidate -> BuildKey
 candidateKey (StepCandidate _ _ target _) = buildKeyForOutPath (stepTargetPath target)
 candidateKey (ExtrasCandidate _ _ target _) = buildKeyForOutPath (extrasTargetPath target)
 
+extrasCandidateCancelled :: Set.Set BuildKey -> Candidate -> Bool
+extrasCandidateCancelled cancelled candidate = case candidate of
+    ExtrasCandidate{} -> Set.member (candidateKey candidate) cancelled
+    StepCandidate{} -> False
+
+isExtrasCandidateCancelled :: Candidate -> IO Bool
+isExtrasCandidateCancelled candidate = case candidate of
+    ExtrasCandidate{} -> Set.member (candidateKey candidate) <$> readTVarIO cancelledExtras
+    StepCandidate{} -> pure False
+
 submitCandidates :: App es => [Candidate] -> Eff es ()
 submitCandidates candidates = do
     limit <- liftIO $ max 1 . slurmMaxRunningBuilds . configSlurm <$> (resolveConfigPath >>= loadConfig)
     now <- liftIO getCurrentTime
     running <- liftIO $ readTVarIO flights
     retries <- liftIO $ readTVarIO submitRetries
+    cancelled <- liftIO $ readTVarIO cancelledExtras
     let due candidate = maybe True ((<= now) . snd) (Map.lookup (candidateKey candidate) retries)
-        eligible = [candidate | candidate <- nubBy ((==) `on` candidateKey) candidates, Map.notMember (candidateKey candidate) running, due candidate]
-    prepared <- catMaybes <$> mapM prepareCandidate (take (limit - Map.size running) eligible)
-    published <- publishDerivations (map preparedDrv prepared)
-    mapM_ (submitPrepared published) prepared
+        waiting =
+            [ candidate
+            | candidate <- nubBy ((==) `on` candidateKey) candidates
+            , not (extrasCandidateCancelled cancelled candidate)
+            , Map.notMember (candidateKey candidate) running
+            ]
+        (eligible, delayed) = partition due waiting
+        (selected, overflow) = splitAt (limit - Map.size running) eligible
+        deferred = [candidate | candidate@ExtrasCandidate{} <- overflow ++ delayed]
+    unless (null deferred) $
+        liftIO $
+            atomically $ do
+                cancelledNow <- readTVar cancelledExtras
+                let pending = [candidate | candidate <- deferred, not (extrasCandidateCancelled cancelledNow candidate)]
+                unless (null pending) $ modifyTVar' extrasRequests (++ reverse pending)
+    prepared <- catMaybes <$> mapM prepareCandidate selected
+    activePrepared <- catMaybes <$> mapM keepPrepared prepared
+    published <- publishDerivations (map preparedDrv activePrepared)
+    mapM_ (submitPrepared published) activePrepared
+  where
+    keepPrepared prepared = do
+        cancelled <- liftIO $ isExtrasCandidateCancelled (preparedCandidate prepared)
+        if cancelled
+            then unrootDerivationRoot (preparedRoot prepared) >> return Nothing
+            else return (Just prepared)
 
 prepareCandidate :: App es => Candidate -> Eff es (Maybe Prepared)
 prepareCandidate candidate = do
-    result <- runExceptT $ case candidate of
-        StepCandidate ctx sid target certificateBuilt -> do
-            requirements <- getStepRequirements ctx sid
-            (rootedTarget, root) <- ExceptT $ ensureRooted ctx sid certificateBuilt target
-            let certificate = stepTargetPath target
-                certDrv = stepTargetDrv rootedTarget
-            return (Prepared candidate (StepJob ctx sid certDrv certificate True) (JobComment "step" sid (readCommitHash ctx) certificate) requirements certDrv root)
-        ExtrasCandidate ctx eid target requirements -> do
-            root <- ExceptT $ rootDerivationForJob (unBuildKey (candidateKey candidate)) (extrasTargetDrv target)
-            return (Prepared candidate (ExtrasJob (extrasTargetPath target)) (JobComment "extras" eid (readCommitHash ctx) (extrasTargetPath target)) requirements (extrasTargetDrv target) root)
-    either (\err -> Nothing <$ rejectCandidate candidate err) (return . Just) result
+    cancelled <- liftIO $ isExtrasCandidateCancelled candidate
+    if cancelled
+        then return Nothing
+        else do
+            result <- runExceptT $ case candidate of
+                StepCandidate ctx sid target certificateBuilt -> do
+                    requirements <- getStepRequirements ctx sid
+                    (rootedTarget, root) <- ExceptT $ ensureRooted ctx sid certificateBuilt target
+                    let certificate = stepTargetPath target
+                        certDrv = stepTargetDrv rootedTarget
+                    return (Prepared candidate (StepJob ctx sid certDrv certificate True) (JobComment "step" sid (readCommitHash ctx) certificate) requirements certDrv root)
+                ExtrasCandidate ctx eid target requirements -> do
+                    root <- ExceptT $ rootDerivationForJob (unBuildKey (candidateKey candidate)) (extrasTargetDrv target)
+                    return (Prepared candidate (ExtrasJob (extrasTargetPath target)) (JobComment "extras" eid (readCommitHash ctx) (extrasTargetPath target)) requirements (extrasTargetDrv target) root)
+            either (\err -> Nothing <$ rejectCandidate candidate err) (return . Just) result
 
 submitPrepared :: App es => Bool -> Prepared -> Eff es ()
 submitPrepared published prepared = do
-    command <- liftIO realiseCommand
-    let buildKey = candidateKey (preparedCandidate prepared)
+    let candidate = preparedCandidate prepared
+        buildKey = candidateKey candidate
         root = preparedRoot prepared
-    submitted <-
-        submitJob (preparedRequirements prepared) buildKey (encodeJobComment (preparedComment prepared)) published [command, preparedDrv prepared]
-            `onException` unrootDerivationRoot root
-    case submitted of
-        Right jobId -> do
-            liftIO $ atomically $ modifyTVar' submitRetries (Map.delete buildKey)
-            trackFlight buildKey (preparedJob prepared) jobId (Just root)
-            announceSubmitted buildKey (preparedJob prepared) jobId
-        Left err -> do
-            unrootDerivationRoot root
-            retryOrReject (preparedCandidate prepared) err
+    cancelled <- liftIO $ isExtrasCandidateCancelled candidate
+    if cancelled
+        then unrootDerivationRoot root
+        else do
+            command <- liftIO realiseCommand
+            submitted <-
+                submitJob (preparedRequirements prepared) buildKey (encodeJobComment (preparedComment prepared)) published [command, preparedDrv prepared]
+                    `onException` unrootDerivationRoot root
+            case submitted of
+                Right jobId -> do
+                    liftIO $ atomically $ modifyTVar' submitRetries (Map.delete buildKey)
+                    cancelledNow <- liftIO $ isExtrasCandidateCancelled candidate
+                    trackFlight buildKey (preparedJob prepared) jobId (Just root)
+                    if cancelledNow
+                        then cancel buildKey
+                        else announceSubmitted buildKey (preparedJob prepared) jobId
+                Left err -> do
+                    unrootDerivationRoot root
+                    retryOrReject candidate err
 
 announceSubmitted :: App es => BuildKey -> FlightJob -> JobId -> Eff es ()
 announceSubmitted buildKey job jobId = case job of
@@ -500,20 +558,37 @@ announceSubmitted buildKey job jobId = case job of
         broadcastKnownStepStatus sid commitText ("running", Nothing)
     ExtrasJob _ -> return ()
 
+data RetryDecision = RetryLater Int | RetryExhausted | RetryCancelled
+
 retryOrReject :: App es => Candidate -> String -> Eff es ()
 retryOrReject candidate err = do
     now <- liftIO getCurrentTime
     let buildKey = candidateKey candidate
-    attempt <- liftIO $ atomically $ stateTVar submitRetries $ \retries ->
-        let attempt = maybe 1 ((+ 1) . fst) (Map.lookup buildKey retries)
-         in (attempt, Map.insert buildKey (attempt, addUTCTime submitRetryDelay now) retries)
-    if attempt < submitAttempts
-        then liftIO $ do
+    decision <- liftIO $ atomically $ do
+        cancelled <- readTVar cancelledExtras
+        if extrasCandidateCancelled cancelled candidate
+            then do
+                modifyTVar' submitRetries (Map.delete buildKey)
+                pure RetryCancelled
+            else do
+                attempt <- stateTVar submitRetries $ \retries ->
+                    let attempt = maybe 1 ((+ 1) . fst) (Map.lookup buildKey retries)
+                     in (attempt, Map.insert buildKey (attempt, addUTCTime submitRetryDelay now) retries)
+                if attempt < submitAttempts
+                    then do
+                        case candidate of
+                            ExtrasCandidate{} -> modifyTVar' extrasRequests (candidate :)
+                            StepCandidate{} -> pure ()
+                        pure (RetryLater attempt)
+                    else do
+                        modifyTVar' submitRetries (Map.delete buildKey)
+                        pure RetryExhausted
+    case decision of
+        RetryLater attempt -> liftIO $ do
             putStrLn $ "Submitting " ++ unBuildKey buildKey ++ " failed (attempt " ++ show attempt ++ " of " ++ show submitAttempts ++ "); retrying: " ++ err
             void $ forkIO $ threadDelay (round (submitRetryDelay * 1000000)) >> atomically (writeTVar schedulerWake True)
-        else do
-            liftIO $ atomically $ modifyTVar' submitRetries (Map.delete buildKey)
-            rejectCandidate candidate err
+        RetryExhausted -> rejectCandidate candidate err
+        RetryCancelled -> return ()
 
 rejectCandidate :: App es => Candidate -> String -> Eff es ()
 rejectCandidate candidate err = case candidate of
@@ -523,7 +598,9 @@ rejectCandidate candidate err = case candidate of
         liftIO $ atomically $ do
             modifyTVar' scheduledRuns (Map.map (settleRunStep (candidateKey candidate) outcome))
             writeTVar schedulerWake True
-    ExtrasCandidate _ eid _ _ -> liftIO $ putStrLn $ "buildExtras error for step " ++ show eid ++ ": " ++ err
+    ExtrasCandidate _ eid _ _ -> liftIO $ do
+        putStrLn $ "buildExtras error for step " ++ show eid ++ ": " ++ err
+        atomically $ writeTVar schedulerWake True
 
 submitAttempts :: Int
 submitAttempts = 3
@@ -531,8 +608,8 @@ submitAttempts = 3
 submitRetryDelay :: NominalDiffTime
 submitRetryDelay = 5
 
-advanceRun :: App es => ScheduledRun -> Eff es [Candidate]
-advanceRun run = do
+advanceRun :: App es => MVar () -> ScheduledRun -> Eff es [Candidate]
+advanceRun submitted run = do
     let ctx = runContext run
         pending =
             [ (sid, Map.findWithDefault (Left ("step " ++ show sid ++ " has no build target")) sid (runTargets run))
@@ -540,10 +617,9 @@ advanceRun run = do
             , Map.notMember sid (runOutcomes run)
             ]
     built <- validPaths (Set.toList (Set.fromList [path | (_, Right target) <- pending, path <- [stepTargetPath target, stepTargetOutput target]]))
-    let isCertified certificate output = maybe ((&&) <$> isBuilt certificate <*> pathPresent output) (return . Set.isSubsetOf (Set.fromList [certificate, output])) built
-        isPathBuilt path = maybe (pathPresent path) (return . Set.member path) built
+    let isPathBuilt path = maybe (pathPresent path) (return . Set.member path) built
         advance (outcomes, found, ready) (sid, resolved) = do
-            progress <- stepProgress ctx isCertified isPathBuilt outcomes (Map.findWithDefault [] sid (runGraph run)) sid resolved
+            progress <- stepProgress run isPathBuilt outcomes sid resolved
             case progress of
                 Waiting -> return (outcomes, found, ready)
                 Ready candidate -> return (outcomes, found, candidate : ready)
@@ -552,12 +628,12 @@ advanceRun run = do
                     recordUnscheduled ctx sid outcome
                     return (Map.insert sid outcome outcomes, found, ready)
     (outcomes, found, ready) <- foldM advance (runOutcomes run, [], []) pending
-    unless (null found) $
-        liftIO $
-            void $
-                forkIO $ do
-                    rootCertificates (map snd found)
-                    mapConcurrently_ (runAppEffects . finishCertified ctx) found
+    unless (null found) $ liftIO $ forkReporting "Certified step bookkeeping" $ do
+        liftIO $ rootCertificates (map snd found)
+        liftIO $ readMVar submitted
+        liftIO outputsBuilt
+        broadcastCertifiedSteps ctx (Map.fromList found)
+        buildCertifiedExtras ctx (map fst found)
     let finished = all (`Map.member` outcomes) (runOrder run)
         sameRun current = runFinished current == runFinished run
         record current
@@ -567,30 +643,30 @@ advanceRun run = do
     when finished $ void $ liftIO $ tryPutMVar (runFinished run) ()
     return (reverse ready)
 
-stepProgress :: App es => ReadRepoContext -> (FilePath -> FilePath -> Eff es Bool) -> (FilePath -> Eff es Bool) -> Map.Map Int StepOutcome -> [Int] -> Int -> Either String StepTarget -> Eff es Progress
-stepProgress ctx isCertified isPathBuilt outcomes deps sid resolved = do
+stepProgress :: App es => ScheduledRun -> (FilePath -> Eff es Bool) -> Map.Map Int StepOutcome -> Int -> Either String StepTarget -> Eff es Progress
+stepProgress run isPathBuilt outcomes sid resolved = do
     result <- runExceptT $ do
         target <- withExceptT evaluationRejection (liftEither resolved)
         withExceptT evaluationRejection (liftEither (validateStepTarget sid target))
         let certificate = stepTargetPath target
             buildKey = buildKeyForOutPath certificate
-        certified <- lift $ isCertified certificate (stepTargetOutput target)
+        certificateBuilt <- lift $ isPathBuilt certificate
+        outputBuilt <- if stepTargetOutput target == certificate then pure certificateBuilt else lift $ isPathBuilt (stepTargetOutput target)
         inFlight <- liftIO $ Map.member buildKey <$> readTVarIO flights
         if
-            | certified -> return (FoundCertified certificate)
+            | certificateBuilt && outputBuilt -> return (FoundCertified certificate)
             | inFlight -> return Waiting
             | not (null failedOn) -> return (Decided (NotSubmitted (Just target) (upstreamRejection failedOn)))
             | any (`Map.notMember` outcomes) deps -> return Waiting
             | otherwise -> do
-                certificateBuilt <- lift $ isPathBuilt certificate
-                outputBuilt <- lift $ isPathBuilt (stepTargetOutput target)
-                coldCheck <- withExceptT platformRejection $ if outputBuilt then checkOffloadedOutput sid (stepTargetOutput target) else checkOffloadedInputs ctx sid certifiedDeps
+                coldCheck <- withExceptT platformRejection $ if outputBuilt then checkOffloadedOutput sid (stepTargetOutput target) else checkOffloadedInputs run sid certifiedDeps
                 case (coldCheck, coldRoots) of
-                    (FilesLocal, []) -> return (Ready (StepCandidate ctx sid target certificateBuilt))
+                    (FilesLocal, []) -> return (Ready (StepCandidate (runContext run) sid target certificateBuilt))
                     (FilesLocal, _) -> return (Decided (coldRefusal target coldRoots [] Set.empty))
                     (FilesCold ownReads ownMessage, _) -> return (Decided (coldRefusal target (sid : coldRoots) [ownMessage] ownReads))
     return $ either (Decided . NotSubmitted (either (const Nothing) Just resolved)) id result
   where
+    deps = Map.findWithDefault [] sid (runGraph run)
     dependencyOutcomes = [(d, Map.lookup d outcomes) | d <- deps]
     failedOn = [(d, failure) | (d, Just outcome) <- dependencyOutcomes, Just failure <- [failureOf outcome]]
     certifiedDeps = [d | (d, Just Certified) <- dependencyOutcomes]
@@ -656,13 +732,13 @@ checkOffloadedOutput sid output = do
                             FilesCold (Set.singleton (T.pack output)) $
                                 "Certifying step " ++ show sid ++ " reads its output, which has files frozen in cold storage: " ++ fileList (Set.toList files) ++ "."
 
-checkOffloadedInputs :: App es => ReadRepoContext -> Int -> [Int] -> ExceptT String (Eff es) ColdCheck
-checkOffloadedInputs ctx sid builtInputs = do
+checkOffloadedInputs :: App es => ScheduledRun -> Int -> [Int] -> ExceptT String (Eff es) ColdCheck
+checkOffloadedInputs run sid builtInputs = do
     configured <- lift coldStorageConfigured
     if not configured
         then pure FilesLocal
         else do
-            outPaths <- mapM (getStepOutPath ctx) builtInputs
+            outPaths <- mapM inputOutput builtInputs
             inputColdFiles <- lift $ zip3 builtInputs outPaths <$> mapColdProvider coldFilesFor outPaths
             let unknown = [(input, reason) | (input, _, Left reason) <- inputColdFiles]
                 offloaded = [(input, outPath, Set.toList files) | (input, outPath, Right files) <- inputColdFiles, not (Set.null files)]
@@ -680,6 +756,9 @@ checkOffloadedInputs ctx sid builtInputs = do
                             ++ "). Run again when storage status is available."
                 | otherwise -> pure FilesLocal
   where
+    inputOutput input = case Map.lookup input (runTargets run) of
+        Just (Right target) -> pure (T.pack (stepTargetOutput target))
+        _ -> getStepOutPath (runContext run) input
     hasOrHave inputs = if length inputs == 1 then "has" else "have"
 
 fileList :: [T.Text] -> String
@@ -771,12 +850,6 @@ recordUnscheduled ctx sid outcome = case outcome of
     _ -> return ()
   where
     targetCommitText = T.pack (readCommitHash ctx)
-
-finishCertified :: App es => ReadRepoContext -> (Int, FilePath) -> Eff es ()
-finishCertified ctx (sid, certificate) = do
-    liftIO outputsBuilt
-    broadcastSingleStepForProjects sid (T.pack (readCommitHash ctx)) certificate
-    buildExtras ctx sid
 
 settleCompletedBuild :: App es => ReadRepoContext -> Int -> T.Text -> FilePath -> FilePath -> BuildKey -> [String] -> Bool -> Eff es StepOutcome
 settleCompletedBuild ctx sid commitText certDrv certificate buildKey jobIds notifyOutputs = do
@@ -900,11 +973,13 @@ defaultFailureSummary _ (PackageRef name) =
 
 registerCertificationRoots :: App es => ReadRepoContext -> Int -> FilePath -> Eff es ()
 registerCertificationRoots ctx sid certificate = do
-    rootStorePathReporting certificate
+    certificateHolds <- registerCertificate certificate
     result <- runExceptT $ getStepOutPath ctx sid
-    case result of
-        Right outPath -> rootStorePathReporting (T.unpack outPath)
-        Left _ -> return ()
+    outputHolds <- case result of
+        Right outPath
+            | T.unpack outPath /= certificate -> registerCertificate (T.unpack outPath)
+        _ -> return []
+    sendHolds (certificateHolds ++ outputHolds)
 
 rootStorePathReporting :: (Nix :> es, StoreRelease :> es, IOE :> es) => FilePath -> Eff es ()
 rootStorePathReporting path = do
@@ -913,9 +988,14 @@ rootStorePathReporting path = do
         Left err -> reportRootFailure path err
         Right () -> return ()
 
+{-# NOINLINE rootSlots #-}
+rootSlots :: QSem
+rootSlots = unsafePerformIO (newQSem 4)
+
 rootCertificates :: [FilePath] -> IO ()
 rootCertificates certificates = do
-    unheld <- mapConcurrently (runAppEffects . registerCertificate) (nub certificates)
+    let register path = bracket_ (waitQSem rootSlots) (signalQSem rootSlots) (runAppEffects (registerCertificate path))
+    unheld <- mapConcurrently register (Set.toList (Set.fromList certificates))
     runAppEffects (sendHolds (concat unheld))
 
 registerCertificate :: (Nix :> es, StoreRelease :> es, IOE :> es) => FilePath -> Eff es [FilePath]
@@ -930,16 +1010,41 @@ reportRootFailure path err = liftIO $ putStrLn $ "Could not register a GC root f
 
 buildExtras :: App es => ReadRepoContext -> Int -> Eff es ()
 buildExtras ctx eid = do
+    target <- runExceptT $ getExtrasTarget ctx eid
+    case target of
+        Right (Just extras) -> processExtras ctx Nothing eid extras
+        _ -> pure ()
+
+buildCertifiedExtras :: App es => ReadRepoContext -> [Int] -> Eff es ()
+buildCertifiedExtras ctx ids = do
+    targets <- bisectBatch evaluateExtras singleExtras ids
+    built <- validPaths (map (extrasTargetPath . snd) targets)
+    mapM_ (uncurry (processExtras ctx built)) targets
+  where
+    evaluateExtras steps = do
+        let expression = "steps: map (id: let e = steps.${id}.meta.pointy.extras or null; in if e == null then null else (" ++ extrasExpression ++ ") e) " ++ renderIdList steps
+        result <- runExceptT $ runNixEvalJsonApplyInRepo ctx expression "#pointy.steps"
+        pure $ case result >>= eitherDecodeStrict' of
+            Right targets | length targets == length steps -> Right [(sid, target) | (sid, Just target) <- zip steps targets]
+            _ -> Left ()
+    singleExtras _ sid = do
+        result <- runExceptT $ getExtrasTarget ctx sid
+        pure [(sid, target) | Right (Just target) <- [result]]
+
+processExtras :: App es => ReadRepoContext -> Maybe (Set.Set FilePath) -> Int -> ExtrasTarget -> Eff es ()
+processExtras ctx known eid target = do
     result <- runExceptT $ do
-        mTarget <- getExtrasTarget ctx eid
-        forM_ mTarget $ \target -> do
-            liftEither $ validateTarget ("extras of step " ++ show eid) (extrasTargetDrv target)
-            built <- lift $ isBuilt (extrasTargetPath target)
-            if built
-                then lift $ rootStorePathReporting (extrasTargetPath target)
-                else do
-                    requirements <- getExtrasRequirements ctx eid
-                    liftIO $ atomically $ do
+        liftEither $ validateTarget ("extras of step " ++ show eid) (extrasTargetDrv target)
+        let path = extrasTargetPath target
+        built <- lift $ maybe (pathPresent path) (pure . Set.member path) known
+        if built
+            then lift $ rootStorePathReporting path
+            else do
+                requirements <- getExtrasRequirements ctx eid
+                liftIO $ withMVar extrasStopLock $ \_ ->
+                    atomically $ do
+                        let key = buildKeyForOutPath path
+                        modifyTVar' cancelledExtras (Set.delete key)
                         modifyTVar' extrasRequests (ExtrasCandidate ctx eid target requirements :)
                         writeTVar schedulerWake True
     case result of
@@ -959,6 +1064,9 @@ data ExtrasTarget = ExtrasTarget
 instance FromJSON ExtrasTarget where
     parseJSON = withObject "ExtrasTarget" $ \o -> ExtrasTarget <$> o .: "path" <*> o .: "drv"
 
+extrasExpression :: String
+extrasExpression = "extras: { path = extras.outPath; drv = extras.drvPath; }"
+
 getExtrasTarget :: (Eval :> es) => ReadRepoContext -> Int -> ExceptT String (Eff es) (Maybe ExtrasTarget)
 getExtrasTarget ctx eid = do
     result <-
@@ -966,7 +1074,7 @@ getExtrasTarget ctx eid = do
             runExceptT $
                 runNixEvalJsonApplyInRepo
                     ctx
-                    "extras: { path = extras.outPath; drv = extras.drvPath; }"
+                    extrasExpression
                     ("#pointy.steps." ++ show eid ++ ".meta.pointy.extras")
     case result of
         Left _ -> return Nothing
@@ -1051,9 +1159,6 @@ topoOrder graph = go Set.empty [] (Map.keys graph)
         (ready, blocked) = partition (all (`Set.member` done) . depsOf) pending
         depsOf sid = Map.findWithDefault [] sid graph
 
-isBuilt :: (Nix :> es, IOE :> es) => FilePath -> Eff es Bool
-isBuilt = pathPresent
-
 stopStepSync :: App es => Int -> Maybe T.Text -> Eff es ()
 stopStepSync eid commit = do
     liftIO $ requestStop eid
@@ -1069,7 +1174,14 @@ stopStepSync eid commit = do
 
         mExtrasTarget <- getExtrasTarget ctx eid
         lift $ case mExtrasTarget of
-            Just extrasTarget -> cancel (buildKeyForOutPath (extrasTargetPath extrasTarget))
+            Just extrasTarget -> do
+                let key = buildKeyForOutPath (extrasTargetPath extrasTarget)
+                liftIO $ takeMVar extrasStopLock
+                (liftIO (atomically $ do
+                    modifyTVar' cancelledExtras (Set.insert key)
+                    modifyTVar' extrasRequests (filter ((/= key) . candidateKey))
+                    modifyTVar' submitRetries (Map.delete key)) >> cancel key)
+                    `finally` liftIO (putMVar extrasStopLock ())
             Nothing -> return ()
 
         target <- resolveStepTarget ctx eid

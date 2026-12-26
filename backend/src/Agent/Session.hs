@@ -289,18 +289,39 @@ instance FromJSON ViewedArtifact where
     parseJSON = withObject "ViewedArtifact" $ \obj ->
         ViewedArtifact <$> obj .: "stepId" <*> obj .: "commit" <*> obj .: "path"
 
+data AreaContext = AreaContext
+    { heading :: Text
+    , svgLabel :: Text
+    , classes :: [Text]
+    }
+    deriving (Show, Eq, Generic, ToJSON)
+
+instance FromJSON AreaContext where
+    parseJSON = withObject "AreaContext" $ \obj ->
+        AreaContext
+            <$> (T.take 200 <$> obj .: "heading")
+            <*> (T.take 200 <$> obj .: "svgLabel")
+            <*> (map (T.take 64) . take 8 <$> obj .: "classes")
+
 data AreaCapture = AreaCapture
     { areaCaptureOverview :: TurnImage
     , areaCaptureSelection :: TurnImage
     , areaCaptureDocumentSize :: DocumentSize
     , areaCaptureSelectionRect :: SelectionRect
     , areaCaptureArtifact :: CapturedArtifact
+    , areaCaptureContext :: Maybe AreaContext
     }
     deriving (Show, Eq)
 
 instance FromJSON AreaCapture where
     parseJSON = withObject "AreaCapture" $ \obj ->
-        AreaCapture <$> obj .: "overview" <*> obj .: "selection" <*> obj .: "documentSize" <*> obj .: "selectionRect" <*> obj .: "artifact"
+        AreaCapture
+            <$> obj .: "overview"
+            <*> obj .: "selection"
+            <*> obj .: "documentSize"
+            <*> obj .: "selectionRect"
+            <*> obj .: "artifact"
+            <*> obj .:? "context"
 
 data StoredAreaCapture = StoredAreaCapture
     { storedOverviewImage :: Int

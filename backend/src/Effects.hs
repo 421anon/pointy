@@ -85,7 +85,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime)
 import qualified Data.Vector.Unboxed as VU
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getHomeDirectory, getSymbolicLinkTarget, listDirectory, pathIsSymbolicLink, removeFile, removePathForcibly)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesPathExist, getHomeDirectory, getSymbolicLinkTarget, listDirectory, removeFile, removePathForcibly)
 import System.Exit (ExitCode)
 import System.FilePath (isRelative, takeFileName, (</>))
 import System.IO (hClose, openTempFile)
@@ -236,9 +236,10 @@ rootStorePath path = do
 
 registerStoreRoot :: (Nix :> es, StoreRelease :> es, IOE :> es) => FilePath -> Eff es (Either String Bool)
 registerStoreRoot path = do
-    wasRooted <- liftIO (storePathRooted path)
     gcRootPath <- liftIO $ gcRootPathFor path
-    result <- registerGcRoot gcRootPath path
+    wasRooted <- liftIO $ rootTargets gcRootPath path
+    liveRoot <- liftIO $ if wasRooted then doesPathExist path else pure False
+    result <- if liveRoot then pure (Right ()) else registerGcRoot gcRootPath path
     configured <- storeReleaseConfigured
     case result of
         Left err -> pure (Left err)
@@ -331,7 +332,10 @@ unrootStorePath path = do
 storePathRooted :: FilePath -> IO Bool
 storePathRooted path = do
     gcRootPath <- gcRootPathFor path
-    either (const False) id <$> try @IOException (pathIsSymbolicLink gcRootPath)
+    rootTargets gcRootPath path
+
+rootTargets :: FilePath -> FilePath -> IO Bool
+rootTargets root path = either (const False) (== path) <$> try @IOException (getSymbolicLinkTarget root)
 
 rootDerivationForJob :: (Nix :> es, IOE :> es) => String -> FilePath -> Eff es (Either String FilePath)
 rootDerivationForJob jobName drvPath = do

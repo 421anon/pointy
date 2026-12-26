@@ -1062,6 +1062,19 @@ checkRootStorePathHold home = do
     skipped <- newIORef ([] :: [FilePath])
     _ <- runEff $ runStoreReleaseTest skipped True (Right ()) (runNixRootTest roots (rootStorePath existing))
     assertEqual "an already rooted path with no outstanding hold is not held again" [] =<< readIORef skipped
+    let live = home ++ "/live-output"
+        link = rootDirectory ++ "/live-output"
+    writeFile live ""
+    createFileLink live link
+    registrations <- newIORef []
+    let register = runEff $ runStoreReleaseTest skipped True (Right ()) (runNixRootTest registrations (rootStorePath live))
+    assertEqual "an existing live root can be reused" (Right ()) =<< register
+    assertEqual "a live root is not rewritten" [] =<< readIORef registrations
+    removePathForcibly link
+    createFileLink existing link
+    _ <- register
+    assertEqual "a root pointing elsewhere is repaired" [live] =<< readIORef registrations
+    assertEqual "a repaired root is held" [live] =<< readIORef skipped
     rememberHolds [existing]
     repending <- newIORef ([] :: [FilePath])
     _ <- runEff $ runStoreReleaseTest repending True (Right ()) (runNixRootTest roots (rootStorePath existing))

@@ -4,7 +4,7 @@ module Main (main) where
 
 import Agent.Policy (renderAreaCapture)
 import Agent.Session (AgentTurn (..), AreaCapture (..), StoredAreaCapture (..))
-import Data.Aeson (decode, eitherDecode, encode)
+import Data.Aeson (decode, eitherDecode, encode, object, toJSON, (.=))
 import qualified Data.ByteString.Lazy as LBS
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime)
@@ -18,6 +18,10 @@ main = do
     check "the note names both attached images" (all (`T.isInfixOf` note) ["image 3:", "image 4:"])
     check "the note gives the document size" ("800 x 2400" `T.isInfixOf` note)
     check "the note gives the selection's position and size" ("x 40, y 300, width 400, height 200" `T.isInfixOf` note)
+    check "older captures have no selection context" (areaCaptureContext capture == Nothing)
+    let context n count size = object ["heading" .= T.replicate n "h", "svgLabel" .= T.replicate n "s", "classes" .= replicate count (T.replicate size "x")]
+    annotated <- either fail pure (eitherDecode (LBS.init requestJson <> ",\"context\":" <> encode (context 250 10 100) <> "}"))
+    check "selection context is bounded at the API boundary" ((toJSON <$> areaCaptureContext annotated) == Just (context 200 8 64))
     startedAt <- iso8601ParseM "2026-01-01T00:00:00Z" :: IO UTCTime
     let turn = baseTurn startedAt
         stored = StoredAreaCapture 1 2 (areaCaptureDocumentSize capture) (areaCaptureSelectionRect capture) (Just (areaCaptureArtifact capture))

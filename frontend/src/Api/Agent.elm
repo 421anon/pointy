@@ -167,6 +167,7 @@ encodeCapturedArea area =
                 , ( "height", Encode.int (round area.selectionRect.height) )
                 ]
           )
+        , ( "context", area.context )
         , ( "artifact", encodeCapturedArtifact area.artifact )
         ]
 

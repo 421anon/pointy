@@ -13,7 +13,7 @@ The backend commits and pushes on every user edit. It does not fetch periodicall
 - every unpinned `POST /autocomplete`;
 - a read of a commit that is missing locally;
 - a write that hits `Concurrent modification detected…`;
-- agent session creation, refresh, preparation, or confirmation, which always force-fetches.
+- agent session creation, the base refresh at the start of each turn, and changeset preparation or confirmation, which force-fetch; a session's first turn skips its fetch when it starts within 5 seconds of session creation, which just fetched.
 
 Until one of these runs, a direct push to the remote is invisible to unpinned reads. When histories diverge, the backend resolves conflicts automatically where it can.
 
@@ -47,7 +47,11 @@ If you place Pointy behind a reverse proxy, make sure this connection is allowed
 
 ## Nix evaluation
 
-User-repository expressions are evaluated by one long-lived **pure** `nix repl` session, for pinned `git+file` revisions, write snapshots, and raw file expressions. It serves one request at a time from a FIFO queue and binds each distinct installable once, reusing it for later requests. When the session has been idle, the backend reads its memory; above **2 GiB RSS** it closes the session and logs `Warning: PureRepl nix repl released at <N> MiB RSS`. The next request starts a fresh session, and a request whose session died is retried once. There is no warm-up and no configurable memory limit.
+User-repository expressions are evaluated by one long-lived **pure** `nix repl` session, for pinned `git+file` revisions, write snapshots, and raw file expressions. It serves one request at a time from a FIFO queue and binds each distinct installable once, reusing it for later requests. A request whose session died is retried once.
+
+A session is warm once it has successfully answered 8 distinct requests. At that moment the backend measures its RSS and sets its replacement threshold to twice that size. After a request leaves the session above its threshold, the backend starts a replacement in the background and warms it by replaying the session's 8 most recent distinct successful requests. The old session keeps answering until the replacement is warm, so both are resident for a while; the backend then switches over, closes the old session, and logs `PureRepl nix repl released at <N> MiB RSS to a warm replacement with a threshold of <M> MiB`. If the replacement fails to warm up, the backend logs `Warning: PureRepl nix repl kept because its replacement failed to warm up: …`, keeps the old session, and tries again after 8 more distinct successful requests. Whenever no replacement threshold is in effect—before the session is warm or while its 8-request window is incomplete after a failed replacement—a request that leaves the session above 2 GiB RSS closes it instead and logs `Warning: PureRepl nix repl released at <N> MiB RSS`; the next request starts a fresh session.
+
+Storage history scans use twelve separate sessions without warm handover: each closes above 2 GiB RSS or after 60 idle seconds, and its next request starts a fresh one.
 
 Bulk certificate work runs short-lived `nix eval` processes, with step keys evaluated in batches of 512. After every successful write the backend forks a certificate refresh at the new head; a refresh is also scheduled when a status request meets step keys that are not stored yet. Only one refresh runs at a time and the newest pending commit is queued; the journal logs `Certificate refresh for <c> skipped|failed: …`.
 

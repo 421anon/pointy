@@ -282,10 +282,11 @@ data EntryList
     | LegacyStepEntries
 
 evalProjectDefinitions :: (Eval :> es, IOE :> es) => ReadRepoContext -> ExceptT String (Eff es) Value
-evalProjectDefinitions ctx = projectsEntryValue <$> projectsEntry ctx
+evalProjectDefinitions ctx = projectsEntryValue <$> servingProjectsEntry ctx
 
 data ProjectsEntry = ProjectsEntry
     { projectsEntryValue :: Value
+    , projectsEntryFailures :: [EvaluationFailure]
     , projectsEntryDefinitions :: Either String (Map String ProjectDef)
     }
 
@@ -295,14 +296,20 @@ projectsEntry ctx@(ReadRepoContext repoPath commit) =
         withEffToIO SeqUnlift $ \unlift ->
             cachedSuccess projectsCache (repoPath, commit) (unlift (runExceptT (evaluateProjectsEntry ctx)))
 
-evaluateProjectsEntry :: (Eval :> es, IOE :> es) => ReadRepoContext -> ExceptT String (Eff es) ProjectsEntry
-evaluateProjectsEntry ctx@(ReadRepoContext repoPath commit) = do
+evaluateProjectsEntry :: (Eval :> es) => ReadRepoContext -> ExceptT String (Eff es) ProjectsEntry
+evaluateProjectsEntry ctx = do
     evaluation <- evaluateProjectDefinitions ctx
-    unless (null (projectsFailures evaluation)) $
+    let failures = projectsFailures evaluation
+        value = projectsValue evaluation
+    pure (ProjectsEntry value failures (decodeProjectDefinitions value))
+
+servingProjectsEntry :: (Eval :> es, IOE :> es) => ReadRepoContext -> ExceptT String (Eff es) ProjectsEntry
+servingProjectsEntry ctx@(ReadRepoContext repoPath commit) = do
+    entry <- projectsEntry ctx
+    unless (null (projectsEntryFailures entry)) $
         liftIO $
-            reportDegradedProjects repoPath commit (map failureMessage (projectsFailures evaluation))
-    let value = projectsValue evaluation
-    pure (ProjectsEntry value (decodeProjectDefinitions value))
+            reportDegradedProjects repoPath commit (map failureMessage (projectsEntryFailures entry))
+    pure entry
 
 {-# NOINLINE projectsCache #-}
 projectsCache :: SingleFlightCache (FilePath, String) ProjectsEntry
@@ -443,7 +450,7 @@ declaredProjectStepIds ctx pid =
             withExceptT (const ("Failed to evaluate project step ids: " ++ err)) $
                 Versioned <$> runJson ctx "#pointy" schemaVersionExpression <*> evaluatedProjectStepIds ctx pid
 
-checkRevision :: (Eval :> es) => ReadRepoContext -> ReadRepoContext -> [Int] -> ExceptT String (Eff es) ()
+checkRevision :: (Eval :> es, IOE :> es) => ReadRepoContext -> ReadRepoContext -> [Int] -> ExceptT String (Eff es) ()
 checkRevision target candidate stepIds = do
     candidateFailures <- lift (revisionFailures candidate stepIds)
     unless (null candidateFailures) $ do
@@ -515,12 +522,12 @@ staleFolder :: [Int] -> String
 staleFolder [] = "the root"
 staleFolder path = "folder " ++ intercalate " › " (map show path)
 
-revisionFailures :: (Eval :> es) => ReadRepoContext -> [Int] -> Eff es [EvaluationFailure]
+revisionFailures :: (Eval :> es, IOE :> es) => ReadRepoContext -> [Int] -> Eff es [EvaluationFailure]
 revisionFailures ctx stepIds = do
-    projects <- runExceptT (evaluateProjectDefinitions ctx)
+    projects <- runExceptT (projectsEntry ctx)
     stepFailures <- catMaybes <$> mapM (stepDefinitionFailure ctx) stepIds
     staleFailures <- staleDependencyFailures ctx
-    pure (either unevaluatedProjects projectsFailures projects ++ stepFailures ++ staleFailures)
+    pure (either unevaluatedProjects projectsEntryFailures projects ++ stepFailures ++ staleFailures)
   where
     unevaluatedProjects err = [EvaluationFailure RevisionProjects err ("Projects do not evaluate: " ++ err)]
 
@@ -536,7 +543,7 @@ stepDefinitionExpression sid =
     "pointy: if pointy.steps ? " ++ show (show sid) ++ " then pointy.steps." ++ show (show sid) ++ ".def else null"
 
 cachedProjectDefinitions :: (Eval :> es, IOE :> es) => ReadRepoContext -> ExceptT String (Eff es) (Map String ProjectDef)
-cachedProjectDefinitions ctx = projectsEntry ctx >>= either throwError pure . projectsEntryDefinitions
+cachedProjectDefinitions ctx = servingProjectsEntry ctx >>= either throwError pure . projectsEntryDefinitions
 
 evalProjectDefinition :: (RepoContext ctx, Eval :> es) => ctx -> Int -> ExceptT String (Eff es) ByteString
 evalProjectDefinition ctx pid = runNixEvalJsonApplyInRepo ctx projectDefinition (projectAttr pid)

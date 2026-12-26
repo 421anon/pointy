@@ -62,7 +62,7 @@ In the artifact viewer, choose **Ask agent**, then drag a rectangle over the pag
 
 ![An area dragged over a FastQC report in the artifact viewer, with a question typed into the field below the selection.](screenshots/light/output-file-area-question.png)
 
-The capture contains two images: the whole page with your area outlined, and the area itself at native resolution. The agent also receives the artifact's step, commit, and file path. In the chat, the capture appears as an image tile. Click it to view the selected area and the whole page, or use its link button to open the artifact in a new tab with this chat at that message. If the area is too large to send, Pointy asks you to select a smaller one.
+The capture contains two images: the whole page with your area outlined, and the area itself at native resolution. The agent also receives the artifact's step, commit, and file path, and, when the document provides them, the nearest heading above the selection, the label of an enclosing SVG, and up to eight CSS classes of the elements under the selection. In the chat, the capture appears as an image tile. Click it to view the selected area and the whole page, or use its link button to open the artifact in a new tab with this chat at that message. If the area is too large to send, Pointy asks you to select a smaller one.
 
 Area capture is offered for outputs shown as a page, not for table previews.
 

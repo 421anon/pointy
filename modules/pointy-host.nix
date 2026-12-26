@@ -212,7 +212,7 @@ in
         `slurm.realiseCommand`, which passes this URL as `nix build --store`. Null uses
         the host store.
       '';
-      example = "unix:///nix/var/nix/daemon-socket/socket?root=/var/lib/pointy-scratch-store/root&real=/var/lib/pointy-scratch-store/root/nix/store";
+      example = "unix:///nix/var/nix/daemon-socket/socket?root=/var/lib/pointy-store/root";
     };
 
     agentSandboxStore = lib.mkOption {
@@ -221,11 +221,11 @@ in
       description = ''
         Directory bound read-only at `/nix/store` inside the agent tool sandbox when
         `storeUrl` uses a rooted store, exported as `POINTY_AGENT_SANDBOX_STORE`.
-        Use a read-only union of the account store and the host `/nix/store` so both
-        account build outputs and the host's agent tool closures resolve at `/nix/store`.
+        Use a read-only union of the rooted store and the host `/nix/store` so both
+        build outputs and the host's agent tool closures resolve at `/nix/store`.
         Null binds `ROOT/nix/store`.
       '';
-      example = "/var/lib/pointy-cloud-account/sandbox-store";
+      example = "/var/lib/pointy-store/sandbox-store";
     };
 
     storageDiskPath = lib.mkOption {
@@ -268,7 +268,7 @@ in
         storage documentation, so the provider must reach its own service from the
         backend's user. Null disables cold storage.
       '';
-      example = lib.literalExpression "config.services.pointy-scratch-store.coldStorage.pointyCommand";
+      example = "/run/current-system/sw/bin/pointy-cold-storage";
     };
 
     storeReleaseCommand = lib.mkOption {
@@ -388,7 +388,7 @@ in
         type = lib.types.str;
         default = "pointy-slurm-watch";
         description = ''
-          Executable that streams account-scoped Slurm snapshots and transport heartbeats
+          Executable that streams Slurm snapshots and transport heartbeats
           as newline-delimited JSON. It must supply a fresh snapshot on every connection.
         '';
       };

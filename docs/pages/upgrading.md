@@ -22,7 +22,7 @@ Pointy expects folders with tagged `children` and a root `projects/0.nix`. Repos
 
 1. Run `nix shell .#backend -c pointy-migrate-project-tree <user-repo-worktree>` on a checkout of the branch. The tool refuses when `projects/` is missing or `projects/0.nix` already exists, and it neither commits nor pushes.
 2. Update `pointy-stdlib` to a revision that reads `children` (`353a8d1` or later) in the same commit, then push.
-3. Remove any `nix-evaluator` object from `config.json`; it is ignored because the evaluator has no warm-up or sharded cache to configure.
+3. Remove any `nix-evaluator` object from `config.json`; it is ignored because the evaluator has no configurable warm-up or sharded cache.
 
 ## NixOS modules and AI provider configuration
 

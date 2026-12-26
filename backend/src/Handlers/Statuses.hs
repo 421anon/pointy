@@ -10,6 +10,7 @@ module Handlers.Statuses (
     resolveStatusesFor,
     broadcastProjectStatus,
     broadcastSingleStepForProjects,
+    broadcastCertifiedSteps,
     broadcastFailedStepForProjects,
     broadcastKnownStepStatus,
     broadcastStatusForStepProjects,
@@ -38,6 +39,7 @@ import Control.Monad.Trans.Class (lift)
 import Data.Either (fromRight)
 import Data.Map (Map)
 import qualified Data.Map as Map
+import qualified Data.Set as Set
 import Data.Text (Text, pack, unpack)
 import EffectRunner (runAppEffects)
 import Effectful (Eff, IOE, Limit (Unlimited), Persistence (Persistent), UnliftStrategy (ConcUnlift), (:>), withEffToIO)
@@ -172,6 +174,16 @@ broadcastSingleStepForProjects sid targetCommit certificate = do
     rawStatus <- checkStatus (StepPaths certificate certificate) `catch` \(_ :: SomeException) -> pure ("not-started", Nothing)
     withStepProjects sid targetCommit $ \pid ->
         broadcastStepStatusResolved pid targetCommit sid (Just (StepPaths certificate certificate)) rawStatus
+
+broadcastCertifiedSteps :: App es => ReadRepoContext -> Map Int FilePath -> Eff es ()
+broadcastCertifiedSteps ctx certificates = do
+    membership <- runExceptT $ cachedProjectDefinitions ctx
+    case membership of
+        Left err -> liftIO $ putStrLn $ "Certified step broadcast skipped: " ++ err
+        Right projects -> liftIO $ forM_ projects $ \project -> do
+            let members = Map.restrictKeys certificates (Set.fromList (projectDefStepIds project))
+            when (not (Map.null members)) $
+                broadcastSnapshot (projectDefId project) (pack (readCommitHash ctx)) (Map.map pack members) (("success", Nothing) <$ members)
 
 broadcastFailedStepForProjects :: App es => Int -> Text -> Eff es ()
 broadcastFailedStepForProjects sid targetCommit =

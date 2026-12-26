@@ -105,6 +105,26 @@ commitHash =
     lens ".commitHash" Model.getCommitHash (\(Model m) commitHash_ -> Model { m | commitHash = commitHash_ })
 
 
+commitHashRequest : Lens ls Model Int x y
+commitHashRequest =
+    lens ".commitHashRequest" Model.getCommitHashRequest (\(Model m) request -> Model { m | commitHashRequest = request })
+
+
+workspaceRevision : Lens ls Model (Maybe String) x y
+workspaceRevision =
+    lens ".workspaceRevision" Model.getWorkspaceRevision (\(Model m) revision -> Model { m | workspaceRevision = revision })
+
+
+workspaceReloadRevision : Lens ls Model (Maybe String) x y
+workspaceReloadRevision =
+    lens ".workspaceReloadRevision" Model.getWorkspaceReloadRevision (\(Model m) revision -> Model { m | workspaceReloadRevision = revision })
+
+
+workspaceRefreshPending : Lens ls Model Bool x y
+workspaceRefreshPending =
+    lens ".workspaceRefreshPending" Model.getWorkspaceRefreshPending (\(Model m) pending -> Model { m | workspaceRefreshPending = pending })
+
+
 stepConfig : Lens ls Model (ApiData StepConfig) x y
 stepConfig =
     lens ".stepConfig" Model.getStepConfig (\(Model m) value -> Model { m | stepConfig = value })
@@ -409,6 +429,16 @@ nextClientId =
 artifactComparison : Lens ls Model (Maybe Model.ArtifactComparison) x y
 artifactComparison =
     lens ".artifactComparison" Model.getArtifactComparison (\(Model t) artifactComparison_ -> Model { t | artifactComparison = artifactComparison_ })
+
+
+artifactComparisonRequest : Lens ls Model Int x y
+artifactComparisonRequest =
+    lens ".artifactComparisonRequest" Model.getArtifactComparisonRequest (\(Model m) request -> Model { m | artifactComparisonRequest = request })
+
+
+artifactComparisonPending : Lens ls Model (Maybe Model.ArtifactComparisonRequest) x y
+artifactComparisonPending =
+    lens ".artifactComparisonPending" Model.getArtifactComparisonPending (\(Model m) pending -> Model { m | artifactComparisonPending = pending })
 
 
 folderExpanded : Lens ls { a | expanded : b } b x y

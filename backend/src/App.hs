@@ -40,8 +40,13 @@ import Handlers.Storage (deleteRevisionHandler, deleteRevisionsHandler, offloadH
 import Handlers.Store (stepArtifactStatusHandler, stepBundleHandler, stepDownloadHandler, stepExtrasHandler, stepListHandler, stepRawHandler, stepSeekHandler)
 import Handlers.Upload (uploadHandler)
 import IngestBus (awaitIngestsDrain, beginDrainingIngests)
+import Data.Aeson ((.=))
+import qualified Data.ByteString.Char8 as BC
 import Data.String (fromString)
-import Network.Wai (Application, Request, pathInfo)
+import GHC.Clock (getMonotonicTimeNSec)
+import Logging (logEvent)
+import Network.HTTP.Types (statusCode)
+import Network.Wai (Application, Middleware, Request, pathInfo, rawPathInfo, rawQueryString, requestMethod, responseStatus)
 import Network.Wai.Handler.Warp (Settings, defaultSettings, runSettings, setBeforeMainLoop, setGracefulShutdownTimeout, setHost, setInstallShutdownHandler, setPort)
 import Network.Wai.Middleware.Cors (CorsResourcePolicy (..), cors, simpleCorsResourcePolicy)
 
@@ -313,12 +318,36 @@ liftHandler (Handler action) = mapExceptT liftIO action
 serveApp :: (forall x. Eff AppEffects x -> IO x) -> (Application -> Application) -> Application
 serveApp runEffects middleware =
     middleware $
-        cors corsPolicy $
-            serveWithContext
-                (Proxy :: Proxy API)
-                (multipartOptions :. EmptyContext)
-                (hoistServer (Proxy :: Proxy API) (toHandler runEffects) server)
+        requestLogging $
+            cors corsPolicy $
+                serveWithContext
+                    (Proxy :: Proxy API)
+                    (multipartOptions :. EmptyContext)
+                    (hoistServer (Proxy :: Proxy API) (toHandler runEffects) server)
 
+requestLogging :: Middleware
+requestLogging application request respond = do
+    let method = BC.unpack (requestMethod request)
+        path = BC.unpack (rawPathInfo request)
+        query = BC.unpack (rawQueryString request)
+    logEvent
+        "http.request"
+        [ "method" .= method
+        , "path" .= path
+        , "query" .= query
+        ]
+    started <- getMonotonicTimeNSec
+    application request $ \response -> do
+        finished <- getMonotonicTimeNSec
+        logEvent
+            "http.response"
+            [ "method" .= method
+            , "path" .= path
+            , "query" .= query
+            , "status" .= statusCode (responseStatus response)
+            , "duration_ms" .= ((finished - started) `div` 1000000)
+            ]
+        respond response
 
 runServer :: (forall x. Eff AppEffects x -> IO x) -> (Application -> Application) -> String -> Int -> IO () -> IO ()
 runServer = runServerWithSettings id

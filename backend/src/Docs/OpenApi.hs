@@ -178,6 +178,16 @@ documentSizeField = Inline (mempty & type_ ?~ OpenApiObject & required .~ ["widt
 selectionRectField :: Referenced Schema
 selectionRectField = Inline (mempty & type_ ?~ OpenApiObject & required .~ ["x", "y", "width", "height"] & properties .~ fromList [("x", integerField), ("y", integerField), ("width", integerField), ("height", integerField)])
 
+areaContextField :: Referenced Schema
+areaContextField =
+    Inline $
+        mempty
+            & type_ ?~ OpenApiObject
+            & nullable ?~ True
+            & required .~ ["heading", "svgLabel", "classes"]
+            & properties .~ fromList [("heading", stringField), ("svgLabel", stringField), ("classes", arrayOf stringField)]
+            & description ?~ "Nearest heading and SVG label (up to 200 characters each) and up to eight sampled CSS classes (64 characters each)."
+
 capturedArtifactSchema :: Schema
 capturedArtifactSchema =
     mempty
@@ -206,7 +216,7 @@ instance ToSchema TurnRequest where
                 [ ("sessionId", stringField)
                 , ("prompt", stringField)
                 , ("images", arrayOf imageField)
-                , ("areaCaptures", arrayOf (Inline (mempty & type_ ?~ OpenApiObject & required .~ ["overview", "selection", "documentSize", "selectionRect", "artifact"] & properties .~ fromList [("overview", imageField), ("selection", imageField), ("documentSize", documentSizeField), ("selectionRect", selectionRectField), ("artifact", Inline capturedArtifactSchema)] & description ?~ "A selected area of the embedded document: the whole document scaled down with the area outlined in red, the area at native resolution, their sizes and position in CSS pixels, and the artifact they were captured from.")))
+                , ("areaCaptures", arrayOf (Inline (mempty & type_ ?~ OpenApiObject & required .~ ["overview", "selection", "documentSize", "selectionRect", "artifact"] & properties .~ fromList [("overview", imageField), ("selection", imageField), ("documentSize", documentSizeField), ("selectionRect", selectionRectField), ("artifact", Inline capturedArtifactSchema), ("context", areaContextField)] & description ?~ "A selected area of the embedded document: the whole document scaled down with the area outlined in red, the area at native resolution, their sizes and position in CSS pixels, and the artifact they were captured from.")))
                 , ("currentProjectId", nullableField OpenApiInteger)
                 , ("viewedArtifact", Inline (mempty & type_ ?~ OpenApiObject & nullable ?~ True & required .~ ["stepId", "commit", "path"] & properties .~ fromList [("stepId", integerField), ("commit", stringField), ("path", arrayOf stringField)]))
                 , ("autoApply", boolField)

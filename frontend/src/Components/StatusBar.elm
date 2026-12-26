@@ -1128,21 +1128,22 @@ viewStorageControl model =
         meter =
             Maybe.andThen storageMeter current
 
-        isQuota snapshot =
-            Maybe.map (.kind >> (==) Model.CapacityQuota) snapshot.capacity
-                |> Maybe.withDefault False
-
         label =
             Maybe.withDefault "Storage" <|
                 Maybe.map
                     (\snapshot ->
                         "Storage · "
                             ++ Model.formatStorageSize (warmUsedBytes snapshot)
-                            ++ (if isQuota snapshot then
-                                    " account quota used"
+                            ++ (case snapshot.capacity of
+                                    Just capacity ->
+                                        if capacity.kind == Model.CapacityQuota then
+                                            " " ++ capacity.label ++ " used"
 
-                                else
-                                    " kept by this notebook"
+                                        else
+                                            " kept by this notebook"
+
+                                    Nothing ->
+                                        " kept by this notebook"
                                )
                             ++ (Maybe.map (\capacity -> " · " ++ capacityRemainderString capacity) snapshot.capacity
                                     |> Maybe.withDefault ""
@@ -1498,7 +1499,7 @@ viewStorageHelp coldConfigured =
         ]
         (Html.p []
             [ Html.strong [] [ Html.text "Quota / Warm: " ]
-            , Html.text "Account quota counts active warm datasets, or local notebook usage on a filesystem. Row sizes count outputs beyond inputs; paths shared across steps show on each row, and \"frees\" notes what deleting that revision alone reclaims."
+            , Html.text "Quota counts the bytes the capacity provider reports, or local notebook usage on a filesystem. Row sizes count outputs beyond inputs; paths shared across steps show on each row, and \"frees\" notes what deleting that revision alone reclaims."
             ]
             :: (if coldConfigured then
                     [ Html.p []
@@ -1867,7 +1868,9 @@ viewStorageWarmTier snapshot =
                         Model.formatStorageSize shown
                             ++ " of "
                             ++ Model.formatStorageSize capacity.totalBytes
-                            ++ " account quota · "
+                            ++ " "
+                            ++ capacity.label
+                            ++ " · "
                             ++ Model.formatStorageSize capacity.availableBytes
                             ++ " left"
 
@@ -1943,7 +1946,7 @@ viewStorageCapacityBar cold capacity used =
                                 " cold"
 
                             else if capacity.kind == Model.CapacityQuota then
-                                " account quota"
+                                " " ++ capacity.label
 
                             else
                                 " kept by this notebook"
