@@ -197,7 +197,6 @@ export default {
             }));
             const assets: AdapterAsset[] = [
               ...(await collectAssets(ctx.configDir, ctx.resolvePath("screenshots"))),
-              ...(await collectAssets(ctx.configDir, ctx.resolvePath("javascripts"))),
             ];
             return {
               kind: "markdown",
@@ -205,7 +204,6 @@ export default {
               assets,
               watchPaths: [
                 ctx.resolvePath("screenshots"),
-                ctx.resolvePath("javascripts"),
               ],
             };
           },

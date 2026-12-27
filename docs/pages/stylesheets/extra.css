@@ -3,6 +3,8 @@
   --color-code-block-light: 255 255 255;
   --docs-nav-icon-color: #6e6e6e;
   --docs-nav-running-color: #c99700;
+  background-color: rgb(var(--color-background-light));
+  color-scheme: light;
 }
 
 :root.dark {
@@ -10,6 +12,17 @@
   --color-code-block-dark: 45 45 48;
   --docs-nav-icon-color: #808080;
   --docs-nav-running-color: #e2b714;
+  background-color: rgb(var(--color-background-dark));
+  color-scheme: dark;
+}
+
+@view-transition {
+  navigation: auto;
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
 }
 
 /*
@@ -180,13 +193,8 @@
   }
 }
 
-/* Screenshot theme fade */
-#sourcey img[data-theme-screenshot="true"] {
-  transition: opacity 0.15s ease-in-out;
-}
-
-#sourcey img[data-theme-screenshot="true"][data-theme-screenshot-ready="false"] {
-  opacity: 0;
+html:not(.sourcey-js) #sourcey img.doc-screenshot {
+  display: none;
 }
 
 

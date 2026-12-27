@@ -576,6 +576,12 @@ in
             extraConfig = ''
               auth_basic off;
               auth_request off;
+              if ($uri ~* \.html$) {
+                add_header Cache-Control "public, must-revalidate" always;
+              }
+              if ($uri ~* \.(css|js|woff2|png)$) {
+                add_header Cache-Control "public, max-age=31536000, immutable" always;
+              }
             '';
           };
         }
