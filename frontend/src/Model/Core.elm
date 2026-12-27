@@ -59,6 +59,31 @@ hasBuiltOutput status =
             True
 
 
+isRunnable : Status -> Bool
+isRunnable status =
+    case status of
+        StatusNotStarted ->
+            True
+
+        StatusRunning ->
+            False
+
+        StatusSuccess ->
+            False
+
+        StatusFailure _ ->
+            True
+
+        StatusInputsCold _ ->
+            True
+
+        StatusBuiltNotCertified ->
+            True
+
+        StatusCertificationFailed _ ->
+            True
+
+
 type alias RollupStatuses =
     { notStarted : Int
     , running : Int
