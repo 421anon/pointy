@@ -9,6 +9,10 @@ buildNpmPackage {
   nativeBuildInputs = [ makeWrapper ];
   installPhase = ''
     runHook preInstall
+    # Bind Sourcey's page-scoped handlers on each docs navigation.
+    client=node_modules/sourcey/dist/client
+    patch -d "$client" -p1 < navigation.patch
+    cp navigation.js "$client/"
     mkdir -p $out/lib/sourcey $out/bin
     cp -r node_modules package.json package-lock.json $out/lib/sourcey/
     makeWrapper ${nodejs}/bin/node $out/bin/sourcey \

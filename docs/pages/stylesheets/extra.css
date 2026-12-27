@@ -20,9 +20,26 @@
   navigation: auto;
 }
 
-::view-transition-old(root),
-::view-transition-new(root) {
+/* Keep the old page opaque under the incoming page, never fade to the canvas. */
+::view-transition-old(root) {
   animation: none;
+}
+
+::view-transition-new(root) {
+  animation: docs-enter 140ms ease-out;
+  mix-blend-mode: normal;
+}
+
+@keyframes docs-enter {
+  from { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-new(root) { animation: none; }
+}
+
+html {
+  scrollbar-gutter: stable;
 }
 
 /*
@@ -80,77 +97,63 @@
   width: 18px;
   height: 24px;
   display: inline-block;
-  font-family: "Material Symbols Outlined";
-  font-weight: normal;
-  font-style: normal;
-  font-size: 18px;
-  line-height: 24px;
-  letter-spacing: normal;
-  text-transform: none;
-  white-space: nowrap;
-  word-wrap: normal;
-  direction: ltr;
-  font-feature-settings: "liga";
-  -webkit-font-feature-settings: "liga";
-  -webkit-font-smoothing: antialiased;
-  font-variation-settings: "FILL" 0;
-  text-align: center;
-  color: var(--docs-nav-icon-color);
+  background-color: var(--docs-nav-icon-color);
+  mask: var(--docs-icon) center / 18px 18px no-repeat;
 }
 
 #nav .nav-link[href$="projects/"]::before,
 .mobile-nav-dialog .nav-link[href$="projects/"]::before {
-  content: "folder";
+  --docs-icon: symbol(folder);
 }
 
 #nav .nav-link[href$="organize/"]::before,
 .mobile-nav-dialog .nav-link[href$="organize/"]::before {
-  content: "drive_file_move";
+  --docs-icon: symbol(drive_file_move);
 }
 
 #nav .nav-link[href$="search/"]::before,
 .mobile-nav-dialog .nav-link[href$="search/"]::before {
-  content: "search";
+  --docs-icon: symbol(search);
 }
 
 #nav .nav-link[href$="steps/"]::before,
 .mobile-nav-dialog .nav-link[href$="steps/"]::before {
-  content: "terminal";
+  --docs-icon: symbol(terminal);
 }
 
 #nav .nav-link[href$="outputs/"]::before,
 .mobile-nav-dialog .nav-link[href$="outputs/"]::before {
-  content: "folder_open";
+  --docs-icon: symbol(folder_open);
 }
 
 #nav .nav-link[href$="storage-panel/"]::before,
 .mobile-nav-dialog .nav-link[href$="storage-panel/"]::before {
-  content: "hard_drive";
+  --docs-icon: symbol(hard_drive);
 }
 
 #nav .nav-link[href$="reviews/"]::before,
 .mobile-nav-dialog .nav-link[href$="reviews/"]::before {
-  content: "fact_check";
+  --docs-icon: symbol(fact_check);
 }
 
 #nav .nav-link[href$="sharing/"]::before,
 .mobile-nav-dialog .nav-link[href$="sharing/"]::before {
-  content: "share";
+  --docs-icon: symbol(share);
 }
 
 #nav .nav-link[href$="agent/"]::before,
 .mobile-nav-dialog .nav-link[href$="agent/"]::before {
-  content: "smart_toy";
+  --docs-icon: symbol(smart_toy);
 }
 
 #nav .nav-link[href$="changesets/"]::before,
 .mobile-nav-dialog .nav-link[href$="changesets/"]::before {
-  content: "difference";
+  --docs-icon: symbol(difference);
 }
 
 #nav .nav-link[href$="chats/"]::before,
 .mobile-nav-dialog .nav-link[href$="chats/"]::before {
-  content: "history";
+  --docs-icon: symbol(history);
 }
 
 #nav .nav-link[href$="execution/"]::before,
@@ -163,8 +166,14 @@
   border-radius: 50%;
   background: var(--docs-nav-running-color);
   box-shadow: none;
-  animation: docs-nav-pulse-running 1.5s ease-in-out infinite;
-  font-size: 0;
+  mask: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  #nav .nav-link[href$="execution/"]::before,
+  .mobile-nav-dialog .nav-link[href$="execution/"]::before {
+    animation: docs-nav-pulse-running 1.5s ease-in-out infinite;
+  }
 }
 
 :root.dark #nav .nav-link[href$="execution/"]::before,

@@ -1,0 +1,95 @@
+--- a/index.js
++++ b/index.js
+@@ -2,5 +2,4 @@
+ import "../themes/default/main.css";
+-import "./sidebar.js";
+-import "./scroll-tracker.js";
++import "./navigation.js";
+ import "./tabs.js";
+ import "./theme-toggle.js";
+--- a/sidebar.js
++++ b/sidebar.js
+@@ -3,7 +3,7 @@
+ // Opens as a modal dialog with backdrop. Closes on:
+ // backdrop click, nav link click, Escape (native dialog behavior).
+ // Dropdown toggles list visibility for tab selection.
+-(function () {
++export function initSidebar(previous) {
+   function storageGet(key) {
+     try {
+       return window.sessionStorage.getItem(key);
+@@ -161,7 +161,11 @@
+ 
+     var key = sidebarStorageKey(scroller, nav);
+-    var restored = restoreSidebarScroll(scroller, key);
+-    if (!restored) revealActiveSidebarLink(nav);
++    if (previous && previous.tab === scroller.dataset.sourceySidebarTab) {
++      storageRemove(key);
++      scroller.scrollTop = previous.top;
++    } else if (!restoreSidebarScroll(scroller, key)) {
++      revealActiveSidebarLink(nav);
++    }
+ 
+     nav.addEventListener('click', function (e) {
+       var link = e.target.closest('a[href]');
+@@ -235,9 +239,5 @@
+     });
+   }
+ 
+-  if ('requestIdleCallback' in window) {
+-    window.requestIdleCallback(init, { timeout: 250 });
+-  } else {
+-    window.addEventListener('load', init, { once: true });
+-  }
+-})();
++  init();
++}
+--- a/scroll-tracker.js
++++ b/scroll-tracker.js
+@@ -3,7 +3,7 @@
+ // Observes [data-traverse-target] section anchors and toggles .active
+ // on the matching #nav fragment link. All visual styling is in sourcey.css;
+ // this file only manages the class.
+-(function () {
++export function initScrollTracker(signal) {
+   function init() {
+     var navbar = document.getElementById('navbar');
+     var navLinks = document.querySelectorAll('#nav .nav-link, #nav .nav-group-link');
+@@ -170,7 +170,7 @@
+           ticking = false;
+         });
+       }
+-    }, { passive: true });
++    }, { passive: true, signal });
+ 
+     // Activate on initial load based on URL hash or scroll position.
+     // Always use JS scroll to override the browser's native hash scroll,
+@@ -180,7 +180,7 @@
+     if (hash && document.getElementById(hash)) {
+       activate(hash);
+       // Defer to next frame so browser's native hash scroll completes first
+-      requestAnimationFrame(function () { scrollToId(hash, 'instant'); });
++      requestAnimationFrame(function () { if (!signal.aborted) scrollToId(hash, 'instant'); });
+     } else {
+       onScroll();
+     }
+@@ -192,16 +192,8 @@
+         activate(id, true);
+         scrollToId(id, 'smooth');
+       }
+-    });
++    }, { signal });
+   }
+ 
+-  var target = window.location.hash.slice(1)
+-    || new URLSearchParams(window.location.search).get('target');
+-  if (target) {
+-    requestAnimationFrame(init);
+-  } else if ('requestIdleCallback' in window) {
+-    window.requestIdleCallback(init, { timeout: 250 });
+-  } else {
+-    window.addEventListener('load', init, { once: true });
+-  }
+-})();
++  init();
++}

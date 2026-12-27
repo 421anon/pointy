@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
 const siteDir = resolve(process.argv[2]);
@@ -47,21 +47,23 @@ async function htmlFiles(dir) {
   return files;
 }
 
-const sourceyCssHash = await digest(join(siteDir, "sourcey.css"));
-const sourceyJsHash = await digest(join(siteDir, "sourcey.js"));
-
 const fontFaces = [];
+const preloadFonts = [];
 for (const font of firaFonts) {
   const hash = await digest(join(siteDir, "fonts", font.output));
+  const url = `fonts/${font.output}?v=${hash}`;
+  if (font.style === "normal" && ["400", "700"].includes(font.weight)) {
+    preloadFonts.push(url);
+  }
   fontFaces.push(
-    `@font-face{font-family:"Fira Sans";font-style:${font.style};font-weight:${font.weight};font-display:swap;src:url("__PREFIX__fonts/${font.output}?v=${hash}") format("woff2")}`,
+    `@font-face{font-family:"Fira Sans";font-style:${font.style};font-weight:${font.weight};font-display:swap;src:url("${url}") format("woff2")}`,
   );
 }
-const materialFontHash = await digest(join(siteDir, "fonts", "material-symbols-outlined.woff2"));
-fontFaces.push(
-  `@font-face{font-family:"Material Symbols Outlined";font-style:normal;font-weight:100 700;font-display:block;src:url("__PREFIX__fonts/material-symbols-outlined.woff2?v=${materialFontHash}") format("woff2")}`,
-);
-const fontStyle = `${fontFaces.join("")}\nhtml{background-color:rgb(250 250 250);color-scheme:light}html.dark{background-color:rgb(30 30 30);color-scheme:dark}\n`;
+const css = join(siteDir, "sourcey.css");
+await appendFile(css, `\n${fontFaces.join("")}\n`);
+const sourceyCssHash = await digest(css);
+const sourceyJsHash = await digest(join(siteDir, "sourcey.js"));
+const themeStyle = "html{background-color:rgb(250 250 250);color-scheme:light}html.dark{background-color:rgb(30 30 30);color-scheme:dark}";
 
 const speculationRules = `<script type="speculationrules">${JSON.stringify({
   prefetch: [
@@ -104,7 +106,13 @@ async function screenshotInfo(src, alt, htmlFile) {
   };
 }
 
-for (const htmlFile of await htmlFiles(siteDir)) {
+const files = await htmlFiles(siteDir);
+const routes = files
+  .filter((file) => file.endsWith("/index.html"))
+  .map((file) => relative(siteDir, dirname(file)) || ".")
+  .join(" ");
+
+for (const htmlFile of files) {
   let html = await readFile(htmlFile, "utf8");
   const relativeDir = relative(siteDir, dirname(htmlFile));
   const depth = relativeDir === "" ? 0 : relativeDir.split(sep).length;
@@ -118,22 +126,18 @@ for (const htmlFile of await htmlFiles(siteDir)) {
     /<link rel="stylesheet" href="https:\/\/fonts\.googleapis\.com\/[^"]*"[^>]*>/g,
     "",
   );
-  html = html.replace(
-    /<link rel="stylesheet" href="(?:\.\.\/)?stylesheets\/material-symbols\.css"\s*\/?>/g,
-    "",
-  );
-  html = html.replace(
-    /<script src="(?:\.\.\/)?javascripts\/theme-screenshots\.js" defer><\/script>/g,
-    "",
-  );
-
+  // Sourcey emits code-language icons only on the pages that use them.
+  html = html.replace("<style>#sourcey .lang-icon", "<style data-page>#sourcey .lang-icon");
+  const fonts = preloadFonts.map((url) =>
+    `<link rel="preload" as="font" type="font/woff2" crossorigin href="${prefix}${url}"/>`
+  ).join("");
   html = html.replace(
     /(href="(?:\.\.\/)?sourcey\.css)"/g,
     `$1?v=${sourceyCssHash}"`,
   );
   html = html.replace(
     /(src="(?:\.\.\/)?sourcey\.js)"/g,
-    `$1?v=${sourceyJsHash}"`,
+    `$1?v=${sourceyJsHash}" data-pages="${routes}" data-build="${sourceyJsHash}-${sourceyCssHash}"`,
   );
 
   const matches = [...html.matchAll(screenshotPattern)];
@@ -160,13 +164,12 @@ for (const htmlFile of await htmlFiles(siteDir)) {
   html = html.replace(
     /(<meta charset="utf-8"\s*\/?>)/,
     (match) =>
-      `${match}<style>${fontStyle.replaceAll("__PREFIX__", prefix)}</style><script>(function(){var r=document.documentElement;r.classList.add("sourcey-js");var d=localStorage.getItem("sourcey-theme")==="dark";if(d)r.classList.add("dark");r.style.colorScheme=d?"dark":"light"})()</script>${preload}`,
+      `${match}<style>${themeStyle}</style><script>(function(){var r=document.documentElement;r.classList.add("sourcey-js");var d=localStorage.getItem("sourcey-theme")==="dark";if(d)r.classList.add("dark");r.style.colorScheme=d?"dark":"light"})()</script>${fonts}${preload}`,
   );
 
   html = html.replace(
     /<\/body>/,
-    (match) =>
-      `<script>(function(){function s(){var d=document.documentElement.classList.contains("dark");document.querySelectorAll("img.doc-screenshot").forEach(function(i){var n=d?i.dataset.darkSrc:i.dataset.lightSrc;if(i.getAttribute("src")!==n)i.src=n})}new MutationObserver(s).observe(document.documentElement,{attributes:true,attributeFilter:["class"]})})()</script>${speculationRules}${match}`,
+    (match) => `${speculationRules}${match}`,
   );
 
   await writeFile(htmlFile, html);

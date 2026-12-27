@@ -25,11 +25,11 @@ stdenv.mkDerivation {
     cp -r ${screenshots} pages/screenshots
     node check-docs.mjs pages --screenshots-dir pages/screenshots
     cp ${openapi-json} pages/openapi.json
+    python nav-icons.py "${materialSymbolsFont}" pages/stylesheets/extra.css
     sourcey build --config pages --output site --quiet
     cp ${openapi-json} site/openapi.json
 
     mkdir -p site/fonts
-    cp "${materialSymbolsFont}" site/fonts/material-symbols-outlined.woff2
     ${lib.concatMapStringsSep "\n" (font: ''
       ${python}/bin/pyftsubset "${fira-sans}/share/fonts/opentype/${font.source}" \
         --output-file="site/fonts/${font.name}" \
