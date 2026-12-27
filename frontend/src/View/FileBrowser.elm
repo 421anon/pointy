@@ -743,7 +743,7 @@ viewDirectoryItemWithPath model specName mRecordId mDirCtx isLocked directoryPat
                                     _ ->
                                         Html.nothing
 
-                              else if isHtml && not file.seekable then
+                              else if isHtml then
                                 let
                                     mHtmlSrc =
                                         case mDirCtx of

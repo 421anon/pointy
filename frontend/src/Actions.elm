@@ -3194,7 +3194,7 @@ toggleOutputEntryNow recordId mOpen path =
                                                 )
                                             )
                             in
-                            if file_.seekable then
+                            if file_.seekable && not (shouldSkipFileContents file_) then
                                 Flow.forAll route <|
                                     \route_ ->
                                         let
@@ -3530,7 +3530,7 @@ toggleSrcEntry recordId mOpen path =
         fileAction =
             Flow.forAll (srcFilesItemAtPath recordId path << file)
                 (\file_ ->
-                    if file_.seekable then
+                    if file_.seekable && not (shouldSkipFileContents file_) then
                         Flow.forAll route <|
                             \route_ ->
                                 let
