@@ -439,11 +439,8 @@ viewRunRevisionButton stepId ( step, entry ) =
                 Loading _ ->
                     False
 
-                Success Model.StatusSuccess ->
-                    False
-
-                Success Model.StatusRunning ->
-                    False
+                Success currentStatus ->
+                    Model.isRunnable currentStatus
 
                 _ ->
                     True

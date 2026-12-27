@@ -11,6 +11,7 @@ import Html exposing (Html)
 import Html.Attributes exposing (alt, attribute, class, src, title, type_)
 import Html.Events as Events
 import List.Extra as List
+import Maybe.Extra as Maybe
 import Model.Core as Model exposing (Model)
 import Model.Lenses as Lenses
 import Model.Shadow exposing (StepConfig)
@@ -165,15 +166,10 @@ mentionRunAction stepConfig stepId { step } =
                     spec =
                         Specs.steps step.type_ entry
                 in
-                case TableSpec.getStatus spec step |> ApiData.toMaybe of
-                    Just Model.StatusSuccess ->
-                        Nothing
-
-                    Just _ ->
-                        Just (Actions.runStep spec stepId)
-
-                    Nothing ->
-                        Nothing
+                TableSpec.getStatus spec step
+                    |> ApiData.toMaybe
+                    |> Maybe.filter Model.isRunnable
+                    |> Maybe.map (\_ -> Actions.runStep spec stepId)
             )
 
 

@@ -1601,11 +1601,8 @@ viewRunStop spec stopping record =
                         Loading _ ->
                             False
 
-                        Success StatusSuccess ->
-                            False
-
-                        Success StatusRunning ->
-                            False
+                        Success currentStatus ->
+                            Model.isRunnable currentStatus
 
                         _ ->
                             True
