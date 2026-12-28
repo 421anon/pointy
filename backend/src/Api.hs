@@ -12,6 +12,8 @@ import Data.Text (Text)
 import Handlers.Agent (ApplyRequest, AutoApplyRequest, RenameSessionRequest, SessionRequest, TurnRequest)
 import Handlers.Autocomplete (AutocompleteRequest)
 import ColdProvider (ColdStatus)
+import Handlers.History (HistoryView)
+import Handlers.RevisionRestore (RestoreRequest)
 import Handlers.Settings (SettingsDocument)
 import Handlers.TokenAuth (SessionRedirect, TokenLoginForm, TokenSession)
 import ProjectTree (ProjectFields, TreeOp)
@@ -131,6 +133,25 @@ type StepLog =
         :> ReqId
         :> QueryParam "commit" Text
         :> Get '[JSON] StepLogView
+
+type StepHistory =
+    "step-history"
+        :> ( Description "Lists a step's changes through the branch tip, including edits without a build. With a commit, also marks the step's version at that commit as viewing. Output availability is for this notebook now."
+                :> ReqId
+                :> QueryParam "commit" Text
+                :> Get '[JSON] HistoryView
+                :<|> "diff"
+                    :> Description "Shows the Git diff from commit to base for the step definition and source files only."
+                    :> ReqId
+                    :> QueryParam' '[Required, Strict] "commit" Text
+                    :> QueryParam' '[Required, Strict] "base" Text
+                    :> Get '[PlainText] Text
+                :<|> "restore"
+                    :> Description "Restores the selected step definition and source files to the current branch. Refuses a stale base or a reviewed step."
+                    :> ReqId
+                    :> ReqBody '[JSON] RestoreRequest
+                    :> Post '[JSON] NoContent
+           )
 
 type StepInputsCold =
     "step-inputs"
@@ -662,6 +683,7 @@ type API =
         :<|> RunStep
         :<|> StopStep
         :<|> StepLog
+        :<|> StepHistory
         :<|> StepInputsCold
         :<|> OnloadStepInputs
         :<|> Upload

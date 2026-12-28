@@ -47,7 +47,8 @@ import BuildRunner (BuildKey (..), JobComment (..), buildKeyForOutPath, encodeJo
 import StepEvaluations (CachedStep (..), EvaluationRecord, RevisionKind (..), StepEvaluations, decodeEvaluationLog, emptyStepEvaluations, encodeEvaluationRecords, evaluateKeyedSteps, recordEvaluation, stepAtCommit, stepRevisionRoots)
 import StorageBus (ColdRecheck (..), OffloadState (..), StorageBlocker (..), StorageCapacity (..), StorageRevision (..), coldStatusPathsToCheck, deletionRefusals, knownColdCapacity, knownColdDatasets, knownColdStatuses, parseStorageCapacity, recordColdStatus, revisionMovable, trackPaths)
 import StorageGraph (PathInfo (..), RevisionAccount (..), StoreAccounting (..), accountStore)
-import StorageHistory (ColdSummary (..), RevisionSeed (..), parseHistory, revisionsFromHistory, summarizeCold)
+import RevisionIndex (parseHistory)
+import StorageHistory (ColdSummary (..), RevisionSeed (..), revisionsFromHistory, summarizeCold)
 import StorageReclaim (keptOutputMessage, pendingReclaims, reclaimPending, scheduleReclaims)
 
 main :: IO ()
@@ -75,6 +76,7 @@ main = withSystemTempDirectory "storage-center-test" $ \home -> do
     checkReclaim home
     checkLiveOutputs
     checkRevisionRoots
+    checkLargeStepIds
     checkUploadPreservation
     checkRevisionMovable
     checkCapacity
@@ -883,6 +885,19 @@ checkRevisionRoots = do
         )
         (stepRevisionRoots 1 evaluations)
     assertEqual "a step's output is found at the commit that recorded it" (Just "/nix/store/c2") (cachedStepCertificate =<< stepAtCommit (commit 2) 1 evaluations)
+
+checkLargeStepIds :: IO ()
+checkLargeStepIds = do
+    let large = 4294967297
+        smallStep = CachedStep "Small" (Just "/nix/store/small") Derived (Just "/nix/store/small-cert") Nothing
+        largeStep = CachedStep "Large" (Just "/nix/store/large") Derived (Just "/nix/store/large-cert") Nothing
+        (evaluations, records) = recordEvaluation (commit 1) (Map.fromList [(1, smallStep), (large, largeStep)]) emptyStepEvaluations
+    assertEqual "a large step id does not alias a smaller one" (Just smallStep) (stepAtCommit (commit 1) 1 evaluations)
+    assertEqual "an id outside the cache range cannot resolve a different step" Nothing (stepAtCommit (commit 1) large evaluations)
+    assertEqual "a large id cannot select a different step's GC roots" Map.empty (stepRevisionRoots large evaluations)
+    let (decoded, _) = decodeEvaluationLog (encodeEvaluationRecords records)
+    assertEqual "saved large step ids do not alias a smaller one" (Just smallStep) (stepAtCommit (commit 1) 1 decoded)
+    assertEqual "saved large step ids are not narrowed onto another id" Nothing (stepAtCommit (commit 1) large decoded)
 
 checkUploadPreservation :: IO ()
 checkUploadPreservation = do

@@ -28,6 +28,7 @@ import Route
 import Set
 import Time
 import Time.Distance
+import View.GitDiff as GitDiff
 import View.Icons
 import View.Lib exposing (boolText, formatUtcMinute)
 
@@ -1987,13 +1988,13 @@ viewChangesetBox actions changeset =
     Html.div [ class "agent-panel__changeset", class stateClass ]
         ([ Html.div [ class "agent-panel__changeset-header" ]
             [ Html.h4 [] [ Html.text "Changeset" ]
-            , Html.Lazy.lazy viewChangesetTotals diff
+            , Html.Lazy.lazy GitDiff.viewTotals diff
             , Html.span [ class "agent-panel__changeset-status" ] [ Html.text statusLabel ]
             ]
          , Html.viewIf (not (String.isEmpty changeset.description))
             (Html.p [ class "agent-panel__changeset-description" ] (viewChangesetDescription changeset.description))
          , Html.viewIf (not (String.isEmpty diff))
-            (Html.Lazy.lazy viewChangesetDiff diff)
+            (Html.Lazy.lazy GitDiff.view diff)
          ]
             ++ actions
         )
@@ -2013,120 +2014,6 @@ viewChangesetDescription description =
 
         _ ->
             [ Html.text description ]
-
-
-type alias ChangesetFile =
-    { path : String
-    , status : String
-    , added : Int
-    , removed : Int
-    , lines : List String
-    }
-
-
-changesetFiles : String -> List ChangesetFile
-changesetFiles diff =
-    String.split "\ndiff --git " ("\n" ++ diff)
-        |> List.drop 1
-        |> List.map changesetFile
-
-
-viewChangesetTotals : String -> Html msg
-viewChangesetTotals diff =
-    case changesetFiles diff of
-        [] ->
-            Html.nothing
-
-        files ->
-            viewChangesetCount (List.sum (List.map .added files)) (List.sum (List.map .removed files))
-
-
-viewChangesetDiff : String -> Html msg
-viewChangesetDiff diff =
-    Html.div [ class "agent-panel__changeset-diff" ]
-        (case changesetFiles diff of
-            [] ->
-                [ Html.text diff ]
-
-            files ->
-                List.map viewChangesetFile files
-        )
-
-
-changesetFile : String -> ChangesetFile
-changesetFile chunk =
-    let
-        lines =
-            String.lines chunk
-
-        header =
-            Maybe.withDefault "" (List.head lines)
-
-        hunks =
-            List.dropWhile (not << String.startsWith "@@") lines
-
-        count prefix =
-            List.length (List.filter (String.startsWith prefix) hunks)
-    in
-    { path = Maybe.withDefault header (List.last (String.split " b/" header))
-    , status =
-        if String.contains "\nnew file mode" chunk then
-            "new"
-
-        else if String.contains "\ndeleted file mode" chunk then
-            "deleted"
-
-        else if String.contains "\nrename to " chunk then
-            "renamed"
-
-        else
-            ""
-    , added = count "+"
-    , removed = count "-"
-    , lines = hunks
-    }
-
-
-viewChangesetFile : ChangesetFile -> Html msg
-viewChangesetFile file =
-    Html.details [ class "agent-panel__changeset-file", attribute "open" "" ]
-        (Html.summary []
-            [ Html.text file.path
-            , Html.viewIf (not (String.isEmpty file.status))
-                (Html.span [ class "agent-panel__changeset-tag" ] [ Html.text file.status ])
-            , viewChangesetCount file.added file.removed
-            ]
-            :: List.map viewChangesetLine file.lines
-        )
-
-
-viewChangesetCount : Int -> Int -> Html msg
-viewChangesetCount added removed =
-    Html.span [ class "agent-panel__changeset-count" ]
-        [ Html.span [ class "is-added" ] [ Html.text ("+" ++ String.fromInt added) ]
-        , Html.span [ class "is-removed" ] [ Html.text ("-" ++ String.fromInt removed) ]
-        ]
-
-
-viewChangesetLine : String -> Html msg
-viewChangesetLine line =
-    Html.span [ class (changesetLineClass line) ] [ Html.text line ]
-
-
-changesetLineClass : String -> String
-changesetLineClass line =
-    case String.left 1 line of
-        "@" ->
-            "is-hunk"
-
-        "+" ->
-            "is-added"
-
-        "-" ->
-            "is-removed"
-
-        _ ->
-            ""
 
 
 shortSha : String -> String

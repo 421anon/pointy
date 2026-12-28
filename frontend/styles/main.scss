@@ -2,6 +2,7 @@
 @use "mixins";
 @use "components/select";
 @use "components/agent-panel";
+@use "components/git-diff";
 @use "components/tex-math";
 
 * {
@@ -2293,7 +2294,8 @@ $delimited-grid-row-height: 28px;
   cursor: help;
 }
 
-a.step-review-revision {
+a.step-review-revision,
+button.step-review-revision {
   cursor: pointer;
 
   &:hover,
@@ -2301,8 +2303,7 @@ a.step-review-revision {
     color: var(--state-info);
   }
 
-  &:hover .step-review-revision-hash,
-  &:focus-visible .step-review-revision-hash {
+  .step-review-revision-hash {
     text-decoration-style: solid;
   }
 }
@@ -6078,6 +6079,21 @@ a.storage-panel__step-id:focus-visible {
   opacity: 0.6;
 }
 
+.storage-panel__meta-link {
+  @include mixins.button-base;
+  padding: 0;
+  color: inherit;
+  background: none;
+  border: none;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+
+  &:hover,
+  &:focus-visible {
+    color: var(--state-info);
+  }
+}
+
 .storage-panel__meta-in-use {
   color: var(--state-info);
   font-weight: 600;
@@ -6426,4 +6442,78 @@ a.storage-panel__step-id:focus-visible {
 .storage-delete-dialog__tree.directory-view {
   padding: var(--spacing-sm);
   background: transparent;
+}
+
+.step-history {
+  --line-color: var(--history-line);
+  margin: 0;
+  margin-block: var(--spacing-xs);
+  padding: 0;
+  width: min(44rem, calc(100vw - 2 * var(--spacing-md)));
+  max-height: min(70vh, 40rem);
+  color: var(--text-primary);
+  background: var(--history-bg);
+  border: 1px solid var(--color-gray-500);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-elevated);
+  overflow: hidden;
+}
+
+.step-history:popover-open {
+  display: flex;
+  flex-direction: column;
+  position: fixed;
+  position-area: bottom span-left;
+  position-try-fallbacks: top span-left, bottom span-right, top span-right;
+}
+
+.step-history__content {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.step-history .storage-panel__header-actions {
+  margin-inline-start: auto;
+}
+
+.step-history__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.storage-panel__row.step-history__row {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+
+  &:has(+ .step-history__diff) {
+    border-block-end: none;
+  }
+
+  .storage-panel__name-row {
+    flex-wrap: nowrap;
+  }
+}
+
+.step-history__subject {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.storage-panel__rev-action.step-history__action--active {
+  color: var(--state-info);
+  background: var(--state-info-outline);
+  opacity: 1;
+}
+
+.step-history__diff {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-xs);
+  padding: 0 var(--spacing-md) var(--spacing-sm);
+  border-block-end: 1px solid var(--line-color);
 }

@@ -32,6 +32,8 @@ Each step row shows its total local bytes, cold bytes (when cold storage is enab
 
 When Pointy opens a large repository for the first time, it scans Git history in the background and shows scan progress at the top of the panel.
 
+Choose **History** under a step's name to open [Step history](steps.md#step-history), including for a removed step that still has stored outputs. Storage counts distinct outputs; History shows changes to the step, including edits that produced the same output or have no output left. Deleting a stored output does not erase the Git history.
+
 ## Freezing, rewarming, and deleting outputs
 
 Each row's actions are visible at muted contrast and brighten on hover or focus; they stay visible on touch screens. Use them to:

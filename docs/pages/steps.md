@@ -88,6 +88,19 @@ A yellow border marks a field you have changed but not yet saved. Check these hi
 
 Use **Note** to explain a decision, record a caveat, or leave a link for a colleague. The note stays with the step wherever it appears.
 
+## Step history
+
+Choose **History** on a saved step, or **History** under a step in [Storage](storage-panel.md). You can inspect a step even if it has never run. Each row shows one version: its commit, commit message, when it was saved and what kind of change it was: **Added**, **Edited**, **Input changed**, **Output changed** or **Deleted**. Hover the change to see what was edited (settings, source files, or both); hover the time for the author. **Settings** covers the saved step record, including its name, note, parameters, script and selected inputs. **Source files** refers to the files under Source Files. The dot at the start of the row shows whether that version's output is available now, as in the folder view.
+
+A changed output is not the same as someone running the step. For example, changing the data fed to a plot gives the plot a new output without changing the plot's settings; History calls that **Input changed**. A change to a shared template or package can give **Output changed** without a direct edit. If you undo a change, both edits remain in History, even when the first and last versions share an output.
+
+- The commit opens the step in its folder at that version, [read-only](sharing.md#read-only-views). History there still lists every version, marking the one you are viewing with **Viewing** and the latest with **Current**.
+- **View diff** shows changes to settings and source files from that version to the current version. An empty diff can still mean a different output because an input changed.
+- **Run this version** uses the selected commit, including the inputs and templates from that commit. It does not roll back the notebook. **Rewarm** requests a frozen output when cold storage is configured.
+- **Restore this version** asks for confirmation, then replaces just this step's settings and source files in a **new commit** on the current branch. Files added since that version are removed. It does not restore other steps, folder links, reviews, uploaded data or built outputs. Remove the current review before restoring a reviewed step. If the branch changes, refresh History and check the diff again before confirming.
+
+Availability describes the output **now**. A gray dot does not distinguish an output that was never built from one that was deleted. **Refresh** checks again and picks up results of the background scan. Opening History and viewing diffs do not build, retain or rewarm outputs.
+
 ## Working with folders
 
 A step can sit in several folders at once. Removing, hiding, moving, and reordering steps are folder operations: see [Removing and deleting](organize.md#removing-and-deleting), [Hidden items](organize.md#hidden-items), and [Moving, linking, and reordering](organize.md#moving-linking-and-reordering). To jump to a step anywhere in the instance, use [Searching for a step](search.md#searching-for-a-step).

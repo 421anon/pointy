@@ -22,6 +22,8 @@ Your colleague sees the same saved inputs, parameters, and files, with any selec
 
 A [share link](#share-links) opens a folder at a fixed commit; its URL carries `?commit=`. In such a view you can still browse folders, sort and group the listing, show hidden items, search for steps, read the rollups, and copy share links for built steps and their files. **Run**, **Stop**, and the review controls keep working.
 
+[Step history](steps.md#step-history) shows every change to the step, including those made after the shared commit, and marks the shared version as **Viewing**. You can compare versions or open another commit. Return to the current branch to restore a version.
+
 The shared commit pins the folders and steps, not the instance configuration. [Settings](settings.md) still opens the current settings for everyone on the instance.
 
 Editing, uploading, and organizing are disabled: there are no checkboxes or action bar, no **New** menu, **Link existing**, **Unhide all**, or clipboard controls, no dragging, no **Edit project**, and no inline rename. Step rows offer **Inspect Parameters** instead of **Edit**; folder rows offer neither.

@@ -36,7 +36,7 @@ CORS is route-specific, not a general permission to build a cross-origin client:
 
 - `/events` permits only `http://localhost:3000`, with credentials.
 - `/agent/*`, `/step-files/cold`, `/step-files/onload`, and many ordinary resource routes allow any origin, without a credentialed cross-origin policy.
-- Review routes, `/project-status`, `/notices`, `/projects/batch`, `/project-rollup`, `/step-review-diff`, `/step-comparison`, `/step-inputs/*`, `/storage*`, `/src-files/seek`, `/step-search`, `/rdf/artifact`, and the `/token-*` routes have no explicit CORS policy in the current backend.
+- Review routes, `/project-status`, `/notices`, `/projects/batch`, `/project-rollup`, `/step-review-diff`, `/step-comparison`, `/step-history*`, `/step-inputs/*`, `/storage*`, `/src-files/seek`, `/step-search`, `/rdf/artifact`, and the `/token-*` routes have no explicit CORS policy in the current backend.
 
 The ordinary policies allow `Content-Type`; the stream and agent policies also allow `Last-Event-ID`. None of them provides a general cross-origin `Authorization` header policy. CORS does not protect the backend from non-browser callers. See [Hosting](admin.md#setting-up-a-host) before exposing an instance.
 
@@ -134,6 +134,25 @@ Important distinctions:
 - Status codes differ by route: `POST /projects` and `POST /step` map every transaction failure, including push conflicts, to **400**; `PATCH /projects` maps every failure to **500**; `/projects/batch` and `PATCH /step` use **409** for transaction failures, and `PATCH /step` adds 400 for invalid JSON or a bad download URL and 500 for step-config decode errors.
 
 Inputs from other steps are JSON objects such as `{ "step": 42 }`; several inputs are an array of those objects. Download steps take `args.url`, while the backend supplies the recorded file hash and download time in `args.downloaded` (`url`, `hash`, `downloadedAt`). Uploads use a separate multipart request. Do not treat generated download details or review annotations as ordinary editable form fields.
+
+## Step history
+
+Use a nonnegative step `id` and full 40-character hexadecimal Git commit IDs. These routes work on standalone and Cloud installations. History and diff reads neither retain outputs nor trigger builds or rewarms.
+
+`GET /step-history?id=42` returns `{ "head": "…", "scanning": false, "revisions": [ … ] }`. `head` is always the current branch tip. Add `&commit=…` when you are viewing an older commit: the history then also includes that commit's ancestors and marks the step's version there as `viewing`. Revisions are newest first, including reachable side branches. Each commit is compared with its first parent; unrelated commits are omitted. `scanning` means evaluation coverage is incomplete. Git edits remain visible even when output information is missing.
+
+Each revision contains:
+
+- `commit`, `author`, `committedAt` (UTC), `subject`, `current` (the latest change on the branch tip's first-parent history) and `viewing` (the latest change at `commit`, if given).
+- `changes`: one or more of `created`, `definition`, `source`, `upstream`, `output`, `deleted`. `output` compares evaluated store paths, not file contents. `upstream` marks an indirect change with evidence from step references. A change to a template alone can be `output` without `upstream`.
+- `name` and `kind` (`derived`, `download`, `upload`), or `null` when not indexed or deleted. `sameOutput` compares the revision's output path with `head` and is `null` if either is unknown.
+- `availability`: `available`, `unavailable`, `cold`, `freezing`, `rewarming`, `failed`, or `unknown`, checked for this notebook at request time.
+
+`GET /step-history/diff?id=42&commit=…&base=…` returns a plain-text Git diff **from** the selected commit **to** `base`, limited to `steps/42.nix` and `srcFiles/42/`. Pass the history response's `head` as `base`. Identical files give an empty diff, even if the output paths differ. Missing commits return **404**.
+
+`POST /step-history/restore?id=42` takes JSON `{ "commit": "…", "base": "…" }`. `base` must still be the current branch tip. The selected commit must be reachable from it, and the step must exist at both commits. Restore replaces the same paths as the diff, strips historical review fields, checks the restored definition, and creates a new commit. No other step, folder link or stored output is restored. Success returns **200** with no body. Malformed IDs or hashes return **400**; transaction failures, including a moved branch, a reviewed step, or no change to restore, return **409** with a reason. Refresh history rather than retrying with a new base blindly.
+
+To run or rewarm the historical version instead, pass its `commit` to `POST /run-step` or `POST /storage/onload` with the same `id`.
 
 ## Running work
 

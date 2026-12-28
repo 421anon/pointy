@@ -847,6 +847,16 @@ openDiff =
     lens ".openDiff" Model.getOpenDiff (\(Model m) shown -> Model { m | openDiff = shown })
 
 
+stepHistory : Lens ls Model (Maybe Model.StepHistoryState) x y
+stepHistory =
+    lens ".stepHistory" Model.getStepHistory (\(Model m) history -> Model { m | stepHistory = history })
+
+
+stepHistoryRequest : Lens ls Model Int x y
+stepHistoryRequest =
+    lens ".stepHistoryRequest" Model.getStepHistoryRequest (\(Model m) request -> Model { m | stepHistoryRequest = request })
+
+
 reviewDraft : Lens ls Model (Maybe ReviewDraft) x y
 reviewDraft =
     lens ".reviewDraft" Model.getReviewDraft (\(Model m) draft -> Model { m | reviewDraft = draft })

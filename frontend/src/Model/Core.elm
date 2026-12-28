@@ -1258,6 +1258,93 @@ type alias StepLog =
     }
 
 
+type StepHistoryChange
+    = HistoryCreated
+    | HistoryDefinition
+    | HistorySource
+    | HistoryUpstream
+    | HistoryOutput
+    | HistoryDeleted
+
+
+type OutputAvailability
+    = OutputAvailable
+    | OutputUnavailable
+    | OutputCold
+    | OutputFreezing
+    | OutputRewarming
+    | OutputFailed
+    | OutputUnknown
+
+
+type alias StepHistoryRevision =
+    { commit : String
+    , author : String
+    , committedAt : String
+    , subject : String
+    , name : Maybe String
+    , kind : Maybe StorageKind
+    , changes : List StepHistoryChange
+    , availability : OutputAvailability
+    , sameOutput : Maybe Bool
+    , current : Bool
+    , viewing : Bool
+    }
+
+
+stepHistoryDeleted : StepHistoryRevision -> Bool
+stepHistoryDeleted revision =
+    List.member HistoryDeleted revision.changes
+
+
+{-| A frozen output, or one whose freeze or rewarm failed, can be rewarmed. -}
+stepHistoryRewarmable : StepHistoryRevision -> Bool
+stepHistoryRewarmable revision =
+    List.member revision.availability [ OutputCold, OutputFailed ]
+
+
+type alias StepHistory =
+    { head : String
+    , scanning : Bool
+    , revisions : List StepHistoryRevision
+    }
+
+
+type StepHistoryActionKind
+    = StepHistoryView
+    | StepHistoryRun
+    | StepHistoryRewarm
+    | StepHistoryRestore
+
+
+type alias StepHistoryActionState =
+    { commit : String
+    , kind : StepHistoryActionKind
+    , pending : Bool
+    , error : Maybe String
+    }
+
+
+type alias StepHistoryCompareState =
+    { commit : String
+    , request : Int
+    , diff : ApiData String
+    }
+
+
+type alias StepHistoryState =
+    { stepId : Int
+    , stepName : String
+    , source : String
+    , viewedCommit : Maybe String
+    , request : Int
+    , data : ApiData StepHistory
+    , compare : Maybe StepHistoryCompareState
+    , restoreConfirm : Maybe String
+    , action : Maybe StepHistoryActionState
+    }
+
+
 type alias ProjectRecord =
     BaseRecord
         { children : List ChildLink
@@ -2601,6 +2688,8 @@ type Model
         , pendingBuilds : Dict Int PendingBuild
         , pendingStops : Set Int
         , openDiff : Maybe ( Int, Float )
+        , stepHistory : Maybe StepHistoryState
+        , stepHistoryRequest : Int
         , reviewDraft : Maybe ReviewDraft
         , autocomplete : Dict String AutocompleteState
         , autocompleteDebounce : Debounce AutocompleteJob
@@ -3139,6 +3228,16 @@ getStepLogs (Model model) =
     model.stepLogs
 
 
+getStepHistory : Model -> Maybe StepHistoryState
+getStepHistory (Model model) =
+    model.stepHistory
+
+
+getStepHistoryRequest : Model -> Int
+getStepHistoryRequest (Model model) =
+    model.stepHistoryRequest
+
+
 getColdInputs : Model -> Dict String ColdInputEntry
 getColdInputs (Model model) =
     model.coldInputs
@@ -3374,6 +3473,8 @@ initialModel key route flags =
         , pendingBuilds = Dict.empty
         , pendingStops = Set.empty
         , openDiff = Nothing
+        , stepHistory = Nothing
+        , stepHistoryRequest = 0
         , reviewDraft = Nothing
         , autocomplete = Dict.empty
         , autocompleteDebounce = Debounce.init

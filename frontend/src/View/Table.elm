@@ -1669,6 +1669,31 @@ viewStepRecordActions model projects_ parentId link name entry stepConfig presen
                 FileUpload _ ->
                     []
 
+        historyActions =
+            case record.id of
+                Just stepId ->
+                    let
+                        triggerId =
+                            Actions.stepHistoryTriggerId (actionsPopoverId link) stepId
+                    in
+                    [ Html.button
+                        [ class "icon-btn"
+                        , id triggerId
+                        , type_ "button"
+                        , title "History"
+                        , attribute "aria-label" "History"
+                        , attribute "aria-controls" Actions.stepHistoryPopoverId
+                        , attribute "aria-expanded" (View.Lib.boolText (Maybe.map .source (Model.getStepHistory model) == Just triggerId))
+                        , Events.onClick (Actions.openStepHistory triggerId stepId record.name)
+                        ]
+                        [ iconCustom True "history" [ attribute "aria-hidden" "true" ]
+                        , Html.span [ class "icon-btn-text" ] [ Html.text "History" ]
+                        ]
+                    ]
+
+                Nothing ->
+                    []
+
         uploadActions =
             if isReadOnly || flags.uploading || Maybe.isJust record.review then
                 []
@@ -1740,7 +1765,7 @@ viewStepRecordActions model projects_ parentId link name entry stepConfig presen
     in
     viewRecordActionsPopover
         (actionsPopoverId link)
-        (uploadActions ++ runActions ++ quickCreateActions ++ viewRowActions model projects_ parentId link spec record)
+        (uploadActions ++ runActions ++ historyActions ++ quickCreateActions ++ viewRowActions model projects_ parentId link spec record)
 
 
 viewAddOrEditRecordForm : Model -> Int -> TableSpec (BaseRecord a) -> Table (BaseRecord a) -> { extraFields : List (Html (Flow Model ())), noteInput : Html (Flow Model ()) } -> Html (Flow Model ()) -> BaseRecord a -> Html (Flow Model ())

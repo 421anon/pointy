@@ -28,6 +28,8 @@ import Handlers.TokenAuth (TokenLoginForm, TokenSession)
 import ProjectTree (ChildRef, ProjectFields, TreeOp)
 import Handlers.Autocomplete (AutocompleteRequest)
 import ColdProvider (ColdStatus)
+import Handlers.History (HistoryEntry, HistoryView)
+import Handlers.RevisionRestore (RestoreRequest)
 import Handlers.StepInputs (ColdInputsView)
 import Handlers.Scratch (ScratchEntry, ScratchListing, ScratchRootResponse, ScratchWrapRequest)
 import Handlers.SrcFiles (UserRepoInfo)
@@ -297,6 +299,33 @@ instance ToSchema ColdStatus where
                         [ ("files", arrayOf coldFileSchema)
                         , ("capacityBytes", integerField)
                         ]
+
+instance ToSchema HistoryEntry where
+    declareNamedSchema _ =
+        pure $
+            objectSchema
+                "HistoryEntry"
+                [ ("commit", stringField)
+                , ("author", stringField)
+                , ("committedAt", Inline (mempty & type_ ?~ OpenApiString & format ?~ "date-time"))
+                , ("subject", stringField)
+                , ("changes", arrayOf (Inline (mempty & type_ ?~ OpenApiString & enum_ ?~ ["created", "definition", "source", "upstream", "output", "deleted"])))
+                , ("current", boolField)
+                , ("viewing", boolField)
+                , ("name", nullableField OpenApiString)
+                , ("kind", nullableField OpenApiString)
+                , ("availability", Inline (mempty & type_ ?~ OpenApiString & enum_ ?~ ["available", "unavailable", "cold", "freezing", "rewarming", "failed", "unknown"]))
+                , ("sameOutput", nullableField OpenApiBoolean)
+                ]
+
+instance ToSchema HistoryView where
+    declareNamedSchema _ = do
+        entrySchema <- declareSchemaRef (Proxy :: Proxy HistoryEntry)
+        pure $ objectSchema "HistoryView" [("head", stringField), ("scanning", boolField), ("revisions", arrayOf entrySchema)]
+
+instance ToSchema RestoreRequest where
+    declareNamedSchema _ =
+        pure $ objectSchema "RestoreRequest" [("commit", stringField), ("base", stringField)]
 
 instance ToSchema ColdInputsView where
     declareNamedSchema _ =

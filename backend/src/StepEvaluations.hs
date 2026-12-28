@@ -7,10 +7,12 @@ module StepEvaluations (
     KeyedSteps,
     evaluateKeyedSteps,
     StepEvaluations,
+    CommitEntries,
     EvaluationRecord,
     emptyStepEvaluations,
     recordEvaluation,
     evaluatedCommit,
+    evaluatedCommitCount,
     commitEvaluation,
     internedStep,
     stepAtCommit,
@@ -86,16 +88,18 @@ evaluateKeyedSteps previous keys evaluateMissing = do
     remember (Just key) step | Just _ <- cachedStepPath step, Just _ <- cachedStepCertificate step = Just (key, step)
     remember _ _ = Nothing
 
+type CommitEntries = VU.Vector (Int32, Int32)
+
 data StepEvaluations = StepEvaluations
     { internedSteps :: !(IntMap CachedStep)
     , internedStepIds :: !(Map CachedStep Int)
-    , commitEvaluations :: !(Map Text (VU.Vector (Int32, Int32)))
+    , commitEvaluations :: !(Map Text CommitEntries)
     }
     deriving (Eq, Show)
 
 data EvaluationRecord
     = InternedStep !CachedStep
-    | EvaluatedCommit !Text !(VU.Vector (Int32, Int32))
+    | EvaluatedCommit !Text !CommitEntries
     deriving (Eq, Show)
 
 emptyStepEvaluations :: StepEvaluations
@@ -105,14 +109,18 @@ recordEvaluation :: Text -> Map Int CachedStep -> StepEvaluations -> (StepEvalua
 recordEvaluation commit steps evaluations = (foldl' applyRecord evaluations records, records)
   where
     firstFresh = nextStepRef evaluations
-    (newSteps, entries) = mapAccumL intern Map.empty (Map.toAscList steps)
+    (newSteps, entries) = mapAccumL intern Map.empty
+        [ (fromIntegral sid, step)
+        | (sid, step) <- Map.toAscList steps
+        , sid >= fromIntegral (minBound :: Int32), sid <= fromIntegral (maxBound :: Int32)
+        ]
     intern pending (stepId, step) = case Map.lookup step (internedStepIds evaluations) of
-        Just existing -> (pending, (fromIntegral stepId, fromIntegral existing))
+        Just existing -> (pending, (stepId, fromIntegral existing))
         Nothing -> case Map.lookup step pending of
-            Just fresh -> (pending, (fromIntegral stepId, fromIntegral fresh))
+            Just fresh -> (pending, (stepId, fromIntegral fresh))
             Nothing ->
                 let fresh = firstFresh + Map.size pending
-                 in (Map.insert step fresh pending, (fromIntegral stepId, fromIntegral fresh))
+                 in (Map.insert step fresh pending, (stepId, fromIntegral fresh))
     records =
         map (InternedStep . fst) (sortOn snd (Map.toList newSteps))
             ++ [EvaluatedCommit commit (VU.fromList entries)]
@@ -130,10 +138,13 @@ applyRecord evaluations record = case record of
                 }
     EvaluatedCommit commit entries -> evaluations{commitEvaluations = Map.insert commit entries (commitEvaluations evaluations)}
 
+evaluatedCommitCount :: StepEvaluations -> Int
+evaluatedCommitCount = Map.size . commitEvaluations
+
 evaluatedCommit :: Text -> StepEvaluations -> Bool
 evaluatedCommit commit = Map.member commit . commitEvaluations
 
-commitEvaluation :: Text -> StepEvaluations -> Maybe (VU.Vector (Int32, Int32))
+commitEvaluation :: Text -> StepEvaluations -> Maybe CommitEntries
 commitEvaluation commit = Map.lookup commit . commitEvaluations
 
 internedStep :: StepEvaluations -> Int32 -> CachedStep
@@ -142,8 +153,21 @@ internedStep evaluations stepRef = internedSteps evaluations IntMap.! fromIntegr
 stepAtCommit :: Text -> Int -> StepEvaluations -> Maybe CachedStep
 stepAtCommit commit stepId evaluations = do
     entries <- commitEvaluation commit evaluations
-    (_, stepRef) <- VU.find ((== fromIntegral stepId) . fst) entries
+    stepRef <- lookupStepRef stepId entries
     pure (internedStep evaluations stepRef)
+
+lookupStepRef :: Int -> CommitEntries -> Maybe Int32
+lookupStepRef target entries = go 0 (VU.length entries - 1)
+  where
+    go low high
+        | low > high = Nothing
+        | otherwise =
+            let middle = low + (high - low) `div` 2
+                (stepId, stepRef) = entries VU.! middle
+             in case compare target (fromIntegral stepId) of
+                    LT -> go low (middle - 1)
+                    GT -> go (middle + 1) high
+                    EQ -> Just stepRef
 
 stepRevisionRoots :: Int -> StepEvaluations -> Map Text (Set Text)
 stepRevisionRoots stepId evaluations =
@@ -151,16 +175,11 @@ stepRevisionRoots stepId evaluations =
         Set.union
         [ (path, Set.fromList (catMaybes [cachedStepCertificate step, cachedStepExtras step]))
         | stepRef <- IntSet.toList stepRefs
-        , let step = internedStep evaluations (fromIntegral stepRef)
+        , let step = internedSteps evaluations IntMap.! stepRef
         , Just path <- [cachedStepPath step]
         ]
   where
-    stepRefs =
-        IntSet.fromList
-            [ fromIntegral stepRef
-            | entries <- Map.elems (commitEvaluations evaluations)
-            , Just (_, stepRef) <- [VU.find ((== fromIntegral stepId) . fst) entries]
-            ]
+    stepRefs = IntSet.fromList [fromIntegral ref | entries <- Map.elems (commitEvaluations evaluations), Just ref <- [lookupStepRef stepId entries]]
 
 encodeEvaluationRecords :: [EvaluationRecord] -> BL.ByteString
 encodeEvaluationRecords = runPut . mapM_ putRecord

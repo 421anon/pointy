@@ -2545,6 +2545,9 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group bor
                         []
                    )
 
+        historyTriggerId =
+            Actions.stepHistoryTriggerId "storage" group.stepId
+
         revisionSummary =
             if group.revisionCount /= group.totalRevisionCount then
                 String.fromInt group.revisionCount
@@ -2633,6 +2636,18 @@ viewStorageStepRow model coldConfigured stepRoutes childrenId expanded group bor
                     :: tierBreakdown
                     ++ inUseBadge
                     ++ issueBadge
+                    ++ [ Html.span [ class "storage-panel__meta-sep" ] [ Html.text "·" ]
+                       , Html.button
+                            [ class "storage-panel__meta-link"
+                            , id historyTriggerId
+                            , type_ "button"
+                            , title ("Show every change to step #" ++ String.fromInt group.stepId)
+                            , attribute "aria-controls" Actions.stepHistoryPopoverId
+                            , attribute "aria-expanded" (boolText (Maybe.map .source (Model.getStepHistory model) == Just historyTriggerId))
+                            , Events.stopPropagationOn "click" (Decode.succeed ( Actions.openStepHistory historyTriggerId group.stepId group.name, True ))
+                            ]
+                            [ Html.text "History" ]
+                       ]
                 )
             , storageBlockedReason group.stepId stepRoutes blockedId group.blocked
             ]

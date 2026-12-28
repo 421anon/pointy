@@ -53,10 +53,12 @@ library
     Handlers.CommitHash
     Handlers.Download
     Handlers.Events
+    Handlers.History
     Handlers.Presets
     Handlers.ProjectReads
     Handlers.ProjectStatus
     Handlers.Projects
+    Handlers.RevisionRestore
     Handlers.RunStep
     Handlers.Scratch
     Handlers.SrcFiles
@@ -83,6 +85,7 @@ library
     NixEvaluator.NixRepl
     NixStore
     NixUtils
+    OutputAvailability
     BuildStatus
     Certificates
     CertificateStore
@@ -92,6 +95,7 @@ library
     ProjectTree
     ReclaimWake
     Released
+    RevisionIndex
     RunLedger
     SingleFlightCache
     Search.ChatCorpus
@@ -100,6 +104,7 @@ library
     SlurmWatch
     Sse
     StepEvaluations
+    StepHistory
     StepConfigCompat
     EvalOutput
     StepLog
@@ -671,6 +676,60 @@ test-suite artifact-rdf
   build-depends:
     , backend
     , base
+    , text
+
+  hs-source-dirs:   test
+  default-language: Haskell2010
+
+test-suite history-availability
+  import:           warnings
+  type:             exitcode-stdio-1.0
+  main-is:          HistoryAvailability.hs
+  build-depends:
+    , aeson
+    , backend
+    , base
+    , containers
+    , effectful
+    , temporary
+    , text
+
+  hs-source-dirs:   test
+  default-language: Haskell2010
+
+test-suite step-history
+  import:           warnings
+  type:             exitcode-stdio-1.0
+  main-is:          StepHistoryTest.hs
+  build-depends:
+    , backend
+    , base
+    , containers
+    , directory
+    , filepath
+    , process
+    , temporary
+    , text
+
+  hs-source-dirs:   test
+  default-language: Haskell2010
+
+test-suite revision-restore
+  import:           warnings
+  type:             exitcode-stdio-1.0
+  main-is:          RevisionRestoreTest.hs
+  ghc-options:      -threaded
+  build-depends:
+    , aeson
+    , backend
+    , base
+    , bytestring
+    , directory
+    , filepath
+    , mtl
+    , process
+    , servant-server
+    , temporary
     , text
 
   hs-source-dirs:   test

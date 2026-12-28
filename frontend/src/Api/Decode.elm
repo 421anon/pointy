@@ -1309,3 +1309,80 @@ storageState state =
 
         other ->
             Decode.fail ("unknown storage state " ++ other)
+
+
+stepHistory : Decoder Model.StepHistory
+stepHistory =
+    Decode.succeed Model.StepHistory
+        |> required "head" Decode.string
+        |> required "scanning" Decode.bool
+        |> required "revisions" (Decode.list stepHistoryRevision)
+
+
+stepHistoryRevision : Decoder Model.StepHistoryRevision
+stepHistoryRevision =
+    Decode.succeed Model.StepHistoryRevision
+        |> required "commit" Decode.string
+        |> required "author" Decode.string
+        |> required "committedAt" Decode.string
+        |> required "subject" Decode.string
+        |> required "name" (Decode.nullable Decode.string)
+        |> required "kind" (Decode.nullable (Decode.string |> Decode.andThen storageKind))
+        |> required "changes" (Decode.list (Decode.string |> Decode.andThen stepHistoryChange))
+        |> required "availability" (Decode.string |> Decode.andThen outputAvailability)
+        |> required "sameOutput" (Decode.nullable Decode.bool)
+        |> required "current" Decode.bool
+        |> required "viewing" Decode.bool
+
+
+stepHistoryChange : String -> Decoder Model.StepHistoryChange
+stepHistoryChange change =
+    case change of
+        "created" ->
+            Decode.succeed Model.HistoryCreated
+
+        "definition" ->
+            Decode.succeed Model.HistoryDefinition
+
+        "source" ->
+            Decode.succeed Model.HistorySource
+
+        "upstream" ->
+            Decode.succeed Model.HistoryUpstream
+
+        "output" ->
+            Decode.succeed Model.HistoryOutput
+
+        "deleted" ->
+            Decode.succeed Model.HistoryDeleted
+
+        other ->
+            Decode.fail ("unknown history change " ++ other)
+
+
+outputAvailability : String -> Decoder Model.OutputAvailability
+outputAvailability availability =
+    case availability of
+        "available" ->
+            Decode.succeed Model.OutputAvailable
+
+        "unavailable" ->
+            Decode.succeed Model.OutputUnavailable
+
+        "cold" ->
+            Decode.succeed Model.OutputCold
+
+        "freezing" ->
+            Decode.succeed Model.OutputFreezing
+
+        "rewarming" ->
+            Decode.succeed Model.OutputRewarming
+
+        "failed" ->
+            Decode.succeed Model.OutputFailed
+
+        "unknown" ->
+            Decode.succeed Model.OutputUnknown
+
+        other ->
+            Decode.fail ("unknown output availability " ++ other)

@@ -22,6 +22,8 @@ import Handlers.TokenAuth (tokenAuthHandler, tokenLoginHandler, tokenLogoutHandl
 import Handlers.CommitHash (getCommitHashHandler)
 import Handlers.Events (eventsHandler)
 import Handlers.Presets (getPresetsHandler)
+import Handlers.History (stepHistoryHandler)
+import Handlers.RevisionRestore (restoreStepHandler, revisionDiffHandler)
 import Handlers.ProjectReads (projectRollupHandler)
 import Handlers.Projects (batchProjectOpsHandler, getProjectsHandler, patchProjectHandler, postProjectHandler)
 import Handlers.RunStep (runStepHandler, stepLogHandler, stopStepHandler)
@@ -101,6 +103,7 @@ server =
         :<|> runStepHandler
         :<|> stopStepHandler
         :<|> stepLogHandler
+        :<|> (stepHistoryHandler :<|> revisionDiffHandler :<|> restoreStepHandler)
         :<|> coldInputsHandler
         :<|> coldInputsOnloadHandler
         :<|> uploadHandler

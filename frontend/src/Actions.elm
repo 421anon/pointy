@@ -4057,6 +4057,18 @@ hidePopover popoverId =
     callJs "hidePopover" Encode.string (Decode.succeed ()) popoverId
 
 
+{-| Shows a popover anchored to the element with id `source`. A source inside an
+open popover (such as a row's collapsed action menu) anchors to that menu's
+toggle instead, since the menu closes when the new popover opens.
+-}
+showPopover : String -> String -> Flow Model ()
+showPopover popoverId source =
+    callJs "showPopover"
+        (\_ -> Encode.object [ ( "id", Encode.string popoverId ), ( "source", Encode.string source ) ])
+        (Decode.succeed ())
+        ()
+
+
 openDialog : String -> Flow Model ()
 openDialog id =
     callJs "openDialog" Encode.string (Decode.succeed ()) id
@@ -7898,3 +7910,359 @@ clearStorageRowFocused key =
             else
                 state
         )
+
+
+stepHistoryPopoverId : String
+stepHistoryPopoverId =
+    "step-history-popover"
+
+
+stepHistoryTriggerId : String -> Int -> String
+stepHistoryTriggerId context stepId =
+    "step-history-trigger-" ++ context ++ "-" ++ String.fromInt stepId
+
+
+withStepHistory : (Model -> Model.StepHistoryState -> Flow Model ()) -> Flow Model ()
+withStepHistory action =
+    Flow.get
+        |> Flow.andThen (\model -> Maybe.unwrap (Flow.pure ()) (action model) (Model.getStepHistory model))
+
+
+updateStepHistory : Int -> (Model.StepHistoryState -> Model.StepHistoryState) -> Flow Model ()
+updateStepHistory request change =
+    Flow.over stepHistory <|
+        Maybe.map <|
+            \state ->
+                if state.request == request then
+                    change state
+
+                else
+                    state
+
+
+stepHistoryCanRestore : Model -> Model.StepHistoryState -> Model.StepHistoryRevision -> Bool
+stepHistoryCanRestore model state revision =
+    case ( (Model.getRoute model).page, Dict.get state.stepId (Model.getSteps model) ) of
+        ( Route.Project params, Just step ) ->
+            params.mCommit == Nothing
+                && step.review == Nothing
+                && not revision.current
+                && not (Model.stepHistoryDeleted revision)
+
+        _ ->
+            False
+
+
+stepHistoryActionPending : Model.StepHistoryState -> Bool
+stepHistoryActionPending state =
+    Maybe.unwrap False .pending state.action
+
+
+{-| Opens the history popover anchored to the trigger with id `source`, or
+closes it when that trigger opened the popover that is showing.
+-}
+openStepHistory : String -> Int -> String -> Flow Model ()
+openStepHistory source stepId name =
+    Flow.get
+        |> Flow.andThen
+            (\model ->
+                let
+                    request =
+                        Model.getStepHistoryRequest model + 1
+
+                    viewedCommit =
+                        Route.viewedCommit (Model.getRoute model).page
+
+                    stepName =
+                        if String.isEmpty name then
+                            "Step #" ++ String.fromInt stepId
+
+                        else
+                            name
+
+                    state =
+                        { stepId = stepId
+                        , stepName = stepName
+                        , source = source
+                        , viewedCommit = viewedCommit
+                        , request = request
+                        , data = ApiData.Loading Nothing
+                        , compare = Nothing
+                        , restoreConfirm = Nothing
+                        , action = Nothing
+                        }
+                in
+                if Maybe.map .source (Model.getStepHistory model) == Just source then
+                    closeStepHistory
+
+                else
+                    Flow.setAll stepHistoryRequest request
+                        |> Flow.seq (Flow.setAll stepHistory (Just state))
+                        |> Flow.seq (showPopover stepHistoryPopoverId source)
+                        |> Flow.seq (fetchStepHistory request stepId viewedCommit)
+            )
+
+
+{-| The popover closed itself (light dismiss or Escape). -}
+stepHistoryToggled : String -> Flow Model ()
+stepHistoryToggled newState =
+    Flow.when (newState == "closed") (Flow.setAll stepHistory Nothing)
+
+
+refreshStepHistory : Flow Model ()
+refreshStepHistory =
+    withStepHistory <|
+        \model state ->
+            if stepHistoryActionPending state then
+                Flow.pure ()
+
+            else
+                let
+                    request =
+                        Model.getStepHistoryRequest model + 1
+
+                    refreshed =
+                        { state
+                            | data = ApiData.toLoading state.data
+                            , request = request
+                            , compare = Nothing
+                            , restoreConfirm = Nothing
+                            , action = Nothing
+                        }
+                in
+                Flow.setAll stepHistoryRequest request
+                    |> Flow.seq (Flow.setAll stepHistory (Just refreshed))
+                    |> Flow.seq (fetchStepHistory request state.stepId state.viewedCommit)
+
+
+fetchStepHistory : Int -> Int -> Maybe String -> Flow Model ()
+fetchStepHistory request stepId viewedCommit =
+    Api.fetchStepHistory stepId viewedCommit
+        |> Flow.andThen
+            (\result -> updateStepHistory request (\state -> { state | data = ApiData.fromResult result }))
+
+
+closeStepHistory : Flow Model ()
+closeStepHistory =
+    Flow.setAll stepHistory Nothing
+        |> Flow.seq (hidePopover stepHistoryPopoverId)
+
+
+toggleStepHistoryCompare : String -> Flow Model ()
+toggleStepHistoryCompare commit =
+    withStepHistory <|
+        \model state ->
+            if Maybe.map .commit state.compare == Just commit then
+                updateStepHistory state.request (\s -> { s | compare = Nothing })
+
+            else
+                loadHistoryDiff model state commit
+
+
+loadHistoryDiff : Model -> Model.StepHistoryState -> String -> Flow Model ()
+loadHistoryDiff model state commit =
+    case state.data of
+        ApiData.Success history_ ->
+            let
+                request =
+                    Model.getStepHistoryRequest model + 1
+
+                pending =
+                    { request = request, commit = commit, diff = ApiData.Loading Nothing }
+
+                finish result current =
+                    if Maybe.map .request current.compare == Just request then
+                        { current | compare = Just { pending | diff = ApiData.fromResult result } }
+
+                    else
+                        current
+            in
+            Flow.setAll stepHistoryRequest request
+                |> Flow.seq (updateStepHistory state.request (\s -> { s | compare = Just pending }))
+                |> Flow.seq (Api.fetchStepHistoryDiff state.stepId commit history_.head)
+                |> Flow.andThen (finish >> updateStepHistory state.request)
+
+        _ ->
+            Flow.pure ()
+
+
+requestStepHistoryRestore : Maybe String -> Flow Model ()
+requestStepHistoryRestore selected =
+    withStepHistory <|
+        \_ state ->
+            if stepHistoryActionPending state then
+                Flow.pure ()
+
+            else
+                updateStepHistory state.request (\s -> { s | restoreConfirm = selected, action = Nothing })
+
+
+performHistoryAction : Model.StepHistoryActionKind -> String -> Flow Model ()
+performHistoryAction kind commit =
+    withStepHistory <|
+        \model state ->
+            case state.data of
+                ApiData.Success history_ ->
+                    let
+                        allowed revision =
+                            case kind of
+                                Model.StepHistoryRestore ->
+                                    state.restoreConfirm == Just commit && stepHistoryCanRestore model state revision
+
+                                Model.StepHistoryRewarm ->
+                                    Model.stepHistoryRewarmable revision
+
+                                Model.StepHistoryRun ->
+                                    revision.kind /= Just Model.StorageUpload
+
+                                Model.StepHistoryView ->
+                                    True
+
+                        valid revision =
+                            revision.commit == commit && not (Model.stepHistoryDeleted revision) && allowed revision
+
+                        action =
+                            { commit = commit, kind = kind, pending = True, error = Nothing }
+
+                        start current =
+                            { current
+                                | action = Just action
+                                , restoreConfirm =
+                                    if kind == Model.StepHistoryRestore then
+                                        Just commit
+
+                                    else
+                                        Nothing
+                            }
+                    in
+                    if stepHistoryActionPending state || not (List.any valid history_.revisions) then
+                        Flow.pure ()
+
+                    else
+                        updateStepHistory state.request start
+                            |> Flow.seq (runHistoryAction state.stepId history_.head action)
+                            |> Flow.andThen (finishHistoryAction state action)
+
+                _ ->
+                    Flow.pure ()
+
+
+runHistoryAction : Int -> String -> Model.StepHistoryActionState -> Flow Model (Result Http.Error (Maybe Route))
+runHistoryAction stepId base action =
+    let
+        submit =
+            Flow.map (Result.map (always Nothing))
+    in
+    case action.kind of
+        Model.StepHistoryRun ->
+            submit (Api.runStep stepId (Just action.commit))
+
+        Model.StepHistoryRewarm ->
+            submit (Api.onloadStorageRevision stepId action.commit)
+
+        Model.StepHistoryRestore ->
+            submit (Api.restoreStepHistory stepId action.commit base)
+
+        Model.StepHistoryView ->
+            historyRoute stepId action.commit |> Flow.map (Result.map Just)
+
+
+historyRoute : Int -> String -> Flow Model (Result Http.Error Route)
+historyRoute stepId commit =
+    let
+        resolve projects_ =
+            let
+                index =
+                    Model.indexProjects (Dict.map (\_ decoded -> decoded.record) projects_)
+
+                paths =
+                    Model.parentLinks StepChild stepId index
+                        |> List.filterMap (\( parent, _ ) -> Dict.get parent index.pathsFromRoot)
+            in
+            case paths of
+                path :: _ ->
+                    Ok <|
+                        Route.fromPage <|
+                            Route.Project
+                                { projectPath = path
+                                , mHighlight = Just { id = stepId, target = Route.Output, path = [], range = Nothing }
+                                , mCommit = Just commit
+                                , mCompare = Nothing
+                                }
+
+                [] ->
+                    Err (Http.BadBody "This step has no reachable folder at this revision.")
+    in
+    Api.fetchStepConfig (Just commit)
+        |> Flow.andThen
+            (\result ->
+                case result of
+                    Err error ->
+                        Flow.pure (Err error)
+
+                    Ok config ->
+                        Api.fetchProjects (Just commit) config
+                            |> Flow.map (Result.andThen resolve)
+            )
+
+
+finishHistoryAction : Model.StepHistoryState -> Model.StepHistoryActionState -> Result Http.Error (Maybe Route) -> Flow Model ()
+finishHistoryAction state action result =
+    Flow.get
+        |> Flow.andThen
+            (\model ->
+                let
+                    active =
+                        Maybe.map .request (Model.getStepHistory model) == Just state.request
+
+                    fail message =
+                        if active then
+                            updateStepHistory state.request (\s -> { s | action = Just { action | pending = False, error = Just message } })
+
+                        else
+                            addToast False message
+
+                    succeed message =
+                        updateStepHistory state.request (\s -> { s | action = Nothing })
+                            |> Flow.seq (addToast True message)
+
+                    label =
+                        "step #" ++ String.fromInt state.stepId ++ " at " ++ String.left 7 action.commit
+                in
+                case result of
+                    Err error ->
+                        if not active && action.kind == Model.StepHistoryView then
+                            Flow.pure ()
+
+                        else
+                            fail (Http.errorMessage error)
+
+                    Ok (Just target) ->
+                        if active then
+                            closeStepHistory
+                                |> Flow.seq closeStoragePanel
+                                |> Flow.seq (Flow.setAll statusBarOpen False)
+                                |> Flow.seq (goToRoute target)
+
+                        else
+                            Flow.pure ()
+
+                    Ok Nothing ->
+                        case action.kind of
+                            Model.StepHistoryRestore ->
+                                (if active then
+                                    updateStepHistory state.request (\s -> { s | action = Nothing })
+                                        |> Flow.seq refreshStepHistory
+
+                                 else
+                                    Flow.pure ()
+                                )
+                                    |> Flow.seq (Flow.async reloadWorkspaceData)
+                                    |> Flow.seq (addToast True ("Restored settings and source files of " ++ label ++ "."))
+
+                            Model.StepHistoryRewarm ->
+                                succeed ("Rewarm requested for " ++ label ++ ". Refresh to check availability.")
+
+                            _ ->
+                                succeed ("Run requested for " ++ label ++ ".")
+            )

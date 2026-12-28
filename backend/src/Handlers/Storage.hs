@@ -36,13 +36,12 @@ import ClusterBus (latestSlurmJobs)
 import ColdProvider (ColdFile (..), ColdStatus (..), OffloadProgress (..))
 import ColdWatch (startColdWatch)
 import Control.Concurrent (forkIO, threadDelay)
-import Control.Concurrent.Async (forConcurrently_)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
-import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVarIO, retry, writeTVar)
 import Control.Exception (IOException, SomeException, bracket_, displayException, try)
 import Control.Monad (forM, forM_, join, unless, void, when)
-import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
+import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.Trans.Class (lift)
 import Data.Aeson (FromJSON (..), Value (..), eitherDecodeStrict', withObject, (.!=), (.:), (.:?))
 import qualified Data.Aeson.Key as Key
@@ -50,7 +49,6 @@ import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Lazy as LBS
-import Data.IORef (IORef, atomicWriteIORef, newIORef, readIORef)
 import Data.List (nub, partition, sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -68,23 +66,24 @@ import Effects (AppEffects, AppM, Eval, Nix, Slurm, SlurmQuery (..), coldStorage
 import Handlers.Cold (clearRefusalsAndBroadcast, coldStatusFor, isOffloadingFile, mapColdProvider, onloadable, startOnload, statusUnavailable)
 import Handlers.StepOutput (resolveStepOutPath)
 import Ingest (storeRefName)
-import NixEvaluator (EvalFailure (..), HistoryEvaluator, historyEvaluators, storageHeadEvaluator)
+import NixEvaluator (EvalFailure (..), storageHeadEvaluator)
 import NixStore (rootedPath)
+import OutputAvailability (pathInfoChunks)
 import Processes (cli)
 import qualified Released
+import qualified RevisionIndex
 import Servant (NoContent (..), ServerError (..), err400, err409, err502, err503)
-import StepEvaluations (CachedStep (..), KeyedSteps, RevisionKind (..), StepEvaluations, appendEvaluationRecords, evaluateKeyedSteps, evaluatedCommit, kindLabel, loadStepEvaluations, recordEvaluation, stepAtCommit, stepRevisionRoots)
-import StorageBus (Invalidation (..), OffloadState (..), RevisionBatch (..), RevisionRefusal (..), StorageBlocker (..), StorageCapacity (..), StorageRevision (..), StorageView (..), beginOffload, clearDeletionRefusals, coldStatusPathsToCheck, coldWatchConnected, currentView, deletionRefusals, endOffload, invalidate, knownColdCapacity, knownColdDatasets, knownColdStatuses, offloadStates, parseStorageCapacity, publishView, recordOffloadProgress, revisionMovable, takeInvalidation, trackPaths, viewInputsChanged)
+import StepEvaluations (CachedStep (..), StepEvaluations, evaluatedCommit, kindLabel, stepAtCommit, stepRevisionRoots)
+import StorageBus (Invalidation (..), OffloadState (..), RevisionBatch (..), RevisionRefusal (..), StorageBlocker (..), StorageCapacity (..), StorageRevision (..), StorageView (..), beginOffload, clearDeletionRefusals, coldStatusPathsToCheck, coldWatchConnected, currentView, deletionRefusals, endOffload, invalidate, knownColdCapacity, knownColdDatasets, knownColdStatuses, offloadStates, parseStorageCapacity, publishView, recordOffloadProgress, revisionMovable, takeInvalidation, trackPaths)
 import StorageGraph (PathInfo (..), RevisionAccount (..), StoreAccounting (..), accountStore, storeClosure)
-import StorageHistory (ColdSummary (..), RevisionSeed (..), combineCold, parseHistory, revisionsFromHistory, summarizeCold)
+import StorageHistory (ColdSummary (..), RevisionSeed (..), combineCold, revisionsFromHistory, summarizeCold)
 import StorageReclaim (pendingReclaims, scheduleReclaims)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeFileName)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Timeout (timeout)
-import Text.Read (readMaybe)
-import UserRepo (commitContext, commitContextEff, runGitIn, runHistoryEvalJsonApplyInRepo, runNixEvalJsonApplyInRepo, runNixEvalRawInRepo, userRepoPath)
+import UserRepo (commitContextEff, runHistoryEvalJsonApplyInRepo, runNixEvalJsonApplyInRepo, runNixEvalRawInRepo, userRepoPath)
 
 data HeadStep = HeadStep
     { headStepName :: Text
@@ -113,18 +112,6 @@ instance FromJSON PathInfo where
             <$> fields .: "narSize"
             <*> fields .:? "references" .!= []
 
-newtype EvalEntry = EvalEntry (Int, CachedStep)
-
-instance FromJSON EvalEntry where
-    parseJSON = withObject "step evaluation" $ \fields -> do
-        stepId <- fields .: "id"
-        name <- fields .:? "name" .!= ""
-        path <- fields .:? "path"
-        kind <- fields .: "kind"
-        certificate <- fields .:? "certificate"
-        extras <- fields .:? "extras"
-        pure (EvalEntry (stepId, CachedStep name path kind certificate extras))
-
 data StoreSnapshot = StoreSnapshot
     { snapshotInfos :: Map Text PathInfo
     , snapshotRoots :: Set Text
@@ -143,9 +130,6 @@ data Caches = Caches
     , cachedHistoryError :: Maybe Text
     }
 
-pathInfoChunkSize :: Int
-pathInfoChunkSize = 200
-
 coalesceMicros :: Int
 coalesceMicros = 500000
 
@@ -159,10 +143,6 @@ capacityCommandTimeout = 5000000
 cachesVar :: TVar Caches
 cachesVar = unsafePerformIO (newTVarIO (Caches Nothing [] (Left "The repository has not been read yet.") Nothing Nothing))
 
-{-# NOINLINE evaluationsRef #-}
-evaluationsRef :: MVar (Maybe StepEvaluations)
-evaluationsRef = unsafePerformIO (newMVar Nothing)
-
 {-# NOINLINE movablePathsVar #-}
 movablePathsVar :: TVar (Map Int (Set Text))
 movablePathsVar = unsafePerformIO (newTVarIO Map.empty)
@@ -170,21 +150,6 @@ movablePathsVar = unsafePerformIO (newTVarIO Map.empty)
 {-# NOINLINE rewarmablePathsVar #-}
 rewarmablePathsVar :: TVar (Map Int (Set Text))
 rewarmablePathsVar = unsafePerformIO (newTVarIO Map.empty)
-
-data ScanState = ScanState
-    { scanRunning :: Bool
-    , scanUnavailable :: Maybe Text
-    , scanRetryPending :: Bool
-    }
-
-data ScanQueue = ScanQueue
-    { queuePending :: [Text]
-    , queueFailure :: Maybe (UTCTime, Text)
-    }
-
-{-# NOINLINE scanStateRef #-}
-scanStateRef :: MVar ScanState
-scanStateRef = unsafePerformIO (newMVar (ScanState False Nothing False))
 
 {-# NOINLINE capacityCacheRef #-}
 capacityCacheRef :: MVar (Maybe (UTCTime, Maybe StorageCapacity))
@@ -318,7 +283,7 @@ deleteRevisionHandler stepId mCommit = do
   where
     headCommit = do
         repoPath <- liftIO userRepoPath
-        headResult <- liftIO (repoHead repoPath)
+        headResult <- liftIO (RevisionIndex.repoHead repoPath)
         case headResult of
             Left message -> throwError err503{errBody = LBS.fromStrict (TE.encodeUtf8 ("Cannot read the user repository's HEAD: " <> message))}
             Right commit -> pure commit
@@ -332,7 +297,7 @@ data RevisionDeletion = RevisionDeletion
 deleteRevisionsHandler :: Int -> [Text] -> AppM RevisionBatch
 deleteRevisionsHandler stepId commits = withStorageMutationLock $ do
     store <- requireStore
-    evaluations <- liftIO readEvaluations
+    evaluations <- liftIO RevisionIndex.readEvaluations
     let resolved = resolveRevisionDeletions stepId evaluations (snapshotAccounting store) (nub commits)
         plans = [plan | (_, Right plan) <- resolved]
     blockerFor <- if null plans then pure (const Nothing) else busyBlockers
@@ -456,7 +421,7 @@ uploadProtection stepId plans
     | null uploads = pure (const Set.empty)
     | otherwise = do
         repoPath <- liftIO userRepoPath
-        headResult <- liftIO (repoHead repoPath)
+        headResult <- liftIO (RevisionIndex.repoHead repoPath)
         case headResult of
             Left _ -> pure keepAll
             Right headCommit -> do
@@ -797,7 +762,7 @@ isBuiltDep drvCache validSet depDrv reqNames =
         Nothing -> False
 
 fetchDrvSpecs :: (Nix :> es) => [FilePath] -> Eff es (Map FilePath DrvSpec)
-fetchDrvSpecs paths = fmap Map.unions $ forM (chunksOf pathInfoChunkSize paths) $ \chunk ->
+fetchDrvSpecs paths = fmap Map.unions $ forM (pathInfoChunks paths) $ \chunk ->
     bisectBatch showDrvs (\_ _ -> pure Map.empty) chunk
   where
     showDrvs batch = do
@@ -805,18 +770,6 @@ fetchDrvSpecs paths = fmap Map.unions $ forM (chunksOf pathInfoChunkSize paths) 
         pure $ case code of
             ExitSuccess -> maybe (Left ()) Right (decodeDrvSpecs output)
             ExitFailure _ -> Left ()
-
-validPathsChunked :: (Nix :> es, IOE :> es) => [FilePath] -> Eff es (Maybe (Set FilePath))
-validPathsChunked [] = pure (Just Set.empty)
-validPathsChunked paths =
-    fmap (fmap Set.unions . sequence) $
-        forM (chunksOf pathInfoChunkSize (Set.toList (Set.fromList paths))) validPaths
-
-chunksOf :: Int -> [a] -> [[a]]
-chunksOf _ [] = []
-chunksOf size xs =
-    let (chunk, rest) = splitAt size xs
-     in chunk : chunksOf size rest
 
 runningRefusal :: Map Int HeadStep -> Map RunningJobKey RunningJob -> Map RunningJobKey (Maybe (Set Text)) -> Text -> Maybe StorageBlocker
 runningRefusal headSteps running closures outPath =
@@ -867,20 +820,19 @@ storageBlockerMessage blocker = case blocker of
 runStorageCenter :: IO ()
 runStorageCenter = do
     startColdWatch
-    keyedSteps <- newIORef Map.empty
     invalidate mempty{invalidHead = True}
-    loop keyedSteps Map.empty
+    loop Map.empty
   where
-    loop keyedSteps previousRunning = do
+    loop previousRunning = do
         (work, running) <- atomically $ do
             work <- takeInvalidation
             running <- runningStepStates <$> latestSlurmJobs
             when (work == mempty && running == previousRunning) retry
             pure (work, running)
-        outcome <- try (runAppEffects (refresh keyedSteps work running))
+        outcome <- try (runAppEffects (refresh work running))
         either reportFailure pure outcome
         threadDelay coalesceMicros
-        loop keyedSteps running
+        loop running
     reportFailure (err :: SomeException) = do
         putStrLn ("Storage refresh failed: " ++ displayException err)
         now <- getCurrentTime
@@ -904,8 +856,8 @@ runStorageCenter = do
                     }
                 )
 
-refresh :: IORef KeyedSteps -> Invalidation -> Map RunningJobKey RunningJob -> Eff AppEffects ()
-refresh keyedSteps work running = do
+refresh :: Invalidation -> Map RunningJobKey RunningJob -> Eff AppEffects ()
+refresh work running = do
     repoPath <- liftIO userRepoPath
     previous <- liftIO (readTVarIO cachesVar)
     caches <-
@@ -913,14 +865,14 @@ refresh keyedSteps work running = do
             then refreshHistory repoPath previous
             else pure previous
     liftIO $ atomically $ writeTVar cachesVar caches
-    evaluations <- liftIO readEvaluations
+    evaluations <- liftIO RevisionIndex.readEvaluations
     released <- liftIO Released.releasedPaths
     let relevant = cachedRelevant caches
         seeds = revisionsFromHistory evaluations relevant
-        scannedCount = length [() | (commit, _) <- relevant, evaluatedCommit commit evaluations]
-        pending = [commit | (commit, _) <- relevant, not (evaluatedCommit commit evaluations)]
+        pending = RevisionIndex.pendingCommits evaluations relevant
+        total = length relevant
         seedPaths = Set.fromList (map seedPath seeds) `Set.difference` Set.map T.pack released
-    liftIO (startScan keyedSteps repoPath pending (invalidHead work))
+    liftIO (RevisionIndex.startScan repoPath pending (invalidHead work))
     storeOutcome <- storeSnapshot
     let accounting = either (const emptyAccounting) snapshotAccounting storeOutcome
         infos = either (const Map.empty) snapshotInfos storeOutcome
@@ -941,7 +893,7 @@ refresh keyedSteps work running = do
     capacity <- liftIO (capacityUsage (invalidBroadcast work))
     (liveRunning, closures) <- resolveActiveClosures running
     now <- liftIO getCurrentTime
-    scanFailure <- liftIO (scanUnavailable <$> readMVar scanStateRef)
+    scanFailure <- liftIO RevisionIndex.scanError
     let blockedFor paths = listToMaybe
             [ blocker
             | path <- paths
@@ -1001,8 +953,8 @@ refresh keyedSteps work running = do
                 , storageCapacity = stepOutputCapacity localBytes capacity
                 , storageColdCapacity = if coldConfigured then coldCapacityBytes else Nothing
                 , storageScanning = not (null pending)
-                , storageScanned = scannedCount
-                , storageHistory = length relevant
+                , storageScanned = total - length pending
+                , storageHistory = total
                 , storageRevisionCount = length revisions
                 , storageRevisions = revisions
                 , storageError =
@@ -1123,13 +1075,13 @@ storageRevision coldConfigured statuses datasets offloads blocked currentName is
 
 refreshHistory :: FilePath -> Caches -> Eff AppEffects Caches
 refreshHistory repoPath caches = do
-    headResult <- liftIO (repoHead repoPath)
+    headResult <- liftIO (RevisionIndex.repoHead repoPath)
     case headResult of
         Left err -> pure caches{cachedHistoryError = Just ("Cannot read the user repository's HEAD: " <> err)}
         Right headHash
             | Just headHash == cachedHead caches -> pure caches{cachedHistoryError = Nothing}
             | otherwise -> do
-                history <- liftIO (gitHistory repoPath)
+                history <- liftIO (RevisionIndex.gitHistoryAt repoPath headHash)
                 case history of
                     Left err -> pure caches{cachedHistoryError = Just ("Cannot read the user repository's history: " <> err)}
                     Right entries -> do
@@ -1174,7 +1126,7 @@ currentStore = lift storeSnapshot
 storeSnapshot :: Eff AppEffects (Either Text StoreSnapshot)
 storeSnapshot = do
     caches <- liftIO (readTVarIO cachesVar)
-    evaluations <- liftIO readEvaluations
+    evaluations <- liftIO RevisionIndex.readEvaluations
     released <- liftIO Released.releasedPaths
     let seeds = revisionsFromHistory evaluations (cachedRelevant caches)
         outputs = Set.fromList (map seedPath seeds) `Set.difference` Set.map T.pack released
@@ -1206,7 +1158,7 @@ loadStore cached roots outputs = case cached of
                     }
 
 pathInfos :: (Nix :> es) => [Text] -> Eff es (Either Text (Map Text PathInfo))
-pathInfos paths = fmap Map.unions . sequence <$> mapM chunkInfos (chunksOf pathInfoChunkSize paths)
+pathInfos paths = fmap Map.unions . sequence <$> mapM chunkInfos (pathInfoChunks paths)
   where
     chunkInfos chunk = do
         (code, output, _) <- closureQuery chunk
@@ -1294,176 +1246,6 @@ filesystemCapacity = do
         [(value, "")] -> Just value
         _ -> Nothing
 
-repoHead :: FilePath -> IO (Either Text Text)
-repoHead repoPath = do
-    (code, output, err) <- runGitIn repoPath ["rev-parse", "--verify", "HEAD"]
-    pure $ case code of
-        ExitSuccess -> Right (T.strip (T.pack output))
-        ExitFailure _ -> Left (T.pack err)
-
-gitHistory :: FilePath -> IO (Either Text [(Text, UTCTime)])
-gitHistory repoPath = do
-    (code, output, err) <- runGitIn repoPath ["log", "--format=%H %ct"]
-    pure $ case code of
-        ExitSuccess -> Right (parseHistory output)
-        ExitFailure _ -> Left (T.pack err)
-
-startScan :: IORef KeyedSteps -> FilePath -> [Text] -> Bool -> IO ()
-startScan _ _ [] _ = pure ()
-startScan keyedSteps repoPath pending headMoved' = do
-    shouldStart <- modifyMVar scanStateRef $ \state ->
-        let retryReady = case scanUnavailable state of
-                Nothing -> True
-                Just _ -> headMoved'
-         in if scanRunning state || not retryReady
-                then pure (state{scanRetryPending = scanRetryPending state || headMoved'}, False)
-                else pure (state{scanRunning = True, scanUnavailable = Nothing, scanRetryPending = False}, True)
-    when shouldStart $
-        void $
-            forkIO $ do
-                outcome <- try (scanCommits keyedSteps repoPath pending)
-                unavailable <- case outcome of
-                    Right unavailable -> pure (fmap snd unavailable)
-                    Left (err :: SomeException) -> pure (Just (T.pack (displayException err)))
-                modifyMVar_ scanStateRef $ \state ->
-                    pure
-                        state
-                            { scanRunning = False
-                            , scanUnavailable = if scanRetryPending state then Nothing else unavailable
-                            }
-                mapM_ (\reason -> putStrLn ("Storage history scan paused: " ++ T.unpack reason)) unavailable
-                viewInputsChanged
-
-scanCommits :: IORef KeyedSteps -> FilePath -> [Text] -> IO (Maybe (UTCTime, Text))
-scanCommits keyedSteps repoPath pending = do
-    queue <- newMVar (ScanQueue pending Nothing)
-    forConcurrently_ historyEvaluators (scanWorker queue)
-    queueFailure <$> readMVar queue
-  where
-    scanWorker queue evaluator = do
-        next <- takeScanCommit queue
-        case next of
-            Nothing -> pure ()
-            Just commit -> do
-                outcome <- try @SomeException (evaluateCommit evaluator repoPath commit keyedSteps)
-                case outcome of
-                    Left err -> stopScanQueue queue (T.pack (displayException err))
-                    Right (Left failure) -> stopScanQueue queue (evalFailureMessage failure)
-                    Right (Right steps) -> do
-                        insertEvaluation commit steps
-                        viewInputsChanged
-                        scanWorker queue evaluator
-
-takeScanCommit :: MVar ScanQueue -> IO (Maybe Text)
-takeScanCommit queue =
-    modifyMVar queue $ \state ->
-        case (queueFailure state, queuePending state) of
-            (Nothing, commit : rest) -> pure (state{queuePending = rest}, Just commit)
-            _ -> pure (state, Nothing)
-
-stopScanQueue :: MVar ScanQueue -> Text -> IO ()
-stopScanQueue queue reason = do
-    now <- getCurrentTime
-    modifyMVar_ queue $ \state -> pure state{queueFailure = Just (now, reason)}
-
-insertEvaluation :: Text -> Map Int CachedStep -> IO ()
-insertEvaluation commit steps =
-    modifyMVar_ evaluationsRef $ \cached -> do
-        current <- maybe loadStepEvaluations pure cached
-        let (updated, records) = recordEvaluation commit steps current
-        appendEvaluationRecords records
-        pure (Just updated)
-
-evalFailureMessage :: EvalFailure -> Text
-evalFailureMessage failure = case failure of
-    EvalError message -> "Evaluation error: " <> T.pack message
-    EvalUnavailable message -> T.pack message
-
-evaluateCommit :: HistoryEvaluator -> FilePath -> Text -> IORef KeyedSteps -> IO (Either EvalFailure (Map Int CachedStep))
-evaluateCommit evaluator repoPath commit keyedSteps = runExceptT $ do
-    ctx <- withExceptT EvalUnavailable (commitContext repoPath commit)
-    let query attr expression = do
-            result <- liftIO $ runAppEffects (runHistoryEvalJsonApplyInRepo evaluator ctx expression attr)
-            case result of
-                Left failure@(EvalUnavailable _) -> throwError failure
-                Left (EvalError message) -> pure (Left message)
-                Right output -> pure (Right output)
-        stepsQuery expression = traverse (liftEither . decodeStepEvaluations) =<< query "#pointy.steps" expression
-        evaluateIds = bisectBatch (stepsQuery . stepEvaluationExpression) (\_ sid -> pure (Map.singleton sid unevaluableStep))
-        evaluateAll = do
-            result <- stepsQuery stepEvaluationsExpression
-            case result of
-                Right steps -> pure steps
-                Left _ -> do
-                    names <- query "#pointy.steps" stepNamesExpression
-                    case names of
-                        Left _ -> pure Map.empty
-                        Right output -> liftEither (decodeStepNames output) >>= evaluateIds
-    survey <- query "#pointy" historyStepKeysExpression
-    case survey of
-        Right output | Right (Just keys) <- eitherDecodeStrict' output -> do
-            previous <- liftIO (readIORef keyedSteps)
-            (steps, next) <- evaluateKeyedSteps previous keys evaluateIds
-            liftIO $ atomicWriteIORef keyedSteps $! next
-            pure steps
-        _ -> evaluateAll
-
-historyStepKeysExpression :: String
-historyStepKeysExpression =
-    "pointy: if (pointy.schemaVersion or 0) != 1 then null else "
-        ++ "builtins.mapAttrs (id: s: assert toString (builtins.fromJSON id) == id; "
-        ++ "let k = builtins.tryEval (s.key or null); "
-        ++ "in if k.success && builtins.isString k.value && k.value != \"\" then k.value else null) pointy.steps"
-
-unevaluableStep :: CachedStep
-unevaluableStep = CachedStep "" Nothing Derived Nothing Nothing
-
-decodeStepEvaluations :: ByteString -> Either EvalFailure (Map Int CachedStep)
-decodeStepEvaluations output =
-    case eitherDecodeStrict' output :: Either String [EvalEntry] of
-        Left message -> Left (EvalUnavailable ("Cannot decode step evaluations: " ++ message))
-        Right entries -> Right (Map.fromList (map (\(EvalEntry entry) -> entry) entries))
-
-decodeStepNames :: ByteString -> Either EvalFailure [Int]
-decodeStepNames output =
-    case eitherDecodeStrict' output :: Either String [Text] of
-        Left message -> Left (EvalUnavailable ("Cannot decode step identifiers: " ++ message))
-        Right names -> Right (mapMaybe (readMaybe . T.unpack) names)
-
-stepEvaluationsExpression :: String
-stepEvaluationsExpression =
-    "steps: map " ++ stepEvaluationMapper ++ " (builtins.attrNames steps)"
-
-stepNamesExpression :: String
-stepNamesExpression = "steps: builtins.attrNames steps"
-
-stepEvaluationExpression :: [Int] -> String
-stepEvaluationExpression stepIds =
-    "steps: map "
-        ++ stepEvaluationMapper
-        ++ " [ "
-        ++ unwords (map (show . show) stepIds)
-        ++ " ]"
-
-stepEvaluationMapper :: String
-stepEvaluationMapper =
-    "(id:"
-        ++ " let s = steps.${id};"
-        ++ " path = builtins.tryEval (toString s.outPath);"
-        ++ " certificate = builtins.tryEval (toString (s.certificate or s).outPath);"
-        ++ " extras = builtins.tryEval (let e = s.meta.pointy.extras or null; in if e == null then null else toString e.outPath);"
-        ++ " name = builtins.tryEval (s.def.name or (s.name or \"\"));"
-        ++ " uploaded = builtins.tryEval (s.def.args.uploaded.hash or null);"
-        ++ " downloaded = builtins.tryEval (s.def.args.downloaded.hash or null);"
-        ++ " kind = if uploaded.success && uploaded.value != null then \"upload\" else if downloaded.success && downloaded.value != null then \"download\" else \"derived\";"
-        ++ " in { id = builtins.fromJSON id;"
-        ++ " name = if name.success && builtins.isString name.value then name.value else \"\";"
-        ++ " kind = kind;"
-        ++ " path = if path.success then path.value else null;"
-        ++ " certificate = if certificate.success then certificate.value else null;"
-        ++ " extras = if extras.success then extras.value else null; })"
-
-readEvaluations :: IO StepEvaluations
-readEvaluations = modifyMVar evaluationsRef $ \cached -> do
-    evaluations <- maybe loadStepEvaluations pure cached
-    pure (Just evaluations, evaluations)
+validPathsChunked :: (Nix :> es, IOE :> es) => [FilePath] -> Eff es (Maybe (Set FilePath))
+validPathsChunked paths =
+    fmap (fmap Set.unions . sequence) $ mapM validPaths (pathInfoChunks (Set.toList (Set.fromList paths)))

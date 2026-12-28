@@ -34,6 +34,18 @@ function hidePopover(id) {
   document.getElementById(id)?.hidePopover();
 }
 
+function showPopover({ id, source }) {
+  const popover = document.getElementById(id);
+  if (!popover) return;
+  let anchor = document.getElementById(source);
+  const menu = anchor?.closest("[popover]:popover-open");
+  if (menu && menu !== popover) {
+    anchor = document.querySelector(`[popovertarget="${CSS.escape(menu.id)}"]`) ?? anchor;
+  }
+  if (popover.matches(":popover-open")) popover.hidePopover();
+  popover.showPopover({ source: anchor });
+}
+
 function copyToClipboard(text) {
   navigator.clipboard.writeText(text);
 }
@@ -62,6 +74,7 @@ export function connectPorts(app) {
     openDialog,
     closeDialog,
     hidePopover,
+    showPopover,
     copyToClipboard,
     closeAgentTurnStream,
     zoomIframe,

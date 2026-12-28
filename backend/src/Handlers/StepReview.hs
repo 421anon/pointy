@@ -6,6 +6,7 @@
 {-# LANGUAGE TypeOperators #-}
 
 module Handlers.StepReview (
+    setReview,
     ReviewRequest (..),
     StepComparison (..),
     StepReviewReport (..),

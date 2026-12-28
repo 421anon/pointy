@@ -27,6 +27,7 @@ module UserRepo (
     commitAndPushChanges,
     commitRepoChanges,
     pushRepoChanges,
+    pushRepoChangesAt,
     commitContext,
     commitContextEff,
     fetchRepo,
@@ -548,7 +549,13 @@ commitRepoChanges (WriteRepoContext worktreePath) message = ExceptT $ liftIO $ d
             ++ (if null stderr then "" else "\nstderr:\n" ++ stderr)
 
 pushRepoChanges :: (IOE :> es) => WriteRepoContext -> ExceptT String (Eff es) ()
-pushRepoChanges (WriteRepoContext worktreePath) = ExceptT $ liftIO $ do
+pushRepoChanges = pushChanges Nothing
+
+pushRepoChangesAt :: (IOE :> es) => WriteRepoContext -> Text -> ExceptT String (Eff es) ()
+pushRepoChangesAt ctx base = pushChanges (Just base) ctx
+
+pushChanges :: (IOE :> es) => Maybe Text -> WriteRepoContext -> ExceptT String (Eff es) ()
+pushChanges expected (WriteRepoContext worktreePath) = ExceptT $ liftIO $ do
     cfg <- resolveConfigPath >>= loadConfig
     followed <- followUserRepoWithoutBlocking (configUserRepo cfg)
     case followed of
@@ -556,9 +563,24 @@ pushRepoChanges (WriteRepoContext worktreePath) = ExceptT $ liftIO $ do
         Right () -> do
             let keyfile = userRepoKeyfile (configUserRepo cfg)
                 branch = T.unpack $ userRepoBranch (configUserRepo cfg)
-            result <- pushWithRetry worktreePath keyfile branch
+            result <- case expected of
+                Nothing -> pushWithRetry worktreePath keyfile branch
+                Just base -> do
+                    let ref = "refs/heads/" ++ branch
+                        lease = "--force-with-lease=" ++ ref ++ ":" ++ T.unpack base
+                    (code, _, err) <- runGitWithSshKey keyfile worktreePath ["push", lease, "origin", "HEAD:" ++ ref]
+                    pure $ case code of
+                        ExitSuccess -> Right ()
+                        ExitFailure _ -> Left ("Concurrent modification detected or push failed. Refresh history and try again. " ++ err)
+            published <- case (expected, result) of
+                (Just base, Right ()) -> do
+                    (code, _, err) <- runGitIn worktreePath ["update-ref", "refs/heads/" ++ branch, "HEAD", T.unpack base]
+                    pure $ case code of
+                        ExitSuccess -> Right ()
+                        ExitFailure _ -> Left ("Concurrent modification detected while updating the local branch: " ++ err)
+                _ -> pure result
             headMoved
-            pure result
+            pure published
   where
     pushWithRetry wp kf br = do
         (exitCode, _, stderr) <- runGitWithSshKey kf wp ["push", "origin", "HEAD:" ++ br]

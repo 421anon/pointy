@@ -1,0 +1,72 @@
+.git-diff {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  max-height: 320px;
+  margin: 0;
+  padding-inline: 0;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--line-color);
+  border-radius: var(--radius-sm);
+  background: var(--bg-primary);
+  white-space: pre-wrap;
+  font-family: monospace;
+  font-size: var(--font-size-sm);
+}
+
+.git-diff__count {
+  display: inline-flex;
+  gap: var(--spacing-xs);
+  margin-right: auto;
+  font-family: monospace;
+
+  .is-added {
+    color: var(--state-success);
+  }
+
+  .is-removed {
+    color: var(--state-danger);
+  }
+}
+
+.git-diff__file > span {
+  display: block;
+  padding: 0 var(--spacing-sm);
+}
+
+.git-diff__file > .is-added {
+  background: var(--diff-added-bg);
+}
+
+.git-diff__file > .is-removed {
+  background: color-mix(in srgb, var(--state-danger) 16%, transparent);
+}
+
+.git-diff__file > .is-hunk {
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+}
+
+.git-diff__file > summary {
+  padding: 0 var(--spacing-sm);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-weight: 600;
+  cursor: pointer;
+  position: sticky;
+  top: 0;
+
+  > * {
+    margin-left: var(--spacing-xs);
+  }
+}
+
+.git-diff__file:not(:first-child) {
+  margin-top: var(--spacing-xs);
+}
+
+.git-diff__tag {
+  color: var(--text-muted);
+  font-weight: 400;
+}

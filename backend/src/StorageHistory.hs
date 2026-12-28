@@ -3,14 +3,12 @@
 module StorageHistory (
     RevisionSeed (..),
     ColdSummary (..),
-    parseHistory,
     revisionsFromHistory,
     summarizeCold,
     combineCold,
 ) where
 
 import ColdProvider (ColdFile (..), ColdFileState (..), ColdStatus (..))
-import Data.Char (isDigit, isHexDigit)
 import Data.Int (Int32)
 import qualified Data.IntMap.Strict as IntMap
 import Data.List (sortOn)
@@ -19,10 +17,8 @@ import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime)
-import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import qualified Data.Vector.Unboxed as VU
-import StepEvaluations (CachedStep (..), RevisionKind, StepEvaluations, commitEvaluation, internedStep)
-import Text.Read (readMaybe)
+import StepEvaluations (CachedStep (..), CommitEntries, RevisionKind, StepEvaluations, commitEvaluation, internedStep)
 
 data RevisionSeed = RevisionSeed
     { seedStep :: Int
@@ -43,17 +39,6 @@ data ColdSummary = ColdSummary
     , coldSummaryError :: Maybe Text
     }
     deriving (Eq, Show)
-
-parseHistory :: String -> [(Text, UTCTime)]
-parseHistory output = mapMaybe parseHeader (lines output)
-  where
-    parseHeader line = case words line of
-        [commit, seconds]
-            | length commit == 40 && all isHexDigit commit
-            , all isDigit seconds
-            , Just value <- (readMaybe seconds :: Maybe Integer) ->
-                Just (T.pack commit, posixSecondsToUTCTime (fromIntegral value))
-        _ -> Nothing
 
 revisionsFromHistory :: StepEvaluations -> [(Text, UTCTime)] -> [RevisionSeed]
 revisionsFromHistory evaluations history = sortOn seedOrder (Map.elems seeds)
@@ -85,7 +70,7 @@ revisionsFromHistory evaluations history = sortOn seedOrder (Map.elems seeds)
                         )
     seedOrder seed = (seedStep seed, seedCommitTime seed, seedPath seed)
 
-changedSince :: VU.Vector (Int32, Int32) -> VU.Vector (Int32, Int32) -> [(Int32, Int32)]
+changedSince :: CommitEntries -> CommitEntries -> [(Int32, Int32)]
 changedSince previous entries = go 0 0
   where
     go older newer

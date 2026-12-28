@@ -135,7 +135,7 @@
               pkgs.haskell.lib.disableLibraryProfiling (
                 pkgs.haskell.lib.addTestToolDepends
                   (pkgs.haskellPackages.callCabal2nix "backend" ./backend { })
-                  [ pkgs.git ]
+                  [ pkgs.git pkgs.nix ]
               )
             );
             frontend = dream2nix.lib.evalModules {

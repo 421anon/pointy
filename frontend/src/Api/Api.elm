@@ -29,6 +29,8 @@ module Api.Api exposing
     , fetchSrcFileSeek
     , fetchStepComparison
     , fetchStepConfig
+    , fetchStepHistory
+    , fetchStepHistoryDiff
     , fetchStepInputsCold
     , fetchStepLog
     , fetchStorage
@@ -45,6 +47,7 @@ module Api.Api exposing
     , postTreeOps
     , refreshProjectStatus
     , removeReview
+    , restoreStepHistory
     , reviewDiffUrl
     , reviewStep
     , runStep
@@ -72,7 +75,7 @@ import Http
 import Json.Decode
 import Json.Encode
 import Maybe.Extra as Maybe
-import Model.Core exposing (ArtifactAvailability, BaseRecord, ColdInputs, ColdStatus, DirectoryItem, FileChunk, Notice, ProjectRecord, ProjectRollup, ReviewComparison, ReviewDraft, ReviewReport, ScratchListing, StepLog, StepRecord, StorageBatch, StorageView, TreeOp)
+import Model.Core exposing (ArtifactAvailability, BaseRecord, ColdInputs, ColdStatus, DirectoryItem, FileChunk, Notice, ProjectRecord, ProjectRollup, ReviewComparison, ReviewDraft, ReviewReport, ScratchListing, StepHistory, StepLog, StepRecord, StorageBatch, StorageView, TreeOp)
 import Model.Shadow exposing (Presets, StepConfig, StepType)
 import Model.TableSpec as TableSpec exposing (TableSpec)
 import Url.Builder as UrlBuilder
@@ -237,6 +240,41 @@ fetchStepComparison stepId revision commit =
             { url = UrlBuilder.absolute [ "backend", "step-comparison" ] [ UrlBuilder.int "id" stepId, UrlBuilder.string "revision" revision, UrlBuilder.string "commit" commit ]
             , expect = Http.expectJson identity Decode.stepComparison
             }
+
+
+fetchStepHistory : Int -> Maybe String -> Flow s (Result Http.Error StepHistory)
+fetchStepHistory id commit =
+    Flow.lift <|
+        Http.get
+            { url = appendCommitQuery ("/backend/step-history?id=" ++ String.fromInt id) commit
+            , expect = Http.expectStringResponse identity (jsonResponse Decode.stepHistory)
+            }
+
+
+fetchStepHistoryDiff : Int -> String -> String -> Flow s (Result Http.Error String)
+fetchStepHistoryDiff id commit base =
+    Flow.lift <|
+        Http.get
+            { url =
+                UrlBuilder.absolute [ "backend", "step-history", "diff" ]
+                    [ UrlBuilder.int "id" id
+                    , UrlBuilder.string "commit" commit
+                    , UrlBuilder.string "base" base
+                    ]
+            , expect = Http.expectStringResponse identity (stringResponse identity)
+            }
+
+
+restoreStepHistory : Int -> String -> String -> Flow s (Result Http.Error ())
+restoreStepHistory id commit base =
+    request "POST"
+        ("/backend/step-history/restore?id=" ++ String.fromInt id)
+        (Http.jsonBody <|
+            Json.Encode.object
+                [ ( "commit", Json.Encode.string commit )
+                , ( "base", Json.Encode.string base )
+                ]
+        )
 
 
 fetchProjectRollup : Int -> Maybe String -> Flow s (Result Http.Error ProjectRollup)
