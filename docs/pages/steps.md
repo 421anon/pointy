@@ -92,6 +92,8 @@ Use **Note** to explain a decision, record a caveat, or leave a link for a colle
 
 Choose **History** on a saved step, or **History** under a step in [Storage](storage-panel.md). You can inspect a step even if it has never run. Each row shows one version: its commit, commit message, when it was saved and what kind of change it was: **Added**, **Edited**, **Input changed**, **Output changed** or **Deleted**. Hover the change to see what was edited (settings, source files, or both); hover the time for the author. **Settings** covers the saved step record, including its name, note, parameters, script and selected inputs. **Source files** refers to the files under Source Files. The dot at the start of the row shows whether that version's output is available now, as in the folder view.
 
+![History for a step with two versions: each row shows the commit, its message, the kind of change and when it was saved, with the latest marked **Current**.](screenshots/light/step-history.png)
+
 A changed output is not the same as someone running the step. For example, changing the data fed to a plot gives the plot a new output without changing the plot's settings; History calls that **Input changed**. A change to a shared template or package can give **Output changed** without a direct edit. If you undo a change, both edits remain in History, even when the first and last versions share an output.
 
 - The commit opens the step in its folder at that version, [read-only](sharing.md#read-only-views). History there still lists every version, marking the one you are viewing with **Viewing** and the latest with **Current**.
