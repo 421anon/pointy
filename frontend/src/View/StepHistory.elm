@@ -17,6 +17,7 @@ import Time.Distance
 import View.GitDiff as GitDiff
 import View.Icons exposing (iconCustom)
 import View.Lib exposing (boolText, formatUtcMinute)
+import View.Table as Table
 
 
 viewStepHistoryPopover : Model -> Html (Flow Model ())
@@ -273,15 +274,8 @@ viewRevision model state revision =
                     , Attr.attribute "aria-label" diffLabel
                     ]
                     [ iconCustom False "difference" [ Attr.attribute "aria-hidden" "true" ] ]
-                 , Html.viewIf (not deleted && revision.kind /= Just Model.StorageUpload) <|
-                    actionButton
-                        { icon = "play_arrow"
-                        , label = "Run this version"
-                        , modifier = ""
-                        , pending = pending Model.StepHistoryRun
-                        , disabled = busy
-                        , onClick = Actions.performHistoryAction Model.StepHistoryRun sha
-                        }
+                 , Html.viewIf (not deleted && Model.stepHistoryRunnable revision) <|
+                    Table.viewRunButton "Run" (Actions.performHistoryAction Model.StepHistoryRun sha)
                  , Html.viewIf (not deleted && Model.stepHistoryRewarmable revision) <|
                     actionButton
                         { icon = "mode_heat"

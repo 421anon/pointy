@@ -96,7 +96,7 @@ A changed output is not the same as someone running the step. For example, chang
 
 - The commit opens the step in its folder at that version, [read-only](sharing.md#read-only-views). History there still lists every version, marking the one you are viewing with **Viewing** and the latest with **Current**.
 - **View diff** shows changes to settings and source files from that version to the current version. An empty diff can still mean a different output because an input changed.
-- **Run this version** uses the selected commit, including the inputs and templates from that commit. It does not roll back the notebook. **Rewarm** requests a frozen output when cold storage is configured.
+- **Run** appears on versions whose output is not available, and builds the step at that commit, including the inputs and templates from that commit. It does not roll back the notebook. **Rewarm** requests a frozen output when cold storage is configured.
 - **Restore this version** asks for confirmation, then replaces just this step's settings and source files in a **new commit** on the current branch. Files added since that version are removed. It does not restore other steps, folder links, reviews, uploaded data or built outputs. Remove the current review before restoring a reviewed step. If the branch changes, refresh History and check the diff again before confirming.
 
 Availability describes the output **now**. A gray dot does not distinguish an output that was never built from one that was deleted. **Refresh** checks again and picks up results of the background scan. Opening History and viewing diffs do not build, retain or rewarm outputs.

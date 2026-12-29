@@ -1303,6 +1303,12 @@ stepHistoryRewarmable revision =
     List.member revision.availability [ OutputCold, OutputFailed ]
 
 
+{-| Like `isRunnable` for the workspace: an output that is not there, or whose state is unknown, can be run; an existing one cannot. -}
+stepHistoryRunnable : StepHistoryRevision -> Bool
+stepHistoryRunnable revision =
+    revision.kind /= Just StorageUpload && List.member revision.availability [ OutputUnavailable, OutputUnknown ]
+
+
 type alias StepHistory =
     { head : String
     , scanning : Bool

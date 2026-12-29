@@ -8113,7 +8113,7 @@ performHistoryAction kind commit =
                                     Model.stepHistoryRewarmable revision
 
                                 Model.StepHistoryRun ->
-                                    revision.kind /= Just Model.StorageUpload
+                                    Model.stepHistoryRunnable revision
 
                                 Model.StepHistoryView ->
                                     True
@@ -8235,9 +8235,8 @@ finishHistoryAction state action result =
                         else
                             addToast False message
 
-                    succeed message =
+                    settled =
                         updateStepHistory state.request (\s -> { s | action = Nothing })
-                            |> Flow.seq (addToast True message)
 
                     label =
                         "step #" ++ String.fromInt state.stepId ++ " at " ++ String.left 7 action.commit
@@ -8264,8 +8263,7 @@ finishHistoryAction state action result =
                         case action.kind of
                             Model.StepHistoryRestore ->
                                 (if active then
-                                    updateStepHistory state.request (\s -> { s | action = Nothing })
-                                        |> Flow.seq refreshStepHistory
+                                    settled |> Flow.seq refreshStepHistory
 
                                  else
                                     Flow.pure ()
@@ -8274,8 +8272,12 @@ finishHistoryAction state action result =
                                     |> Flow.seq (addToast True ("Restored settings and source files of " ++ label ++ "."))
 
                             Model.StepHistoryRewarm ->
-                                succeed ("Rewarm requested for " ++ label ++ ". Refresh to check availability.")
+                                if active then
+                                    settled |> Flow.seq refreshStepHistory
+
+                                else
+                                    Flow.pure ()
 
                             _ ->
-                                succeed ("Run requested for " ++ label ++ ".")
+                                settled
             )
