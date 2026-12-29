@@ -1081,6 +1081,7 @@ refreshHistory repoPath caches = do
         Right headHash
             | Just headHash == cachedHead caches -> pure caches{cachedHistoryError = Nothing}
             | otherwise -> do
+                liftIO (RevisionIndex.writeCommitGraph repoPath)
                 history <- liftIO (RevisionIndex.gitHistoryAt repoPath headHash)
                 case history of
                     Left err -> pure caches{cachedHistoryError = Just ("Cannot read the user repository's history: " <> err)}

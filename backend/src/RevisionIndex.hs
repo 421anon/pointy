@@ -10,6 +10,7 @@ module RevisionIndex (
     pendingCommits,
     readEvaluations,
     startScan,
+    writeCommitGraph,
 ) where
 
 import Bisect (bisectBatch)
@@ -102,6 +103,14 @@ parseHistory output = mapMaybe parseHeader (lines output)
             , Just value <- (readMaybe seconds :: Maybe Integer) ->
                 Just (T.pack commit, posixSecondsToUTCTime (fromIntegral value))
         _ -> Nothing
+
+{- | Keeps Git's commit graph with changed-path filters current, so path-limited
+history (a step's versions) skips commits that cannot have touched the path.
+-}
+writeCommitGraph :: FilePath -> IO ()
+writeCommitGraph repoPath = do
+    (code, _, err) <- runGitIn repoPath ["commit-graph", "write", "--reachable", "--changed-paths"]
+    when (code /= ExitSuccess) $ putStrLn ("Cannot write the commit graph: " ++ err)
 
 pendingCommits :: StepEvaluations -> [(Text, UTCTime)] -> [Text]
 pendingCommits evaluations history =

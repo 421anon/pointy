@@ -68,9 +68,12 @@ is included too, and the latest change at that commit is marked as viewing.
 -}
 historyAt :: FilePath -> Text -> Maybe Text -> Int -> StepEvaluations -> IO (Either Text ([Revision], Bool))
 historyAt repo base viewed stepId evaluations = runExceptT $ do
-    raw <- git repo (["log", "--date-order", "--no-show-signature", "--no-notes", "--format=%H%x00%an%x00%ct%x00%P%x00%s", "-z", T.unpack base] ++ maybe [] (pure . T.unpack) viewed ++ ["--"]) BS.empty
+    let tips = T.unpack base : maybe [] (pure . T.unpack) viewed
+        paths = [T.unpack file, T.unpack sources]
+    raw <- git repo (["log", "--date-order", "--no-show-signature", "--no-notes", "--format=%H%x00%an%x00%ct%x00%P%x00%s", "-z"] ++ tips ++ ["--"]) BS.empty
     commits <- liftEither $ parseLog (BS.split 0 raw)
-    changes <- diffTrees repo (map ciCommit commits) [T.unpack file, T.unpack sources]
+    touched <- git repo (["log", "--full-history", "--no-show-signature", "--format=%H"] ++ tips ++ ["--"] ++ paths) BS.empty
+    changes <- diffTrees repo (map TE.decodeUtf8Lenient (BC.lines touched)) paths
     let (states, rows, candidates, scanning) = foldl' (visit changes) (Map.empty, [], [], False) commits
         latestAt commit = Map.lookup commit states >>= latest
         current = latestAt base

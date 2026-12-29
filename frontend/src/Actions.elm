@@ -8170,40 +8170,53 @@ runHistoryAction stepId base action =
 historyRoute : Int -> String -> Flow Model (Result Http.Error Route)
 historyRoute stepId commit =
     let
+        routeAt path =
+            Route.fromPage <|
+                Route.Project
+                    { projectPath = path
+                    , mHighlight = Just { id = stepId, target = Route.Output, path = [], range = Nothing }
+                    , mCommit = Just commit
+                    , mCompare = Nothing
+                    }
+
+        loaded model =
+            let
+                openPath =
+                    try currentProjectPath model
+
+                index =
+                    Model.getProjectIndex model
+            in
+            stepOutputLocation (Maybe.map Route.pathProjectId openPath) (stepLocations ((==) stepId) index (Model.getSteps model)) stepId
+                |> Maybe.map (\location -> routeAt (Model.canonicalProjectPath (Maybe.withDefault [] openPath) index location.projectId))
+
         resolve projects_ =
             let
                 index =
                     Model.indexProjects (Dict.map (\_ decoded -> decoded.record) projects_)
-
-                paths =
-                    Model.parentLinks StepChild stepId index
-                        |> List.filterMap (\( parent, _ ) -> Dict.get parent index.pathsFromRoot)
             in
-            case paths of
+            case List.filterMap (\( parent, _ ) -> Dict.get parent index.pathsFromRoot) (Model.parentLinks StepChild stepId index) of
                 path :: _ ->
-                    Ok <|
-                        Route.fromPage <|
-                            Route.Project
-                                { projectPath = path
-                                , mHighlight = Just { id = stepId, target = Route.Output, path = [], range = Nothing }
-                                , mCommit = Just commit
-                                , mCompare = Nothing
-                                }
+                    Ok (routeAt path)
 
                 [] ->
                     Err (Http.BadBody "This step has no reachable folder at this revision.")
-    in
-    Api.fetchStepConfig (Just commit)
-        |> Flow.andThen
-            (\result ->
-                case result of
-                    Err error ->
-                        Flow.pure (Err error)
 
-                    Ok config ->
-                        Api.fetchProjects (Just commit) config
-                            |> Flow.map (Result.andThen resolve)
-            )
+        fetched =
+            Api.fetchStepConfig (Just commit)
+                |> Flow.andThen
+                    (\result ->
+                        case result of
+                            Err error ->
+                                Flow.pure (Err error)
+
+                            Ok config ->
+                                Api.fetchProjects (Just commit) config
+                                    |> Flow.map (Result.andThen resolve)
+                    )
+    in
+    Flow.get
+        |> Flow.andThen (\model -> Maybe.unwrap fetched (Flow.pure << Ok) (loaded model))
 
 
 finishHistoryAction : Model.StepHistoryState -> Model.StepHistoryActionState -> Result Http.Error (Maybe Route) -> Flow Model ()

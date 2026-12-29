@@ -323,7 +323,12 @@ viewCommit deleted busy pending sha short =
             , Attr.title ("Open this version read-only (" ++ sha ++ ")")
             , Attr.attribute "aria-label" ("Open version " ++ short)
             ]
-            hash
+            (if pending then
+                hash ++ [ iconCustom False "progress_activity" [ Attr.class "icon-btn-spinner", Attr.attribute "aria-hidden" "true" ] ]
+
+             else
+                hash
+            )
 
 
 actionButton :
